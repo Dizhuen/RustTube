@@ -1,0 +1,9 @@
+[package]
+name = "rusttube-innertube"
+version = "0.1.0"
+edition = "2021"
+description = "Modular YouTube InnerTube v1 API client with strict ad stripping, playlists, mixes, live streams, and TV OAuth2"
+license = "MIT"
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
