@@ -1,0 +1,9 @@
+[package]
+name = "rusttube-subtitles"
+version = "0.1.0"
+edition = "2021"
+description = "YouTube TimedText (json3 and WebVTT) subtitle parser, cue timeline engine, and track selector"
+license = "MIT"
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
