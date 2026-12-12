@@ -1,0 +1,8 @@
+[package]
+name = "rusttube-core"
+version = "0.1.0"
+edition = "2021"
+description = "Core domain models, config, i18n, zero-dep JSON, SHA-256, LRU cache, and HTTP abstraction for RustTube"
+license = "MIT"
+
+[dependencies]
