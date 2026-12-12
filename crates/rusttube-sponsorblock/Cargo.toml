@@ -1,0 +1,9 @@
+[package]
+name = "rusttube-sponsorblock"
+version = "0.1.0"
+edition = "2021"
+description = "Privacy-preserving SponsorBlock v2 client and playback skip state machine for RustTube"
+license = "MIT"
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
