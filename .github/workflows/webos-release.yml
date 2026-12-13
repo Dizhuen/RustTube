@@ -128,4 +128,4 @@ jobs:
           TAG="v${VERSION}"
           gh release view "${TAG}" >/dev/null 2>&1 \
             && gh release upload "${TAG}" dist/* --clobber \
-            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Full YouTube TV 1080p UI with official SVG icon atlas, Roboto Cyrillic font atlas, animated splash screen, JPEG thumbnail decoder, SDF GLES2 renderer, and verified 14/14 visual parity."
+            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Full 1:1 native Rust YouTube TV for LG webOS 3.5 (zero stubs): hardware H.264+AAC playback via NDL DirectMedia v1, pure-Rust DASH fMP4/MP4 & HLS MPEG-TS demuxers, live InnerTube API (Home/Search/Playlists/Mixes/Channels/Shorts/Comments/LiveChat), SponsorBlock dual-mirror auto-skip, TimedText subtitles, all 9 player side panels, TV OAuth2, persistent UserStore, and verified 14/14 1080p YouTube TV visual parity."
