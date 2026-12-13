@@ -179,15 +179,19 @@ pub fn draw_player_panel(
         PlayerPanel::Description => {
             dl.text(px + 36.0, start_y, 22.0, TEXT_PRIMARY, true, truncate_str(&info.title, 42));
             dl.text(px + 36.0, start_y + 34.0, 19.0, TEXT_SECONDARY, false, &info.channel_name);
-            let desc_lines = wrap_lines(&info.description, 46, 10);
-            for (i, line) in desc_lines.iter().enumerate() {
+            let desc_lines = wrap_lines(&info.description, 46, 60);
+            let scroll = pd.selected_idx.min(desc_lines.len().saturating_sub(1));
+            for (i, line) in desc_lines.iter().skip(scroll).take(10).enumerate() {
                 dl.text(px + 36.0, start_y + 76.0 + i as f32 * 26.0, 19.0, TEXT_PRIMARY, false, line);
             }
             let sy = 740.0;
             dl.rounded_rect(px + 28.0, sy, pw - 56.0, 290.0, 14.0, [0x1A, 0x1A, 0x1A, 0xFF], Some((1.5, DIVIDER)));
             dl.text(px + 46.0, sy + 18.0, 21.0, TEXT_PRIMARY, true, "Статистика для сисадминов");
-            let vstream = info.video_streams.first();
-            let astream = info.audio_streams.first();
+            let vstream = info.video_streams.iter()
+                .filter(|s| pd.active_quality_height == 0 || s.height <= pd.active_quality_height)
+                .max_by_key(|s| (s.height as u64) * 10_000 + s.bitrate / 1000)
+                .or_else(|| info.video_streams.first());
+            let astream = info.audio_streams.get(pd.active_audio_idx).or_else(|| info.audio_streams.first());
             let stats = [
                 format!("Video ID: {}", info.video_id),
                 format!("Backend: {}", pd.backend_name),
@@ -203,8 +207,9 @@ pub fn draw_player_panel(
         }
         PlayerPanel::SponsorBlock => {
             for (i, &(cat, title)) in SB_CATS.iter().enumerate() {
-                let enabled = cfg.sponsorblock.categories.get(cat).map(|a| *a != rusttube_core::config::SponsorAction::Off).unwrap_or(false);
-                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, title, enabled, pd.selected_idx == i);
+                let act = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
+                let label = format!("{}: {}", title, act.label_ru());
+                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, act != rusttube_core::config::SponsorAction::Off, pd.selected_idx == i);
             }
         }
         PlayerPanel::None => {}
@@ -236,7 +241,7 @@ pub fn draw_up_next_shelf(dl: &mut DrawList, items: &[VideoItem], selected_idx: 
         if focused {
             dl.rounded_rect(cx - 4.0, cy - 4.0, cw + 8.0, ch + 8.0, 16.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
         }
-        dl.image(&item.thumbnail_url, cx, cy, cw, ch, 12.0);
+        dl.image(&item.video_id, cx, cy, cw, ch, 12.0);
         if let Some(dur) = &item.duration_text {
             dl.rounded_rect(cx + cw - 78.0, cy + ch - 34.0, 68.0, 26.0, 6.0, BG_BADGE_DURATION, None);
             dl.text(cx + cw - 70.0, cy + ch - 30.0, 16.0, TEXT_PRIMARY, true, dur);
@@ -253,7 +258,7 @@ pub fn draw_autoplay_countdown(dl: &mut DrawList, next_video: &VideoItem, secs_l
     let bh = 250.0;
     dl.rounded_rect(bx, by, bw, bh, 18.0, [0x14, 0x14, 0x14, 0xF2], Some((2.0, FOCUS_RING)));
     dl.text(bx + 28.0, by + 22.0, 20.0, TEXT_SECONDARY, true, format!("Следующее видео через {} сек", secs_left));
-    dl.image(&next_video.thumbnail_url, bx + 28.0, by + 62.0, 210.0, 118.0, 10.0);
+    dl.image(&next_video.video_id, bx + 28.0, by + 62.0, 210.0, 118.0, 10.0);
     dl.text(bx + 256.0, by + 68.0, 22.0, TEXT_PRIMARY, true, truncate_str(&next_video.title, 26));
     dl.text(bx + 256.0, by + 104.0, 19.0, TEXT_SECONDARY, false, truncate_str(&next_video.channel_name, 26));
     dl.text(bx + 28.0, by + 200.0, 18.0, TEXT_PRIMARY, false, "OK — Включить сейчас   •   Назад — Отмена");
@@ -293,19 +298,19 @@ pub fn draw_channel_screen(
         tx += 192.0;
     }
 
-    if let Some(shelf) = channel.shelves.first() {
-        let sy = 326.0;
+    for (vis_row, (s_idx, shelf)) in channel.shelves.iter().enumerate().skip(nav.shelf_scroll_y).take(2).enumerate() {
+        let sy = 326.0 + vis_row as f32 * 410.0;
         dl.text(left, sy, 26.0, TEXT_PRIMARY, true, &shelf.title);
-        let scroll = nav.card_scroll_x;
+        let scroll = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == s_idx) { nav.card_scroll_x } else { 0 };
         for (idx, item) in shelf.items.iter().enumerate().skip(scroll).take(3) {
             let col = idx - scroll;
             let cx = left + col as f32 * (CARD_W + CARD_GAP);
             let cy = sy + 44.0;
-            let focused = matches!(nav.focus, FocusZone::ShelfCard { card, .. } if card == idx);
+            let focused = matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, card } if fs == s_idx && card == idx);
             if focused {
                 dl.rounded_rect(cx - 4.0, cy - 4.0, CARD_W + 8.0, CARD_H + 8.0, 18.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
             }
-            dl.image(&item.thumbnail_url, cx, cy, CARD_W, CARD_H, 14.0);
+            dl.image(&item.video_id, cx, cy, CARD_W, CARD_H, 14.0);
             dl.text(cx + 4.0, cy + CARD_H + 14.0, 22.0, TEXT_PRIMARY, true, truncate_str(&item.title, 40));
             let meta = item.views_text.as_deref().unwrap_or("");
             dl.text(cx + 4.0, cy + CARD_H + 46.0, 18.0, TEXT_SECONDARY, false, meta);
@@ -317,7 +322,7 @@ pub fn draw_playlist_screen(dl: &mut DrawList, pl: &Playlist, selected_idx: usiz
     let left = CONTENT_LEFT + 20.0;
     dl.rounded_rect(left, 48.0, 520.0, 960.0, 20.0, BG_SURFACE, None);
     if let Some(first) = pl.items.first() {
-        dl.image(&first.thumbnail_url, left + 28.0, 76.0, 464.0, 261.0, 14.0);
+        dl.image(&first.video_id, left + 28.0, 76.0, 464.0, 261.0, 14.0);
     }
     let badge = if pl.is_mix { "ДЖЕМ • АВТОПЛЕЙЛИСТ" } else { "ПЛЕЙЛИСТ" };
     dl.text(left + 28.0, 366.0, 18.0, YT_RED, true, badge);
@@ -340,7 +345,7 @@ pub fn draw_playlist_screen(dl: &mut DrawList, pl: &Playlist, selected_idx: usiz
         let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
         dl.rounded_rect(rx, ry, rw, 104.0, 14.0, bg, None);
         dl.text(rx + 20.0, ry + 38.0, 22.0, fg2, true, format!("{:02}", idx + 1));
-        dl.image(&item.thumbnail_url, rx + 68.0, ry + 12.0, 142.0, 80.0, 8.0);
+        dl.image(&item.video_id, rx + 68.0, ry + 12.0, 142.0, 80.0, 8.0);
         dl.text(rx + 232.0, ry + 20.0, 22.0, fg1, true, truncate_str(&item.title, 54));
         dl.text(rx + 232.0, ry + 56.0, 18.0, fg2, false, format!("{} • {}", item.channel_name, item.duration_text.as_deref().unwrap_or("")));
     }
@@ -384,4 +389,13 @@ fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     }
     if !cur.is_empty() && out.len() < max_lines { out.push(cur); }
     out
+}
+
+pub fn draw_sponsor_prompt(dl: &mut DrawList, category: &str) {
+    let bx = 1360.0;
+    let by = 590.0;
+    let bw = 480.0;
+    let bh = 74.0;
+    dl.rounded_rect(bx, by, bw, bh, 37.0, [0x14, 0x14, 0x14, 0xEE], Some((2.5, FOCUS_RING)));
+    dl.text(bx + 28.0, by + 24.0, 22.0, TEXT_PRIMARY, true, format!("OK — Пропустить ({})", category));
 }
