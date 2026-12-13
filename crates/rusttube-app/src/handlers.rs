@@ -60,7 +60,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
     match panel {
         PlayerPanel::Quality => QUALITIES.len(),
         PlayerPanel::Speed => SPEEDS.len(),
-        PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(10)).unwrap_or(0),
+        PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(6)).unwrap_or(0) + 6,
         PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(10).max(1)).unwrap_or(1),
         PlayerPanel::Chapters => info.map(|i| i.chapters.len().min(12).max(1)).unwrap_or(1),
         PlayerPanel::Comments => comments_len.min(12).max(1),
@@ -107,15 +107,29 @@ pub(crate) fn apply_panel_selection(
             }
         }
         PlayerPanel::Captions => {
+            let track_n = info.map(|i| i.captions.len().min(6)).unwrap_or(0);
             if idx == 0 {
                 *subtitles_enabled = false;
                 *active_caption_idx = None;
                 *toast = Some(("Субтитры выключены".into(), Instant::now()));
-            } else if let Some(track) = info.and_then(|i| i.captions.get(idx - 1)) {
-                *subtitles_enabled = true;
-                *active_caption_idx = Some(idx - 1);
-                spawn_fetch_subtitles(http, track, &track.language_code, vid, tx);
-                *toast = Some((format!("Субтитры: {}", track.name), Instant::now()));
+            } else if idx <= track_n {
+                if let Some(track) = info.and_then(|i| i.captions.get(idx - 1)) {
+                    *subtitles_enabled = true;
+                    *active_caption_idx = Some(idx - 1);
+                    spawn_fetch_subtitles(http, track, &track.language_code, vid, tx);
+                    *toast = Some((format!("Субтитры: {}", track.name), Instant::now()));
+                }
+            } else {
+                match idx - track_n - 1 {
+                    0 => cfg.subtitles.cycle_font_scale(),
+                    1 => cfg.subtitles.text_color = (cfg.subtitles.text_color + 1) % 4,
+                    2 => cfg.subtitles.cycle_text_opacity(),
+                    3 => cfg.subtitles.bg_color = (cfg.subtitles.bg_color + 1) % 3,
+                    4 => cfg.subtitles.cycle_bg_opacity(),
+                    5 => cfg.subtitles.edge_style = (cfg.subtitles.edge_style + 1) % 3,
+                    _ => {}
+                }
+                let _ = cfg.save(cfg_path);
             }
         }
         PlayerPanel::AudioTrack => {
@@ -373,34 +387,79 @@ pub(crate) fn handle_keyboard_select(
     }
 }
 
+fn optimize_thumb_url(url: &str) -> String {
+    if url.contains("i.ytimg.com/vi") {
+        for big in ["maxresdefault.jpg", "sddefault.jpg", "hq720.jpg", "hqdefault.jpg"] {
+            if url.contains(big) {
+                return url.replace(big, "mqdefault.jpg");
+            }
+        }
+    }
+    url.to_string()
+}
+
+fn round_image_corners(img: &mut RgbaImage, radius: f32) {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let r = radius.min(w as f32 * 0.5).min(h as f32 * 0.5);
+    let ri = r.ceil() as usize;
+    if ri == 0 || img.data.len() < w * h * 4 { return; }
+    for y in 0..ri {
+        for x in 0..ri {
+            let dx = r - (x as f32 + 0.5);
+            let dy = r - (y as f32 + 0.5);
+            let d = (dx * dx + dy * dy).sqrt() - r;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov < 0.999 {
+                let coords = [
+                    (x, y),
+                    (w - 1 - x, y),
+                    (x, h - 1 - y),
+                    (w - 1 - x, h - 1 - y),
+                ];
+                for (px, py) in coords {
+                    let idx = (py * w + px) * 4 + 3;
+                    img.data[idx] = ((img.data[idx] as f32) * cov).round() as u8;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn enqueue_video_items(
     items: &[VideoItem],
     queued: &mut HashSet<String>,
     http: &Arc<dyn HttpClient>,
     tx: &mpsc::Sender<(String, RgbaImage)>,
 ) {
-    let mut to_fetch = Vec::new();
+    let mut to_fetch = std::collections::VecDeque::new();
     for item in items {
         if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
-            to_fetch.push((item.video_id.clone(), item.thumbnail_url.clone()));
+            to_fetch.push_back((item.video_id.clone(), optimize_thumb_url(&item.thumbnail_url)));
         }
     }
     if to_fetch.is_empty() {
         return;
     }
-    let http = http.clone();
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        for (vid, url) in to_fetch {
-            if let Ok(resp) = http.execute(&HttpRequest::get(&url)) {
+    let workers = to_fetch.len().min(4);
+    let shared_q = Arc::new(std::sync::Mutex::new(to_fetch));
+    for _ in 0..workers {
+        let q = shared_q.clone();
+        let http = http.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || loop {
+            let next = { q.lock().ok().and_then(|mut g| g.pop_front()) };
+            let (vid, url) = match next { Some(v) => v, None => break };
+            if let Ok(resp) = http.execute(&HttpRequest::get(&url).with_timeout_ms(6000)) {
                 if resp.status == 200 {
-                    if let Some(img) = decode_image_rgba(&resp.body, 496, 279) {
+                    if let Some(mut img) = decode_image_rgba(&resp.body, 320, 180) {
+                        round_image_corners(&mut img, 10.0);
                         let _ = tx.send((vid, img));
                     }
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 pub(crate) fn enqueue_thumbnails(
