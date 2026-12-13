@@ -1,0 +1,1111 @@
+//! LG webOS 3.5+ Pure Hardware Video Playback Backend via `StarfishMediaAPIs` (`libplayerAPIs.so.1`)
+//! and `libAcbAPI.so.1`, ported directly from `Dizhuen/leantube`.
+//! Hardware decoding and playback ONLY — zero software video decoding.
+
+use rusttube_core::error::{Error, Result};
+use rusttube_core::http::{HttpClient, HttpRequest};
+use rusttube_core::models::{AudioStream, PlaybackInfo, VideoStream};
+use rusttube_player::hls::{
+    demux_mpegts, select_best_variant, parse_master_playlist, parse_media_playlist,
+};
+use rusttube_player::mp4::{
+    avcc_to_annexb, parse_fragment, parse_init, wrap_adts, AacConfig, AvcConfig, Mp4Init,
+    Mp4Sample,
+};
+use rusttube_player::selector::select_streams_with_audio;
+use rusttube_player::{MediaBackend, PlaybackState};
+use std::collections::VecDeque;
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_int, c_long};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+const RTLD_NOW_GLOBAL: c_int = 0x102;
+const RTLD_NOW_LOCAL: c_int = 2;
+
+const SF_EVENT_FRAME_READY: c_int = 0x00;
+const SF_EVENT_ERROR: c_int = 0x12;
+const SF_EVENT_ERROR_TEXT: c_int = 0x13;
+const SF_EVENT_PRELOAD_COMPLETED: c_int = 0x15;
+const SF_EVENT_LOADED: c_int = 0x16;
+const SF_EVENT_UNLOADED: c_int = 0x17;
+const SF_EVENT_SEEK_DONE: c_int = 0x19;
+const SF_EVENT_PLAYING: c_int = 0x1a;
+const SF_EVENT_PAUSED: c_int = 0x1b;
+const SF_EVENT_END_OF_STREAM: c_int = 0x1c;
+const SF_EVENT_DROPPED_FRAME: c_int = 0x30;
+
+const ACB_APP_FOREGROUND: c_long = 1;
+const ACB_APP_BACKGROUND: c_long = 2;
+const ACB_PLAY_UNLOADED: c_long = 0;
+const ACB_PLAY_LOADED: c_long = 1;
+const ACB_PLAY_PLAYING: c_long = 2;
+
+#[repr(C, align(16))]
+struct StarfishStorage {
+    _data: [u8; 4096],
+}
+
+#[repr(C)]
+struct LegacyStdString {
+    ptr: *const c_char,
+}
+
+#[repr(C)]
+struct ModernStdString {
+    ptr: *const c_char,
+    len: usize,
+    inline_or_cap: [usize; 4],
+}
+
+type SfCallbackWithData =
+    unsafe extern "C" fn(kind: c_int, value: i64, text: *const c_char, user: *mut c_void);
+type SfCallbackLegacy = unsafe extern "C" fn(kind: c_int, value: i64, text: *const c_char);
+type AcbCallback = unsafe extern "C" fn(
+    id: c_long,
+    task: c_long,
+    event: c_long,
+    app_state: c_long,
+    play_state: c_long,
+    reply: *const c_char,
+);
+
+struct StarfishFfi {
+    _lib: *mut c_void,
+    ctor_uid: Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+    ctor_void: Option<unsafe extern "C" fn(*mut c_void)>,
+    dtor: Option<unsafe extern "C" fn(*mut c_void)>,
+    get_media_id: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    load_with_data: Option<
+        unsafe extern "C" fn(*mut c_void, *const c_char, SfCallbackWithData, *mut c_void) -> bool,
+    >,
+    load_legacy:
+        Option<unsafe extern "C" fn(*mut c_void, *const c_char, SfCallbackLegacy) -> bool>,
+    feed_modern: Option<unsafe extern "C" fn(*mut ModernStdString, *mut c_void, *const c_char)>,
+    feed_legacy: Option<unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *const c_char)>,
+    dtor_str_modern: Option<unsafe extern "C" fn(*mut ModernStdString)>,
+    dtor_str_legacy: Option<unsafe extern "C" fn(*mut LegacyStdString)>,
+    notify_foreground: unsafe extern "C" fn(*mut c_void) -> bool,
+    _notify_background: Option<unsafe extern "C" fn(*mut c_void) -> bool>,
+    play: unsafe extern "C" fn(*mut c_void) -> bool,
+    pause: unsafe extern "C" fn(*mut c_void) -> bool,
+    unload: unsafe extern "C" fn(*mut c_void) -> bool,
+    push_eos: unsafe extern "C" fn(*mut c_void) -> bool,
+    seek: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    set_play_rate: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+}
+
+unsafe impl Send for StarfishFfi {}
+unsafe impl Sync for StarfishFfi {}
+
+impl StarfishFfi {
+    #[cfg(unix)]
+    fn try_load() -> Option<Self> {
+        let libs = ["libplayerAPIs.so.1", "libplayerAPIs.so", "libstarfish-media-pipeline.so.1"];
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        for name in libs {
+            if let Ok(c) = CString::new(name) {
+                let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW_GLOBAL) };
+                if !h.is_null() {
+                    handle = h;
+                    break;
+                }
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+        unsafe {
+            macro_rules! opt_sym {
+                ($sym:expr, $ty:ty) => {{
+                    let cs = CString::new($sym).unwrap();
+                    let p = dlsym(handle, cs.as_ptr());
+                    let p = if p.is_null() { dlsym(std::ptr::null_mut(), cs.as_ptr()) } else { p };
+                    if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, $ty>(p)) }
+                }};
+            }
+            let ctor_uid = opt_sym!("_ZN17StarfishMediaAPIsC1EPKc", unsafe extern "C" fn(*mut c_void, *const c_char));
+            let ctor_void = opt_sym!("_ZN17StarfishMediaAPIsC1Ev", unsafe extern "C" fn(*mut c_void));
+            if ctor_uid.is_none() && ctor_void.is_none() {
+                return None;
+            }
+            let get_media_id = opt_sym!("_ZN17StarfishMediaAPIs10getMediaIDEv", unsafe extern "C" fn(*mut c_void) -> *const c_char)?;
+            let notify_foreground = opt_sym!("_ZN17StarfishMediaAPIs16notifyForegroundEv", unsafe extern "C" fn(*mut c_void) -> bool)?;
+            let play = opt_sym!("_ZN17StarfishMediaAPIs4PlayEv", unsafe extern "C" fn(*mut c_void) -> bool)?;
+            let pause = opt_sym!("_ZN17StarfishMediaAPIs5PauseEv", unsafe extern "C" fn(*mut c_void) -> bool)?;
+            let unload = opt_sym!("_ZN17StarfishMediaAPIs6UnloadEv", unsafe extern "C" fn(*mut c_void) -> bool)?;
+            let push_eos = opt_sym!("_ZN17StarfishMediaAPIs7pushEOSEv", unsafe extern "C" fn(*mut c_void) -> bool)?;
+            let load_with_data = opt_sym!(
+                "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_PvES2_",
+                unsafe extern "C" fn(*mut c_void, *const c_char, SfCallbackWithData, *mut c_void) -> bool
+            );
+            let load_legacy = opt_sym!(
+                "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_E",
+                unsafe extern "C" fn(*mut c_void, *const c_char, SfCallbackLegacy) -> bool
+            );
+            if load_with_data.is_none() && load_legacy.is_none() {
+                return None;
+            }
+            let feed_modern = opt_sym!(
+                "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc",
+                unsafe extern "C" fn(*mut ModernStdString, *mut c_void, *const c_char)
+            );
+            let feed_legacy = opt_sym!(
+                "_ZN17StarfishMediaAPIs4FeedEPKc",
+                unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *const c_char)
+            );
+            if feed_modern.is_none() && feed_legacy.is_none() {
+                return None;
+            }
+            Some(Self {
+                _lib: handle,
+                ctor_uid,
+                ctor_void,
+                dtor: opt_sym!("_ZN17StarfishMediaAPIsD1Ev", unsafe extern "C" fn(*mut c_void)),
+                get_media_id,
+                load_with_data,
+                load_legacy,
+                feed_modern,
+                feed_legacy,
+                dtor_str_modern: opt_sym!(
+                    "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev",
+                    unsafe extern "C" fn(*mut ModernStdString)
+                ),
+                dtor_str_legacy: opt_sym!("_ZNSsD1Ev", unsafe extern "C" fn(*mut LegacyStdString)),
+                notify_foreground,
+                _notify_background: opt_sym!("_ZN17StarfishMediaAPIs16notifyBackgroundEv", unsafe extern "C" fn(*mut c_void) -> bool),
+                play,
+                pause,
+                unload,
+                push_eos,
+                seek: opt_sym!("_ZN17StarfishMediaAPIs4SeekEPKc", unsafe extern "C" fn(*mut c_void, *const c_char) -> bool),
+                set_play_rate: opt_sym!("_ZN17StarfishMediaAPIs11SetPlayRateEPKc", unsafe extern "C" fn(*mut c_void, *const c_char) -> bool),
+            })
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn try_load() -> Option<Self> {
+        None
+    }
+
+    fn feed_json(&self, obj: *mut c_void, payload: &str) -> Result<String> {
+        let c_payload = CString::new(payload).map_err(|_| Error::Media("Invalid feed JSON".into()))?;
+        unsafe {
+            if let Some(f) = self.feed_modern {
+                let mut out = ModernStdString { ptr: std::ptr::null(), len: 0, inline_or_cap: [0; 4] };
+                f(&mut out, obj, c_payload.as_ptr());
+                let text = if !out.ptr.is_null() {
+                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                };
+                if let Some(d) = self.dtor_str_modern {
+                    d(&mut out);
+                }
+                return Ok(text);
+            }
+            if let Some(f) = self.feed_legacy {
+                let mut out = LegacyStdString { ptr: std::ptr::null() };
+                f(&mut out, obj, c_payload.as_ptr());
+                let text = if !out.ptr.is_null() {
+                    CStr::from_ptr(out.ptr).to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                };
+                if let Some(d) = self.dtor_str_legacy {
+                    d(&mut out);
+                }
+                return Ok(text);
+            }
+        }
+        Err(Error::Media("Starfish Feed symbol missing".into()))
+    }
+}
+
+struct AcbFfi {
+    _lib: *mut c_void,
+    create: unsafe extern "C" fn() -> c_long,
+    initialize: unsafe extern "C" fn(c_long, c_int, *const c_char, AcbCallback) -> bool,
+    set_media_id: unsafe extern "C" fn(c_long, *const c_char) -> bool,
+    set_sink_type: unsafe extern "C" fn(c_long, c_int) -> bool,
+    set_media_video_data: unsafe extern "C" fn(c_long, *const c_char, *mut c_long) -> c_int,
+    set_state: unsafe extern "C" fn(c_long, c_long, c_long, *mut c_long) -> c_int,
+    set_display_window:
+        unsafe extern "C" fn(c_long, c_long, c_long, c_long, c_long, bool, *mut c_long) -> c_int,
+    finalize: unsafe extern "C" fn(c_long) -> c_int,
+    destroy: unsafe extern "C" fn(c_long),
+}
+
+unsafe impl Send for AcbFfi {}
+unsafe impl Sync for AcbFfi {}
+
+impl AcbFfi {
+    #[cfg(unix)]
+    fn try_load() -> Option<Self> {
+        let c = CString::new("libAcbAPI.so.1").ok()?;
+        let handle = unsafe { dlopen(c.as_ptr(), RTLD_NOW_LOCAL) };
+        if handle.is_null() {
+            return None;
+        }
+        unsafe {
+            macro_rules! sym {
+                ($name:expr, $ty:ty) => {{
+                    let cs = CString::new($name).unwrap();
+                    let p = dlsym(handle, cs.as_ptr());
+                    if p.is_null() { return None; }
+                    std::mem::transmute::<*mut c_void, $ty>(p)
+                }};
+            }
+            Some(Self {
+                _lib: handle,
+                create: sym!("AcbAPI_create", unsafe extern "C" fn() -> c_long),
+                initialize: sym!("AcbAPI_initialize", unsafe extern "C" fn(c_long, c_int, *const c_char, AcbCallback) -> bool),
+                set_media_id: sym!("AcbAPI_setMediaId", unsafe extern "C" fn(c_long, *const c_char) -> bool),
+                set_sink_type: sym!("AcbAPI_setSinkType", unsafe extern "C" fn(c_long, c_int) -> bool),
+                set_media_video_data: sym!("AcbAPI_setMediaVideoData", unsafe extern "C" fn(c_long, *const c_char, *mut c_long) -> c_int),
+                set_state: sym!("AcbAPI_setState", unsafe extern "C" fn(c_long, c_long, c_long, *mut c_long) -> c_int),
+                set_display_window: sym!("AcbAPI_setDisplayWindow", unsafe extern "C" fn(c_long, c_long, c_long, c_long, c_long, bool, *mut c_long) -> c_int),
+                finalize: sym!("AcbAPI_finalize", unsafe extern "C" fn(c_long) -> c_int),
+                destroy: sym!("AcbAPI_destroy", unsafe extern "C" fn(c_long)),
+            })
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn try_load() -> Option<Self> {
+        None
+    }
+}
+
+struct DecoderStatus {
+    loaded: AtomicI32,
+    unloaded: AtomicI32,
+    error: AtomicI32,
+    playing: AtomicI32,
+    ended: AtomicI32,
+    resetting: AtomicI32,
+    frame_ns: AtomicI64,
+    dropped: AtomicU64,
+}
+
+impl DecoderStatus {
+    fn new() -> Self {
+        Self {
+            loaded: AtomicI32::new(0),
+            unloaded: AtomicI32::new(0),
+            error: AtomicI32::new(0),
+            playing: AtomicI32::new(0),
+            ended: AtomicI32::new(0),
+            resetting: AtomicI32::new(0),
+            frame_ns: AtomicI64::new(-1),
+            dropped: AtomicU64::new(0),
+        }
+    }
+}
+
+static ACB_DISPLAY_READY: AtomicI32 = AtomicI32::new(0);
+static LEGACY_STATUS_PTR: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn acb_display_callback(
+    _id: c_long,
+    _task: c_long,
+    event: c_long,
+    app_state: c_long,
+    play_state: c_long,
+    _reply: *const c_char,
+) {
+    if event == 1 && app_state == ACB_APP_FOREGROUND && play_state == ACB_PLAY_LOADED {
+        ACB_DISPLAY_READY.store(1, Ordering::Release);
+    }
+}
+
+fn handle_sf_event(status: &DecoderStatus, kind: c_int, value: i64) {
+    if (kind == SF_EVENT_FRAME_READY || kind == SF_EVENT_END_OF_STREAM)
+        && status.resetting.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    match kind {
+        SF_EVENT_FRAME_READY => { status.frame_ns.store(value, Ordering::Release); }
+        SF_EVENT_ERROR | SF_EVENT_ERROR_TEXT => {
+            status.error.store(if value == 0 { -1 } else { value as i32 }, Ordering::Release);
+        }
+        SF_EVENT_PRELOAD_COMPLETED | SF_EVENT_LOADED => { status.loaded.store(1, Ordering::Release); }
+        SF_EVENT_UNLOADED => { status.unloaded.store(1, Ordering::Release); }
+        SF_EVENT_SEEK_DONE => { status.resetting.store(0, Ordering::Release); }
+        SF_EVENT_PLAYING => { status.playing.store(1, Ordering::Release); }
+        SF_EVENT_PAUSED => { status.playing.store(0, Ordering::Release); }
+        SF_EVENT_END_OF_STREAM => { status.ended.store(1, Ordering::Release); }
+        SF_EVENT_DROPPED_FRAME => { status.dropped.fetch_add(1, Ordering::Relaxed); }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn starfish_cb_with_data(
+    kind: c_int,
+    value: i64,
+    _text: *const c_char,
+    user: *mut c_void,
+) {
+    if !user.is_null() {
+        let status = &*(user as *const DecoderStatus);
+        handle_sf_event(status, kind, value);
+    }
+}
+
+unsafe extern "C" fn starfish_cb_legacy(kind: c_int, value: i64, _text: *const c_char) {
+    let ptr = LEGACY_STATUS_PTR.load(Ordering::Acquire) as *const DecoderStatus;
+    if !ptr.is_null() {
+        handle_sf_event(&*ptr, kind, value);
+    }
+}
+
+pub fn build_starfish_load_json(
+    app_id: &str,
+    video_codec: &str,
+    width: u32,
+    height: u32,
+    fps: u32,
+    target_secs: f64,
+    audio_rate_hz: u32,
+    audio_channels: u8,
+) -> String {
+    let w = width.max(640);
+    let h = height.max(360);
+    let fps_val = fps.clamp(24, 60);
+    let pts_ns = (target_secs.max(0.0) * 1e9) as i64;
+    let freq_khz = (audio_rate_hz.max(8000) as f64) / 1000.0;
+    let ch = audio_channels.clamp(1, 6);
+    format!(
+        r#"{{"args":[{{"mediaTransportType":"BUFFERSTREAM","option":{{"appId":"{}","queryPosition":false,"seekMode":"keep-rate","transmission":{{"trickType":"client-side"}},"externalStreamingInfo":{{"contents":{{"format":"RAW","provider":"Chrome","codec":{{"video":"{}","audio":"AAC"}},"esInfo":{{"pauseAtDecodeTime":false,"seperatedPTS":true,"ptsToDecode":{},"videoWidth":{},"videoHeight":{},"videoFpsValue":{},"videoFpsScale":1}},"aacInfo":{{"channels":{},"format":"adts","frequency":{:.3},"profile":2}}}},"restartStreaming":false,"totalStreamSize":256,"bufferingCtrInfo":{{"preBufferByte":0,"bufferMinLevel":0,"bufferMaxLevel":0,"qBufferLevelAudio":0,"qBufferLevelVideo":0,"srcBufferLevelAudio":{{"minimum":1024,"maximum":1048576}},"srcBufferLevelVideo":{{"minimum":1024,"maximum":8388608}}}}}},"adaptiveStreaming":{{"audioOnly":false,"maxWidth":{},"maxHeight":{},"maxFrameRate":{:.6}}}}}}}]}}"#,
+        app_id, video_codec, pts_ns, w, h, fps_val, ch, freq_khz, w, h, fps_val as f64
+    )
+}
+
+struct StarfishSession {
+    sf: Arc<StarfishFfi>,
+    acb: Option<Arc<AcbFfi>>,
+    storage: Box<StarfishStorage>,
+    status: Box<DecoderStatus>,
+    acb_id: c_long,
+    display_bound: bool,
+    display_playing: bool,
+    pending_video_meta: Option<CString>,
+    eos_sent: bool,
+}
+
+impl StarfishSession {
+    fn open(
+        sf: Arc<StarfishFfi>,
+        acb: Option<Arc<AcbFfi>>,
+        app_id: &str,
+        video_codec: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+        target_secs: f64,
+        audio_rate_hz: u32,
+        audio_channels: u8,
+        area: (i32, i32, i32, i32),
+    ) -> Result<Self> {
+        let mut storage = Box::new(StarfishStorage { _data: [0u8; 4096] });
+        let status = Box::new(DecoderStatus::new());
+        let obj = storage.as_mut() as *mut StarfishStorage as *mut c_void;
+        unsafe {
+            if let Some(ctor) = sf.ctor_uid {
+                ctor(obj, std::ptr::null());
+            } else if let Some(ctor) = sf.ctor_void {
+                ctor(obj);
+            }
+        }
+        let media_id = unsafe {
+            let p = (sf.get_media_id)(obj);
+            if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+        };
+
+        let meta_str = format!(
+            r#"{{"context":"{}","content":"movie","video":{{"width":{},"height":{},"frameRate":{:.6},"scanType":"VIDEO_PROGRESSIVE","path":"network"}}}}"#,
+            media_id, width.max(640), height.max(360), fps.clamp(24, 60) as f64
+        );
+        let pending_video_meta = CString::new(meta_str).ok();
+
+        ACB_DISPLAY_READY.store(0, Ordering::Release);
+        let mut acb_id: c_long = -1;
+        if let Some(ref a) = acb {
+            let id = unsafe { (a.create)() };
+            if id >= 0 {
+                let c_app = CString::new(app_id).unwrap_or_else(|_| CString::new("com.rusttube.app").unwrap());
+                let ok_init = unsafe { (a.initialize)(id, 10, c_app.as_ptr(), acb_display_callback) };
+                if ok_init {
+                    if let Ok(c_mid) = CString::new(media_id.as_str()) {
+                        let _ = unsafe { (a.set_media_id)(id, c_mid.as_ptr()) };
+                    }
+                    let mut task: c_long = 0;
+                    let fullscreen = area.0 == 0 && area.1 == 0 && area.2 >= 1920 && area.3 >= 1080;
+                    let _ = unsafe {
+                        (a.set_display_window)(
+                            id, area.0 as c_long, area.1 as c_long,
+                            area.2.max(320) as c_long, area.3.max(180) as c_long,
+                            fullscreen, &mut task,
+                        )
+                    };
+                    acb_id = id;
+                } else {
+                    unsafe { (a.destroy)(id); }
+                }
+            }
+        }
+
+        let load_json = build_starfish_load_json(
+            app_id, video_codec, width, height, fps, target_secs, audio_rate_hz, audio_channels,
+        );
+        let c_load = CString::new(load_json).map_err(|_| Error::Media("Invalid load JSON".into()))?;
+        let status_ptr = (&*status as *const DecoderStatus) as *mut c_void;
+        let loaded_ok = unsafe {
+            let _ = (sf.notify_foreground)(obj);
+            if let Some(load_fn) = sf.load_with_data {
+                load_fn(obj, c_load.as_ptr(), starfish_cb_with_data, status_ptr)
+            } else if let Some(load_fn) = sf.load_legacy {
+                LEGACY_STATUS_PTR.store(status_ptr as u64, Ordering::Release);
+                load_fn(obj, c_load.as_ptr(), starfish_cb_legacy)
+            } else {
+                false
+            }
+        };
+        if !loaded_ok {
+            if let Some(ref a) = acb {
+                if acb_id >= 0 {
+                    unsafe { let _ = (a.finalize)(acb_id); (a.destroy)(acb_id); }
+                }
+            }
+            if let Some(dtor) = sf.dtor { unsafe { dtor(obj); } }
+            return Err(Error::Media("StarfishMediaAPIs::Load failed".into()));
+        }
+
+        Ok(Self {
+            sf, acb, storage, status, acb_id,
+            display_bound: false, display_playing: false,
+            pending_video_meta, eos_sent: false,
+        })
+    }
+
+    fn obj_ptr(&mut self) -> *mut c_void {
+        self.storage.as_mut() as *mut StarfishStorage as *mut c_void
+    }
+
+    fn poll_display(&mut self) {
+        if !self.display_bound && self.status.loaded.load(Ordering::Acquire) != 0 {
+            if let Some(ref a) = self.acb {
+                if self.acb_id >= 0 {
+                    let mut task: c_long = 0;
+                    unsafe {
+                        let _ = (a.set_sink_type)(self.acb_id, 0);
+                        let _ = (a.set_state)(self.acb_id, ACB_APP_FOREGROUND, ACB_PLAY_LOADED, &mut task);
+                    }
+                }
+            }
+            self.display_bound = true;
+        }
+        if !self.display_playing && self.acb_id >= 0 && ACB_DISPLAY_READY.load(Ordering::Acquire) != 0 {
+            if let Some(ref a) = self.acb {
+                let mut task: c_long = 0;
+                if let Some(ref meta) = self.pending_video_meta {
+                    unsafe { let _ = (a.set_media_video_data)(self.acb_id, meta.as_ptr(), &mut task); }
+                }
+                unsafe { let _ = (a.set_state)(self.acb_id, ACB_APP_FOREGROUND, ACB_PLAY_PLAYING, &mut task); }
+            }
+            self.display_playing = true;
+        }
+    }
+
+    fn feed_packet(&mut self, data: &[u8], pts_secs: f64, is_video: bool) -> Result<bool> {
+        if data.is_empty() { return Ok(true); }
+        let body = format!(
+            r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":{}}}"#,
+            data.as_ptr() as usize, data.len(),
+            (pts_secs.max(0.0) * 1e9) as i64,
+            if is_video { 1 } else { 2 }
+        );
+        let obj = self.obj_ptr();
+        let reply = self.sf.feed_json(obj, &body)?;
+        if reply.contains("BufferFull") || reply.contains("Pending") { return Ok(false); }
+        if reply.contains("Ok") { return Ok(true); }
+        Err(Error::Media(format!("Starfish Feed rejected: {}", reply)))
+    }
+
+    fn play(&mut self) -> bool { let obj = self.obj_ptr(); unsafe { (self.sf.play)(obj) } }
+    fn pause(&mut self) -> bool { let obj = self.obj_ptr(); unsafe { (self.sf.pause)(obj) } }
+
+    fn seek_ms(&mut self, target_ms: i64) -> bool {
+        if let Some(seek_fn) = self.sf.seek {
+            let msg = CString::new(format!("{}", target_ms.max(0))).unwrap();
+            self.status.resetting.store(1, Ordering::Release);
+            self.status.frame_ns.store(-1, Ordering::Release);
+            self.status.ended.store(0, Ordering::Release);
+            self.status.playing.store(0, Ordering::Release);
+            self.eos_sent = false;
+            let obj = self.obj_ptr();
+            let ok = unsafe { (self.sf.pause)(obj) && seek_fn(obj, msg.as_ptr()) };
+            if !ok { self.status.resetting.store(0, Ordering::Release); }
+            return ok;
+        }
+        false
+    }
+
+    fn set_play_rate(&mut self, rate: f32) -> bool {
+        if let Some(rate_fn) = self.sf.set_play_rate {
+            let body = format!(r#"{{"playRate":{:.6},"audioOutput":true}}"#, rate.clamp(0.5, 2.0));
+            if let Ok(c) = CString::new(body) {
+                let obj = self.obj_ptr();
+                return unsafe { rate_fn(obj, c.as_ptr()) };
+            }
+        }
+        false
+    }
+
+    fn push_eos(&mut self) {
+        if !self.eos_sent {
+            let obj = self.obj_ptr();
+            let _ = unsafe { (self.sf.push_eos)(obj) };
+            self.eos_sent = true;
+        }
+    }
+
+    fn set_window(&mut self, area: (i32, i32, i32, i32)) {
+        if let Some(ref a) = self.acb {
+            if self.acb_id >= 0 {
+                let mut task: c_long = 0;
+                let fullscreen = area.0 == 0 && area.1 == 0 && area.2 >= 1920 && area.3 >= 1080;
+                unsafe {
+                    let _ = (a.set_display_window)(
+                        self.acb_id, area.0 as c_long, area.1 as c_long,
+                        area.2.max(320) as c_long, area.3.max(180) as c_long,
+                        fullscreen, &mut task,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StarfishSession {
+    fn drop(&mut self) {
+        let obj = self.obj_ptr();
+        unsafe { let _ = (self.sf.unload)(obj); }
+        let start = Instant::now();
+        while self.status.unloaded.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(ref a) = self.acb {
+            if self.acb_id >= 0 {
+                let mut task: c_long = 0;
+                unsafe {
+                    let _ = (a.set_state)(self.acb_id, ACB_APP_BACKGROUND, ACB_PLAY_UNLOADED, &mut task);
+                    let _ = (a.finalize)(self.acb_id);
+                    (a.destroy)(self.acb_id);
+                }
+                self.acb_id = -1;
+            }
+        }
+        LEGACY_STATUS_PTR.store(0, Ordering::Release);
+        if let Some(dtor) = self.sf.dtor { unsafe { dtor(obj); } }
+    }
+}
+
+struct SharedState {
+    position_ms: AtomicU64,
+    buffered_ms: AtomicU64,
+    state: AtomicU32,
+    paused: AtomicBool,
+    muted: AtomicBool,
+    speed_x100: AtomicU32,
+    stop_flag: AtomicBool,
+    seek_target_ms: AtomicI64,
+    video_area: Mutex<(i32, i32, i32, i32)>,
+    area_dirty: AtomicBool,
+    last_error: Mutex<Option<String>>,
+}
+
+impl SharedState {
+    fn new(area: (i32, i32, i32, i32)) -> Self {
+        Self {
+            position_ms: AtomicU64::new(0), buffered_ms: AtomicU64::new(0),
+            state: AtomicU32::new(0), paused: AtomicBool::new(false),
+            muted: AtomicBool::new(false), speed_x100: AtomicU32::new(100),
+            stop_flag: AtomicBool::new(false), seek_target_ms: AtomicI64::new(-1),
+            video_area: Mutex::new(area), area_dirty: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+        }
+    }
+    fn get_area(&self) -> (i32, i32, i32, i32) {
+        self.video_area.lock().map(|g| *g).unwrap_or((0, 0, 1920, 1080))
+    }
+    fn set_state(&self, s: PlaybackState) {
+        let code = match s {
+            PlaybackState::Idle => 0, PlaybackState::Buffering => 1,
+            PlaybackState::Playing => 2, PlaybackState::Paused => 3,
+            PlaybackState::Ended => 4, PlaybackState::Error => 5,
+        };
+        self.state.store(code, Ordering::Relaxed);
+    }
+    fn get_state(&self) -> PlaybackState {
+        match self.state.load(Ordering::Relaxed) {
+            1 => PlaybackState::Buffering, 2 => PlaybackState::Playing,
+            3 => PlaybackState::Paused, 4 => PlaybackState::Ended,
+            5 => PlaybackState::Error, _ => PlaybackState::Idle,
+        }
+    }
+    fn set_error(&self, msg: String) {
+        if let Ok(mut g) = self.last_error.lock() { *g = Some(msg); }
+        self.set_state(PlaybackState::Error);
+    }
+}
+
+pub struct StarfishMediaBackend {
+    http: Arc<dyn HttpClient>,
+    sf: Option<Arc<StarfishFfi>>,
+    acb: Option<Arc<AcbFfi>>,
+    app_id: String,
+    desired_area: (i32, i32, i32, i32),
+    shared: Arc<SharedState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl StarfishMediaBackend {
+    pub fn new(http: Arc<dyn HttpClient>) -> Self {
+        let app_id = std::env::var("APPID")
+            .or_else(|_| std::env::var("WEBOS_APP_ID"))
+            .unwrap_or_else(|_| "com.rusttube.app".into());
+        let sf = StarfishFfi::try_load().map(Arc::new);
+        let acb = AcbFfi::try_load().map(Arc::new);
+        let desired_area = (0, 0, 1920, 1080);
+        Self {
+            http, sf, acb, app_id, desired_area,
+            shared: Arc::new(SharedState::new(desired_area)),
+            worker: None,
+        }
+    }
+
+    pub fn has_hardware_starfish(&self) -> bool { self.sf.is_some() }
+}
+
+impl MediaBackend for StarfishMediaBackend {
+    fn name(&self) -> &'static str {
+        if self.sf.is_some() { "Starfish HW (libplayerAPIs + AcbAPI)" } else { "Starfish Stream Demuxer (Host)" }
+    }
+
+    fn open_playback(&mut self, info: &PlaybackInfo, max_height: u32) -> Result<()> {
+        self.open_playback_with_audio(info, max_height, None)
+    }
+
+    fn open_playback_with_audio(&mut self, info: &PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
+        let _ = self.stop();
+        let selected = select_streams_with_audio(info, max_height, true, audio_idx);
+        if selected.video.is_none() && selected.hls_live_url.is_none() {
+            return Err(Error::Media("Нет поддерживаемого аппаратного H.264/AAC или HLS потока".into()));
+        }
+        self.shared = Arc::new(SharedState::new(self.desired_area));
+        self.shared.set_state(PlaybackState::Buffering);
+        let shared = self.shared.clone();
+        let http = self.http.clone();
+        let sf = self.sf.clone();
+        let acb = self.acb.clone();
+        let app_id = self.app_id.clone();
+
+        let handle = std::thread::spawn(move || {
+            if let Some(hls_url) = selected.hls_live_url {
+                run_hls_loop(&http, sf, acb, &app_id, &hls_url, max_height, &shared);
+            } else if let Some(vstream) = selected.video {
+                run_mp4_loop(&http, sf, acb, &app_id, &vstream, selected.audio.as_ref(), &shared);
+            }
+        });
+        self.worker = Some(handle);
+        Ok(())
+    }
+
+    fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        self.desired_area = (x, y, w, h);
+        if let Ok(mut g) = self.shared.video_area.lock() { *g = (x, y, w, h); }
+        self.shared.area_dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn play(&mut self) -> Result<()> {
+        self.shared.paused.store(false, Ordering::Relaxed);
+        if self.shared.get_state() == PlaybackState::Paused { self.shared.set_state(PlaybackState::Playing); }
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<()> {
+        self.shared.paused.store(true, Ordering::Relaxed);
+        if self.shared.get_state() == PlaybackState::Playing { self.shared.set_state(PlaybackState::Paused); }
+        Ok(())
+    }
+
+    fn seek_secs(&mut self, position_secs: f64) -> Result<()> {
+        let ms = (position_secs.max(0.0) * 1000.0) as i64;
+        self.shared.seek_target_ms.store(ms, Ordering::Relaxed);
+        self.shared.position_ms.store(ms as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_speed(&mut self, speed: f32) -> Result<()> {
+        self.shared.speed_x100.store((speed.clamp(0.5, 2.0) * 100.0).round() as u32, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_muted(&mut self, muted: bool) -> Result<()> {
+        self.shared.muted.store(muted, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn position_secs(&self) -> f64 { self.shared.position_ms.load(Ordering::Relaxed) as f64 / 1000.0 }
+    fn buffered_secs(&self) -> f64 { self.shared.buffered_ms.load(Ordering::Relaxed) as f64 / 1000.0 }
+    fn state(&self) -> PlaybackState { self.shared.get_state() }
+    fn last_error(&self) -> Option<String> { self.shared.last_error.lock().ok().and_then(|g| g.clone()) }
+
+    fn stop(&mut self) -> Result<()> {
+        self.shared.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.worker.take() { let _ = h.join(); }
+        self.shared.set_state(PlaybackState::Idle);
+        Ok(())
+    }
+}
+
+impl Drop for StarfishMediaBackend {
+    fn drop(&mut self) { let _ = self.stop(); }
+}
+
+struct EsPacket { data: Vec<u8>, pts_secs: f64 }
+
+fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+    let req = HttpRequest::get(url)
+        .with_header("Range", format!("bytes={}-{}", start, end))
+        .with_header("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36")
+        .with_timeout_ms(12000);
+    let resp = http.execute(&req)?;
+    if resp.status != 200 && resp.status != 206 {
+        return Err(Error::HttpStatus { status: resp.status, body: String::new() });
+    }
+    Ok(resp.body)
+}
+
+fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str) -> Result<(Mp4Init, Vec<u8>)> {
+    let mut chunk_end = 262_143u64;
+    for _ in 0..3 {
+        let bytes = fetch_range(http, url, 0, chunk_end)?;
+        let init = parse_init(&bytes);
+        let has_track = init.video.is_some() || init.audio.is_some();
+        let has_sidx = !init.segments.is_empty();
+        if has_track && (has_sidx || !init.is_fragmented || bytes.len() < chunk_end as usize) {
+            return Ok((init, bytes));
+        }
+        chunk_end = (chunk_end + 1) * 4 - 1;
+    }
+    let bytes = fetch_range(http, url, 0, 524_287)?;
+    let init = parse_init(&bytes);
+    Ok((init, bytes))
+}
+
+fn build_video_packets(samples: &[Mp4Sample], buf: &[u8], buf_base_off: u64, avc: &AvcConfig, out: &mut VecDeque<EsPacket>) {
+    for s in samples {
+        let rel = s.offset.saturating_sub(buf_base_off) as usize;
+        let end = rel.saturating_add(s.size as usize);
+        if end > buf.len() { continue; }
+        let annexb = avcc_to_annexb(avc, &buf[rel..end], s.is_keyframe);
+        if !annexb.is_empty() { out.push_back(EsPacket { data: annexb, pts_secs: s.pts_secs }); }
+    }
+}
+
+fn build_audio_packets(samples: &[Mp4Sample], buf: &[u8], buf_base_off: u64, aac: &AacConfig, out: &mut VecDeque<EsPacket>) {
+    for s in samples {
+        let rel = s.offset.saturating_sub(buf_base_off) as usize;
+        let end = rel.saturating_add(s.size as usize);
+        if end > buf.len() { continue; }
+        let adts = wrap_adts(aac, &buf[rel..end]);
+        if !adts.is_empty() { out.push_back(EsPacket { data: adts, pts_secs: s.pts_secs }); }
+    }
+}
+
+fn run_mp4_loop(
+    http: &Arc<dyn HttpClient>,
+    sf: Option<Arc<StarfishFfi>>,
+    acb: Option<Arc<AcbFfi>>,
+    app_id: &str,
+    vstream: &VideoStream,
+    astream: Option<&AudioStream>,
+    shared: &Arc<SharedState>,
+) {
+    let (v_init, v_head) = match fetch_mp4_init(http, &vstream.url) {
+        Ok(v) => v,
+        Err(e) => { shared.set_error(format!("Ошибка загрузки видеопотока: {}", e)); return; }
+    };
+    let v_track = match v_init.video.as_ref() {
+        Some(t) => t.clone(),
+        None => { shared.set_error("Не найдена H.264 видеодорожка".into()); return; }
+    };
+    let avc = match v_track.avc.clone() {
+        Some(a) => a,
+        None => { shared.set_error("Отсутствует avcC конфигурация H.264".into()); return; }
+    };
+
+    let (a_init_opt, _a_head) = if let Some(as_ref) = astream {
+        match fetch_mp4_init(http, &as_ref.url) {
+            Ok((ai, ah)) => (Some(ai), ah),
+            Err(_) => (None, Vec::new()),
+        }
+    } else if v_init.audio.is_some() {
+        (Some(v_init.clone()), v_head.clone())
+    } else {
+        (None, Vec::new())
+    };
+    let a_track = a_init_opt.as_ref().and_then(|ai| ai.audio.clone());
+    let aac = a_track.as_ref().and_then(|t| t.aac.clone()).unwrap_or(AacConfig {
+        object_type: 2, sample_rate_index: 3, sample_rate: 48000, channels: 2,
+    });
+
+    let v_codec = if vstream.codec.starts_with("vp09") || vstream.codec.starts_with("vp9") { "VP9" } else { "H264" };
+    let width = if avc.width > 0 { avc.width } else { vstream.width.max(1280) };
+    let height = if avc.height > 0 { avc.height } else { vstream.height.max(720) };
+    let fps = vstream.fps.clamp(24, 60);
+
+    let mut session = if let Some(sf_ffi) = sf {
+        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, 0.0, aac.sample_rate, aac.channels, shared.get_area()) {
+            Ok(s) => Some(s),
+            Err(e) => { shared.set_error(format!("Starfish HW: {}", e)); return; }
+        }
+    } else { None };
+
+    let mut v_queue: VecDeque<EsPacket> = VecDeque::new();
+    let mut a_queue: VecDeque<EsPacket> = VecDeque::new();
+    let mut v_seg_idx = 0usize;
+    let mut a_seg_idx = 0usize;
+    let mut v_eof = false;
+    let mut a_eof = a_track.is_none();
+
+    if !v_init.is_fragmented && !v_track.samples.is_empty() {
+        let last = v_track.samples.last().map(|s| s.offset + s.size as u64).unwrap_or(0);
+        let full = if last <= v_head.len() as u64 { v_head.clone() } else {
+            fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024)).unwrap_or(v_head.clone())
+        };
+        build_video_packets(&v_track.samples, &full, 0, &avc, &mut v_queue);
+        if let Some(ref at) = a_track { build_audio_packets(&at.samples, &full, 0, &aac, &mut a_queue); }
+        v_eof = true;
+        a_eof = true;
+    }
+
+    let mut clock_secs = 0.0f64;
+    let mut last_tick = Instant::now();
+    let mut last_play_try = Instant::now() - Duration::from_secs(1);
+    let mut applied_speed_x100 = 100u32;
+    let mut was_paused = false;
+    shared.set_state(PlaybackState::Playing);
+
+    while !shared.stop_flag.load(Ordering::Relaxed) {
+        let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
+        if seek_ms >= 0 {
+            let target_s = seek_ms as f64 / 1000.0;
+            v_queue.clear();
+            a_queue.clear();
+            if v_init.is_fragmented {
+                v_seg_idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                v_eof = false;
+            }
+            if let Some(ref ai) = a_init_opt {
+                if ai.is_fragmented {
+                    a_seg_idx = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                    a_eof = false;
+                }
+            }
+            if let Some(ref mut s) = session { let _ = s.seek_ms(seek_ms); }
+            clock_secs = target_s;
+            shared.position_ms.store(seek_ms as u64, Ordering::Relaxed);
+        }
+
+        if shared.area_dirty.swap(false, Ordering::Relaxed) {
+            if let Some(ref mut s) = session { s.set_window(shared.get_area()); }
+        }
+
+        if v_init.is_fragmented && !v_eof {
+            let v_back_pts = v_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs);
+            if v_back_pts < clock_secs + 6.0 && v_seg_idx < v_init.segments.len() {
+                let seg = &v_init.segments[v_seg_idx];
+                v_seg_idx += 1;
+                if let Ok(seg_bytes) = fetch_range(http, &vstream.url, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
+                    let samples = parse_fragment(&seg_bytes, &v_track);
+                    build_video_packets(&samples, &seg_bytes, 0, &avc, &mut v_queue);
+                }
+                if v_seg_idx >= v_init.segments.len() { v_eof = true; }
+            } else if v_init.segments.is_empty() { v_eof = true; }
+        }
+
+        if let (Some(as_ref), Some(ref ai), Some(ref at)) = (astream, &a_init_opt, &a_track) {
+            if ai.is_fragmented && !a_eof {
+                let a_back_pts = a_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs);
+                if a_back_pts < clock_secs + 6.0 && a_seg_idx < ai.segments.len() {
+                    let seg = &ai.segments[a_seg_idx];
+                    a_seg_idx += 1;
+                    if let Ok(seg_bytes) = fetch_range(http, &as_ref.url, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
+                        let samples = parse_fragment(&seg_bytes, at);
+                        build_audio_packets(&samples, &seg_bytes, 0, &aac, &mut a_queue);
+                    }
+                    if a_seg_idx >= ai.segments.len() { a_eof = true; }
+                } else if ai.segments.is_empty() { a_eof = true; }
+            }
+        }
+
+        let buf_end = v_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs);
+        shared.buffered_ms.store((buf_end * 1000.0) as u64, Ordering::Relaxed);
+        let paused = shared.paused.load(Ordering::Relaxed);
+        let speed_x100 = shared.speed_x100.load(Ordering::Relaxed);
+
+        if let Some(ref mut s) = session {
+            s.poll_display();
+            if s.status.error.load(Ordering::Acquire) != 0 {
+                shared.set_error("Ошибка аппаратного декодера Starfish".into());
+                return;
+            }
+            if paused != was_paused {
+                if paused { let _ = s.pause(); } else { let _ = s.play(); }
+                was_paused = paused;
+            }
+            if s.display_bound && speed_x100 != applied_speed_x100 {
+                let _ = s.set_play_rate(speed_x100 as f32 / 100.0);
+                applied_speed_x100 = speed_x100;
+            }
+
+            let feed_limit = clock_secs + 2.0;
+            let muted = shared.muted.load(Ordering::Relaxed);
+            while let Some(pkt) = a_queue.front() {
+                if pkt.pts_secs > feed_limit { break; }
+                if muted { a_queue.pop_front(); continue; }
+                match s.feed_packet(&pkt.data, pkt.pts_secs, false) {
+                    Ok(true) => { a_queue.pop_front(); }
+                    Ok(false) => break,
+                    Err(e) => { shared.set_error(e.to_string()); return; }
+                }
+            }
+            while let Some(pkt) = v_queue.front() {
+                if pkt.pts_secs > feed_limit { break; }
+                match s.feed_packet(&pkt.data, pkt.pts_secs, true) {
+                    Ok(true) => { v_queue.pop_front(); }
+                    Ok(false) => break,
+                    Err(e) => { shared.set_error(e.to_string()); return; }
+                }
+            }
+
+            if !paused && s.status.playing.load(Ordering::Acquire) == 0 && last_play_try.elapsed() >= Duration::from_millis(250) {
+                let _ = s.play();
+                last_play_try = Instant::now();
+            }
+
+            let frame_ns = s.status.frame_ns.load(Ordering::Acquire);
+            if frame_ns >= 0 {
+                let hw_secs = frame_ns as f64 / 1e9;
+                if hw_secs > clock_secs {
+                    clock_secs = hw_secs;
+                    shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
+                }
+                shared.set_state(if paused { PlaybackState::Paused } else { PlaybackState::Playing });
+            }
+
+            if v_eof && a_eof && v_queue.is_empty() && a_queue.is_empty() {
+                s.push_eos();
+                if s.status.ended.load(Ordering::Acquire) != 0 {
+                    shared.set_state(PlaybackState::Ended);
+                    return;
+                }
+            }
+        } else {
+            let dt = last_tick.elapsed().as_secs_f64();
+            last_tick = Instant::now();
+            if !paused {
+                clock_secs += dt * (speed_x100 as f64 / 100.0);
+                shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
+                while v_queue.front().map(|p| p.pts_secs <= clock_secs).unwrap_or(false) { v_queue.pop_front(); }
+                while a_queue.front().map(|p| p.pts_secs <= clock_secs).unwrap_or(false) { a_queue.pop_front(); }
+                if v_eof && v_queue.is_empty() { shared.set_state(PlaybackState::Ended); return; }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
+fn run_hls_loop(
+    http: &Arc<dyn HttpClient>,
+    sf: Option<Arc<StarfishFfi>>,
+    acb: Option<Arc<AcbFfi>>,
+    app_id: &str,
+    hls_url: &str,
+    max_height: u32,
+    shared: &Arc<SharedState>,
+) {
+    let master_txt = match http.execute(&HttpRequest::get(hls_url).with_timeout_ms(10000)).and_then(|r| r.text()) {
+        Ok(t) => t,
+        Err(e) => { shared.set_error(format!("HLS manifest error: {}", e)); return; }
+    };
+    let variants = parse_master_playlist(hls_url, &master_txt);
+    let media_url = select_best_variant(&variants, max_height)
+        .map(|v| v.url.clone())
+        .unwrap_or_else(|| hls_url.to_string());
+
+    let mut session = if let Some(sf_ffi) = sf {
+        StarfishSession::open(sf_ffi, acb, app_id, "H264", 1920, 1080, 30, 0.0, 48000, 2, shared.get_area()).ok()
+    } else { None };
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut clock_secs = 0.0f64;
+    shared.set_state(PlaybackState::Playing);
+
+    while !shared.stop_flag.load(Ordering::Relaxed) {
+        if let Ok(resp) = http.execute(&HttpRequest::get(&media_url).with_timeout_ms(8000)) {
+            if let Ok(txt) = resp.text() {
+                let segs = parse_media_playlist(&media_url, &txt);
+                for seg in segs {
+                    if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                    if !seen.insert(seg.url.clone()) { continue; }
+                    if let Ok(ts) = http.execute(&HttpRequest::get(&seg.url).with_timeout_ms(8000)) {
+                        let pkts = demux_mpegts(&ts.body);
+                        for p in pkts {
+                            if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                            let pts = if p.pts_secs > 0.0 { p.pts_secs } else { clock_secs };
+                            if let Some(ref mut s) = session {
+                                s.poll_display();
+                                let _ = s.feed_packet(&p.data, pts, p.is_video);
+                            }
+                        }
+                        clock_secs += seg.duration_secs.max(1.0);
+                        shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
+                        shared.buffered_ms.store(((clock_secs + 4.0) * 1000.0) as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_starfish_load_json_matches_leantube() {
+        let j = build_starfish_load_json("com.rusttube.app", "H264", 1920, 1080, 60, 12.5, 48000, 2);
+        assert!(j.contains(r#""mediaTransportType":"BUFFERSTREAM""#));
+        assert!(j.contains(r#""seperatedPTS":true"#));
+        assert!(j.contains(r#""ptsToDecode":12500000000"#));
+        assert!(j.contains(r#""format":"adts""#));
+        assert!(j.contains(r#""frequency":48.000"#));
+        assert!(j.contains(r#""seekMode":"keep-rate""#));
+        assert!(j.contains(r#""trickType":"client-side""#));
+    }
+}
