@@ -910,28 +910,126 @@ fn run_mp4_loop(
 
     let mut v_queue: VecDeque<EsPacket> = VecDeque::new();
     let mut a_queue: VecDeque<EsPacket> = VecDeque::new();
-    let mut v_seg_idx = 0usize;
-    let mut a_seg_idx = 0usize;
     let mut v_eof = false;
     let mut a_eof = a_track.is_none();
 
-    if !v_init.is_fragmented && !v_track.samples.is_empty() {
-        let last = v_track.samples.last().map(|s| s.offset + s.size as u64).unwrap_or(0);
-        let full = if last <= v_head.len() as u64 { v_head.clone() } else {
-            fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024)).unwrap_or(v_head.clone())
-        };
-        build_video_packets(&v_track.samples, &full, 0, &avc, &mut v_queue);
-        if let Some(ref at) = a_track { build_audio_packets(&at.samples, &full, 0, &aac, &mut a_queue); }
+    let v_seek_gen = Arc::new(AtomicU64::new(0));
+    let v_seek_idx = Arc::new(AtomicI64::new(-1));
+    let a_seek_gen = Arc::new(AtomicU64::new(0));
+    let a_seek_idx = Arc::new(AtomicI64::new(-1));
+
+    let v_rx = if v_init.is_fragmented && !v_init.segments.is_empty() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(6);
+        let http_v = http.clone();
+        let url_v = vstream.url.clone();
+        let segs_v = v_init.segments.clone();
+        let track_v = v_track.clone();
+        let avc_v = avc.clone();
+        let stop_v = shared.clone();
+        let gen_v = v_seek_gen.clone();
+        let sidx_v = v_seek_idx.clone();
+        std::thread::spawn(move || {
+            let mut idx = 0usize;
+            let mut cur_gen = 0u64;
+            while !stop_v.stop_flag.load(Ordering::Relaxed) {
+                let req_idx = sidx_v.swap(-1, Ordering::AcqRel);
+                if req_idx >= 0 {
+                    idx = req_idx as usize;
+                    cur_gen = gen_v.load(Ordering::Acquire);
+                }
+                if idx >= segs_v.len() {
+                    let _ = tx.send((cur_gen, Vec::new(), true));
+                    while !stop_v.stop_flag.load(Ordering::Relaxed) && sidx_v.load(Ordering::Acquire) < 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    continue;
+                }
+                let seg = &segs_v[idx];
+                idx += 1;
+                if let Ok(seg_bytes) = fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
+                    let samples = parse_fragment(&seg_bytes, &track_v);
+                    let mut pkts = VecDeque::with_capacity(samples.len());
+                    build_video_packets(&samples, &seg_bytes, 0, &avc_v, &mut pkts);
+                    let eof = idx >= segs_v.len();
+                    if tx.send((cur_gen, pkts.into(), eof)).is_err() { break; }
+                } else {
+                    std::thread::sleep(Duration::from_millis(80));
+                    idx = idx.saturating_sub(1);
+                }
+            }
+        });
+        Some(rx)
+    } else {
+        if !v_init.is_fragmented && !v_track.samples.is_empty() {
+            let last = v_track.samples.last().map(|s| s.offset + s.size as u64).unwrap_or(0);
+            let full = if last <= v_head.len() as u64 { v_head.clone() } else {
+                fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024)).unwrap_or(v_head.clone())
+            };
+            build_video_packets(&v_track.samples, &full, 0, &avc, &mut v_queue);
+            if let Some(ref at) = a_track { build_audio_packets(&at.samples, &full, 0, &aac, &mut a_queue); }
+        }
         v_eof = true;
         a_eof = true;
-    }
+        None
+    };
 
+    let a_rx = if let (Some(as_ref), Some(ref ai), Some(ref at)) = (astream, &a_init_opt, &a_track) {
+        if ai.is_fragmented && !ai.segments.is_empty() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(8);
+            let http_a = http.clone();
+            let url_a = as_ref.url.clone();
+            let segs_a = ai.segments.clone();
+            let track_a = at.clone();
+            let aac_a = aac.clone();
+            let stop_a = shared.clone();
+            let gen_a = a_seek_gen.clone();
+            let sidx_a = a_seek_idx.clone();
+            std::thread::spawn(move || {
+                let mut idx = 0usize;
+                let mut cur_gen = 0u64;
+                while !stop_a.stop_flag.load(Ordering::Relaxed) {
+                    let req_idx = sidx_a.swap(-1, Ordering::AcqRel);
+                    if req_idx >= 0 {
+                        idx = req_idx as usize;
+                        cur_gen = gen_a.load(Ordering::Acquire);
+                    }
+                    if idx >= segs_a.len() {
+                        let _ = tx.send((cur_gen, Vec::new(), true));
+                        while !stop_a.stop_flag.load(Ordering::Relaxed) && sidx_a.load(Ordering::Acquire) < 0 {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        continue;
+                    }
+                    let seg = &segs_a[idx];
+                    idx += 1;
+                    if let Ok(seg_bytes) = fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
+                        let samples = parse_fragment(&seg_bytes, &track_a);
+                        let mut pkts = VecDeque::with_capacity(samples.len());
+                        build_audio_packets(&samples, &seg_bytes, 0, &aac_a, &mut pkts);
+                        let eof = idx >= segs_a.len();
+                        if tx.send((cur_gen, pkts.into(), eof)).is_err() { break; }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(80));
+                        idx = idx.saturating_sub(1);
+                    }
+                }
+            });
+            Some(rx)
+        } else {
+            a_eof = true;
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut cur_seek_gen = 0u64;
     let mut clock_secs = 0.0f64;
     let mut last_tick = Instant::now();
     let mut last_play_try = Instant::now() - Duration::from_secs(1);
-    let mut applied_speed_x100 = 100u32;
+    let mut applied_speed_x100 = 0u32;
     let mut was_paused = false;
-    shared.set_state(PlaybackState::Playing);
+    shared.set_state(PlaybackState::Buffering);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
         let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
@@ -939,13 +1037,18 @@ fn run_mp4_loop(
             let target_s = seek_ms as f64 / 1000.0;
             v_queue.clear();
             a_queue.clear();
+            cur_seek_gen += 1;
             if v_init.is_fragmented {
-                v_seg_idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                let idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                v_seek_gen.store(cur_seek_gen, Ordering::Release);
+                v_seek_idx.store(idx as i64, Ordering::Release);
                 v_eof = false;
             }
             if let Some(ref ai) = a_init_opt {
                 if ai.is_fragmented {
-                    a_seg_idx = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                    let idx = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                    a_seek_gen.store(cur_seek_gen, Ordering::Release);
+                    a_seek_idx.store(idx as i64, Ordering::Release);
                     a_eof = false;
                 }
             }
@@ -958,31 +1061,30 @@ fn run_mp4_loop(
             if let Some(ref mut s) = session { s.set_window(shared.get_area()); }
         }
 
-        if v_init.is_fragmented && !v_eof {
-            let v_back_pts = v_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs);
-            if v_back_pts < clock_secs + 6.0 && v_seg_idx < v_init.segments.len() {
-                let seg = &v_init.segments[v_seg_idx];
-                v_seg_idx += 1;
-                if let Ok(seg_bytes) = fetch_range(http, &vstream.url, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
-                    let samples = parse_fragment(&seg_bytes, &v_track);
-                    build_video_packets(&samples, &seg_bytes, 0, &avc, &mut v_queue);
-                }
-                if v_seg_idx >= v_init.segments.len() { v_eof = true; }
-            } else if v_init.segments.is_empty() { v_eof = true; }
-        }
-
-        if let (Some(as_ref), Some(ref ai), Some(ref at)) = (astream, &a_init_opt, &a_track) {
-            if ai.is_fragmented && !a_eof {
-                let a_back_pts = a_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs);
-                if a_back_pts < clock_secs + 6.0 && a_seg_idx < ai.segments.len() {
-                    let seg = &ai.segments[a_seg_idx];
-                    a_seg_idx += 1;
-                    if let Ok(seg_bytes) = fetch_range(http, &as_ref.url, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
-                        let samples = parse_fragment(&seg_bytes, at);
-                        build_audio_packets(&samples, &seg_bytes, 0, &aac, &mut a_queue);
+        if let Some(ref rx) = v_rx {
+            while v_queue.len() < 480 {
+                match rx.try_recv() {
+                    Ok((g, pkts, eof)) => {
+                        if g == cur_seek_gen {
+                            v_queue.extend(pkts);
+                            if eof { v_eof = true; }
+                        }
                     }
-                    if a_seg_idx >= ai.segments.len() { a_eof = true; }
-                } else if ai.segments.is_empty() { a_eof = true; }
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(ref rx) = a_rx {
+            while a_queue.len() < 900 {
+                match rx.try_recv() {
+                    Ok((g, pkts, eof)) => {
+                        if g == cur_seek_gen {
+                            a_queue.extend(pkts);
+                            if eof { a_eof = true; }
+                        }
+                    }
+                    Err(_) => break,
+                }
             }
         }
 
@@ -1006,7 +1108,8 @@ fn run_mp4_loop(
                 applied_speed_x100 = speed_x100;
             }
 
-            let feed_limit = clock_secs + 2.0;
+            let hw_started = s.status.frame_ns.load(Ordering::Acquire) >= 0;
+            let feed_limit = clock_secs + if hw_started { 6.0 } else { 8.0 };
             let muted = shared.muted.load(Ordering::Relaxed);
             while let Some(pkt) = a_queue.front() {
                 if pkt.pts_secs > feed_limit { break; }
@@ -1059,7 +1162,7 @@ fn run_mp4_loop(
                 if v_eof && v_queue.is_empty() { shared.set_state(PlaybackState::Ended); return; }
             }
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 
