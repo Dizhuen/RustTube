@@ -126,7 +126,15 @@ fn parse_vtt_ts(ts: &str) -> Option<u64> {
     };
     let sec_parts: Vec<&str> = s_part.split('.').collect();
     let s = sec_parts[0].parse::<u64>().ok()?;
-    let ms = sec_parts.get(1).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    let ms = sec_parts.get(1).map(|f| {
+        let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
+        match digits.len() {
+            1 => digits.parse::<u64>().unwrap_or(0) * 100,
+            2 => digits.parse::<u64>().unwrap_or(0) * 10,
+            3 => digits.parse::<u64>().unwrap_or(0),
+            _ => 0,
+        }
+    }).unwrap_or(0);
     Some(((h * 3600 + m * 60 + s) * 1000) + ms)
 }
 
