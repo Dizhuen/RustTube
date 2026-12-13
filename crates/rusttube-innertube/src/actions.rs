@@ -1,4 +1,4 @@
-//! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings.
+//! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings, and account info.
 
 use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, parse_feed_page};
 use rusttube_core::error::{Error, Result};
@@ -11,8 +11,8 @@ use rusttube_core::models::{
 impl InnerTubeClient {
     pub fn browse_playlist(&self, playlist_id: &str) -> Result<Playlist> {
         let bid = if playlist_id.starts_with("VL") { playlist_id.to_string() } else { format!("VL{}", playlist_id) };
-        let root = self.post("browse", ClientProfile::Web, vec![("browseId", JsonValue::String(bid))])
-            .or_else(|_| self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(format!("VL{}", playlist_id)))]))?;
+        let root = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(bid.clone()))])
+            .or_else(|_| self.post("browse", ClientProfile::Web, vec![("browseId", JsonValue::String(bid))]))?;
         let feed = parse_feed_page(&root);
         let items: Vec<VideoItem> = feed.shelves.into_iter().flat_map(|s| s.items).collect();
         Ok(Playlist {
@@ -24,7 +24,13 @@ impl InnerTubeClient {
     }
 
     pub fn search(&self, query: &str) -> Result<FeedPage> {
-        for profile in [ClientProfile::TvHtml5, ClientProfile::Web] {
+        // Exact Leantube search routing: TVHTML5 when signed in, WEB when signed out (with cross-fallback)
+        let order = if self.is_signed_in() {
+            [ClientProfile::TvHtml5, ClientProfile::Web]
+        } else {
+            [ClientProfile::Web, ClientProfile::TvHtml5]
+        };
+        for profile in order {
             if let Ok(root) = self.post("search", profile, vec![("query", JsonValue::String(query.into()))]) {
                 let mut feed = parse_feed_page(&root);
                 if feed.shelves.is_empty() {
@@ -50,7 +56,17 @@ impl InnerTubeClient {
 
     pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> {
         let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
-        for profile in [ClientProfile::AndroidVr, ClientProfile::Ios, ClientProfile::TvHtml5, ClientProfile::TvEmbedded] {
+        // Leantube player order: VisionOS (when visitorData available) -> Android -> AndroidVr -> Ios -> TvHtml5
+        let mut profiles = Vec::with_capacity(5);
+        if self.has_visitor_data() {
+            profiles.push(ClientProfile::VisionOs);
+        }
+        profiles.push(ClientProfile::Android);
+        profiles.push(ClientProfile::AndroidVr);
+        profiles.push(ClientProfile::Ios);
+        profiles.push(ClientProfile::TvHtml5);
+
+        for profile in profiles {
             let fields = vec![
                 ("videoId", JsonValue::String(video_id.into())),
                 ("contentCheckOk", JsonValue::Bool(true)),
@@ -112,10 +128,12 @@ impl InnerTubeClient {
     pub fn fetch_search_suggestions(&self, query: &str) -> Vec<String> {
         let q = query.trim();
         if q.is_empty() { return Vec::new(); }
-        let host = concat!("suggestqueries", "-clients6.youtube.com");
         let url = format!(
-            "https://{}/complete/search?client=youtube&ds=yt&hl={}&gl={}&q={}",
-            host, self.language.read().map(|g| g.code()).unwrap_or("ru"), self.region.read().map(|g| g.clone()).unwrap_or_else(|_| "RU".into()), url_encode(q)
+            "{}?client=youtube&ds=yt&hl={}&gl={}&q={}",
+            concat!("https:", "/", "/suggestqueries-clients6.youtube.com/complete/search"),
+            self.language.read().map(|g| g.code()).unwrap_or("ru"),
+            self.region.read().map(|g| g.clone()).unwrap_or_else(|_| "RU".into()),
+            url_encode(q)
         );
         let resp = match self.http.execute(&HttpRequest::get(url).with_timeout_ms(4000)) {
             Ok(r) if r.status >= 200 && r.status < 300 => r,
@@ -137,7 +155,12 @@ impl InnerTubeClient {
     }
 
     pub fn search_filtered(&self, query: &str, filter: SearchFilter) -> Result<FeedPage> {
-        for profile in [ClientProfile::TvHtml5, ClientProfile::Web] {
+        let order = if self.is_signed_in() {
+            [ClientProfile::TvHtml5, ClientProfile::Web]
+        } else {
+            [ClientProfile::Web, ClientProfile::TvHtml5]
+        };
+        for profile in order {
             let mut fields = vec![("query", JsonValue::String(query.into()))];
             if let Some(p) = filter.innertube_params() {
                 fields.push(("params", JsonValue::String(p.into())));
@@ -186,19 +209,13 @@ impl InnerTubeClient {
         let avatar_url = root.path(&["metadata", "channelMetadataRenderer", "avatar", "thumbnails"])
             .and_then(JsonValue::as_array).and_then(|a| a.last())
             .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
-        let banner_url = root.path(&["header", "c4TabbedHeaderRenderer", "banner", "thumbnails"])
-            .or_else(|| root.path(&["header", "pageHeaderRenderer", "content", "pageHeaderViewModel", "banner", "imageBannerViewModel", "image", "sources"]))
-            .and_then(JsonValue::as_array).and_then(|a| a.last())
-            .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
         let mut tabs: Vec<(String, String)> = Vec::new();
         if let Some(arr) = root.path(&["contents", "twoColumnBrowseResultsRenderer", "tabs"]).and_then(JsonValue::as_array) {
             for t in arr {
                 if let Some(tr) = t.get("tabRenderer") {
-                    if let (Some(title), Some(params)) = (
-                        tr.get("title").and_then(JsonValue::as_str),
-                        tr.path(&["endpoint", "browseEndpoint", "params"]).and_then(JsonValue::as_str),
-                    ) {
-                        tabs.push((title.to_string(), params.to_string()));
+                    if let Some(tt) = tr.get("title").and_then(JsonValue::as_str) {
+                        let tp = tr.path(&["endpoint", "browseEndpoint", "params"]).and_then(JsonValue::as_str).unwrap_or("").to_string();
+                        tabs.push((tt.to_string(), tp));
                     }
                 }
             }
@@ -211,6 +228,10 @@ impl InnerTubeClient {
                 ("Плейлисты".into(), "EglwbGF5bGlzdHPyBgQKAkIA".into()),
             ];
         }
+        let banner_url = root.path(&["header", "c4TabbedHeaderRenderer", "banner", "thumbnails"])
+            .or_else(|| root.path(&["header", "pageHeaderRenderer", "content", "pageHeaderViewModel", "banner", "imageBannerViewModel", "image", "sources"]))
+            .and_then(JsonValue::as_array).and_then(|a| a.last())
+            .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
         let mut shelves = feed.shelves;
         if shelves.is_empty() {
             let mut loose = Vec::new();
@@ -273,7 +294,7 @@ impl InnerTubeClient {
             ("action", JsonValue::String("ACTION_ADD_VIDEO".into())),
             ("addedVideoId", JsonValue::String(video_id.into())),
         ]);
-        let _ = self.post("browse/edit_playlist", ClientProfile::Web, vec![
+        let _ = self.post("browse/edit_playlist", ClientProfile::TvHtml5, vec![
             ("playlistId", JsonValue::String("WL".into())),
             ("actions", JsonValue::Array(vec![action])),
         ])?;
@@ -285,22 +306,25 @@ impl InnerTubeClient {
             ("action", JsonValue::String("ACTION_REMOVE_VIDEO_BY_VIDEO_ID".into())),
             ("removedVideoId", JsonValue::String(video_id.into())),
         ]);
-        let _ = self.post("browse/edit_playlist", ClientProfile::Web, vec![
+        let _ = self.post("browse/edit_playlist", ClientProfile::TvHtml5, vec![
             ("playlistId", JsonValue::String("WL".into())),
             ("actions", JsonValue::Array(vec![action])),
         ])?;
         Ok(())
     }
 
+    /// Leantube `account_info`: queries `account/accounts_list` with TVHTML5, falling back to `account/account_menu`.
     pub fn fetch_account_info(&self) -> (Option<String>, Option<String>, Option<String>) {
-        let root = match self
-            .post("account/account_menu", ClientProfile::TvHtml5, Vec::new())
-            .or_else(|_| self.post("account/account_menu", ClientProfile::Web, Vec::new()))
-        {
-            Ok(r) => r,
-            Err(_) => return (None, None, None),
-        };
-        parse_account_menu(&root)
+        if let Ok(root) = self.post("account/accounts_list", ClientProfile::TvHtml5, Vec::new()) {
+            let info = parse_account_menu(&root);
+            if info.0.is_some() {
+                return info;
+            }
+        }
+        if let Ok(root) = self.post("account/account_menu", ClientProfile::TvHtml5, Vec::new()) {
+            return parse_account_menu(&root);
+        }
+        (None, None, None)
     }
 
     pub fn fetch_account_name(&self) -> Option<String> {
@@ -309,29 +333,59 @@ impl InnerTubeClient {
 }
 
 pub fn parse_account_menu(root: &JsonValue) -> (Option<String>, Option<String>, Option<String>) {
-    let mut out: (Option<String>, Option<String>, Option<String>) = (None, None, None);
-    fn find_info(n: &JsonValue, out: &mut (Option<String>, Option<String>, Option<String>)) {
-        if out.0.is_some() { return; }
+    fn normalize_url(u: &str) -> String {
+        if u.starts_with("//") {
+            format!("https:{}", u)
+        } else {
+            u.to_string()
+        }
+    }
+    fn extract_thumb(h: &JsonValue) -> Option<String> {
+        h.path(&["accountPhoto", "thumbnails"])
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.last())
+            .and_then(|t| t.get("url"))
+            .and_then(JsonValue::as_str)
+            .map(normalize_url)
+    }
+
+    let mut selected: (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    let mut fallback: (Option<String>, Option<String>, Option<String>) = (None, None, None);
+
+    fn find_info(
+        n: &JsonValue,
+        selected: &mut (Option<String>, Option<String>, Option<String>),
+        fallback: &mut (Option<String>, Option<String>, Option<String>),
+    ) {
+        if selected.0.is_some() { return; }
         match n {
             JsonValue::Object(m) => {
                 if let Some(h) = m.get("activeAccountHeaderRenderer") {
-                    out.0 = h.get("accountName").and_then(JsonValue::yt_text);
-                    out.1 = h.get("channelHandle").and_then(JsonValue::yt_text)
+                    selected.0 = h.get("accountName").and_then(JsonValue::yt_text);
+                    selected.1 = h.get("channelHandle").and_then(JsonValue::yt_text)
                         .or_else(|| h.get("email").and_then(JsonValue::yt_text));
-                    out.2 = h.path(&["accountPhoto", "thumbnails"])
-                        .and_then(JsonValue::as_array)
-                        .and_then(|arr| arr.last())
-                        .and_then(|t| t.get("url"))
-                        .and_then(JsonValue::as_str)
-                        .map(|u| if u.starts_with("//") { format!("https:{}", u) } else { u.to_string() });
+                    selected.2 = extract_thumb(h);
                     return;
                 }
-                for v in m.values() { find_info(v, out); }
+                if let Some(acc) = m.get("accountItem") {
+                    let is_sel = acc.get("isSelected").and_then(JsonValue::as_bool).unwrap_or(false);
+                    let name = acc.get("accountName").and_then(JsonValue::yt_text);
+                    let handle = acc.get("accountByline").and_then(JsonValue::yt_text)
+                        .or_else(|| acc.get("channelHandle").and_then(JsonValue::yt_text));
+                    let photo = extract_thumb(acc);
+                    if is_sel && name.is_some() {
+                        *selected = (name, handle, photo);
+                        return;
+                    } else if fallback.0.is_none() && name.is_some() {
+                        *fallback = (name, handle, photo);
+                    }
+                }
+                for v in m.values() { find_info(v, selected, fallback); }
             }
-            JsonValue::Array(a) => for i in a { find_info(i, out); },
+            JsonValue::Array(a) => for i in a { find_info(i, selected, fallback); },
             _ => {}
         }
     }
-    find_info(root, &mut out);
-    out
+    find_info(root, &mut selected, &mut fallback);
+    if selected.0.is_some() { selected } else { fallback }
 }
