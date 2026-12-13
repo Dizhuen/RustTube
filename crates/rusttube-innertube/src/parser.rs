@@ -19,13 +19,20 @@ pub(crate) fn ensure_default_chips(feed: &mut FeedPage, lang: Language) {
 }
 
 pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
+    if root.get("error").is_some() {
+        return FeedPage { chips: Vec::new(), shelves: Vec::new(), continuation_token: None };
+    }
+    let container = ["continuationContents", "contents", "onResponseReceivedActions", "onResponseReceivedEndpoints", "onResponseReceivedCommands"]
+        .iter()
+        .find_map(|k| root.get(k))
+        .unwrap_or(root);
     let mut chips = Vec::new();
     let mut shelves = Vec::new();
-    collect_chips(root, &mut chips);
-    collect_shelves(root, &mut shelves);
+    collect_chips(container, &mut chips);
+    collect_shelves(container, &mut shelves);
     if shelves.is_empty() {
         let mut items = Vec::new();
-        collect_videos(root, &mut items);
+        collect_videos(container, &mut items);
         if !items.is_empty() {
             for (idx, chunk) in items.chunks(8).enumerate() {
                 let title = match idx {
@@ -73,6 +80,11 @@ fn collect_shelves(node: &JsonValue, out: &mut Vec<Shelf>) {
     match node {
         JsonValue::Object(map) => {
             if ad_filter::is_ad_node(node) { return; }
+            if let Some(tr) = map.get("tabRenderer") {
+                if tr.get("selected").and_then(JsonValue::as_bool) == Some(false) {
+                    return;
+                }
+            }
             for key in ["shelfRenderer", "richShelfRenderer", "reelShelfRenderer"] {
                 if let Some(shelf) = map.get(key) {
                     let title = shelf.get("title").and_then(JsonValue::yt_text)
@@ -99,8 +111,12 @@ pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
         JsonValue::Object(map) => {
             if ad_filter::is_ad_node(node) { return; }
             if let Some(tile) = map.get("tileRenderer") {
-                if let Some(vid) = tile.get("contentId").and_then(JsonValue::as_str) {
-                    let playlist_id = tile.path(&["onSelectCommand", "watchEndpoint", "playlistId"]).and_then(JsonValue::as_str).map(str::to_string);
+                let vid_opt = tile.path(&["onSelectCommand", "watchEndpoint", "videoId"]).and_then(JsonValue::as_str)
+                    .or_else(|| tile.get("contentId").and_then(JsonValue::as_str));
+                if let Some(vid) = vid_opt {
+                    let playlist_id = tile.path(&["onSelectCommand", "watchEndpoint", "playlistId"]).and_then(JsonValue::as_str)
+                        .or_else(|| tile.path(&["onSelectCommand", "browseEndpoint", "browseId"]).and_then(JsonValue::as_str).filter(|b| b.starts_with("VL")))
+                        .map(str::to_string);
                     let is_mix = playlist_id.as_deref().map(|p| p.starts_with("RD")).unwrap_or(false);
                     let meta = tile.path(&["metadata", "tileMetadataRenderer"]);
                     let title = meta.and_then(|m| m.get("title")).and_then(JsonValue::yt_text).unwrap_or_else(|| vid.to_string());
@@ -125,6 +141,7 @@ pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
                     }
                     let mut duration_text = None;
                     let mut is_live = false;
+                    let mut watched_progress = 0.0f32;
                     if let Some(overlays) = tile.path(&["header", "tileHeaderRenderer", "thumbnailOverlays"]).and_then(JsonValue::as_array) {
                         for ov in overlays {
                             if let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") {
@@ -134,8 +151,17 @@ pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
                                     duration_text = Some(t);
                                 }
                             }
+                            if let Some(pct) = ov.path(&["thumbnailOverlayResumePlaybackRenderer", "percentDurationWatched"]).and_then(JsonValue::as_f64)
+                                .or_else(|| ov.path(&["thumbnailOverlayProgressBarViewModel", "startPercent"]).and_then(JsonValue::as_f64))
+                            {
+                                watched_progress = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                            }
                         }
                     }
+                    let real_thumb = tile.path(&["header", "tileHeaderRenderer", "thumbnail", "thumbnails"])
+                        .and_then(JsonValue::as_array)
+                        .and_then(|arr| arr.iter().rev().find_map(|t| t.get("url").and_then(JsonValue::as_str).filter(|u| u.starts_with("http"))))
+                        .map(str::to_string);
 let channel_id = tile
     .path(&["onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items"])
                         .and_then(JsonValue::as_array)
@@ -163,9 +189,9 @@ let channel_id = tile
                         });
                     push_unique(out, VideoItem {
                         video_id: vid.to_string(), title, channel_name, channel_id,
-                        channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                        channel_avatar_url: None, thumbnail_url: real_thumb.unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)),
                         duration_text, duration_secs: None, views_text, published_text,
-                        is_live, is_short: false, is_mix, playlist_id, watched_progress: 0.0, badges: Vec::new(),
+                        is_live, is_short: false, is_mix, playlist_id, watched_progress, badges: Vec::new(),
                     });
                 }
                 return;
