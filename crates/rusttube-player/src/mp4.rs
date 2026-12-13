@@ -67,7 +67,9 @@ pub fn parse_init(data: &[u8]) -> Mp4Init {
                 }
             }
         } else if &kind == b"sidx" {
-            parse_sidx(body, abs_off + 8 + body.len() as u64, &mut init.segments);
+            let hdr_sz = if abs_off as usize + 4 <= data.len() && be32(data, abs_off as usize) == 1 { 16u64 } else { 8u64 };
+            let box_end = abs_off + hdr_sz + body.len() as u64;
+            parse_sidx(body, box_end, &mut init.segments);
             init.is_fragmented = true;
         }
     }
@@ -132,7 +134,7 @@ fn parse_stbl(stbl: &[u8], info: &mut Mp4TrackInfo) {
                         let (width, height) = (be16(eb, 24) as u32, be16(eb, 26) as u32);
                         for (sk, sb, _) in BoxIter::new(&eb[78..], 0) { if &sk == b"avcC" { info.avc = parse_avcc(sb, width, height); } }
                     } else if &ek == b"mp4a" && eb.len() >= 28 {
-                        let channels = be16(eb, 16).max(2) as u8;
+                        let channels = be16(eb, 16).max(1) as u8;
                         let sample_rate = be16(eb, 24) as u32;
                         let mut aac = AacConfig { object_type: 2, sample_rate_index: rate_to_index(sample_rate), sample_rate: if sample_rate > 0 { sample_rate } else { 44100 }, channels };
                         for (sk, sb, _) in BoxIter::new(&eb[28..], 0) { if &sk == b"esds" { if let Some(parsed) = parse_esds_aac(sb) { aac = parsed; } } }
@@ -207,38 +209,88 @@ fn parse_avcc(b: &[u8], width: u32, height: u32) -> Option<AvcConfig> {
 
 fn rate_to_index(rate: u32) -> u8 { AAC_RATES.iter().position(|&r| r == rate).unwrap_or(4) as u8 }
 
+fn read_esds_len(b: &[u8], p: &mut usize) -> Option<usize> {
+    let mut len = 0usize;
+    for _ in 0..4 {
+        if *p >= b.len() { return None; }
+        let byte = b[*p];
+        *p += 1;
+        len = (len << 7) | (byte & 0x7F) as usize;
+        if (byte & 0x80) == 0 { return Some(len); }
+    }
+    Some(len)
+}
+
 fn parse_esds_aac(b: &[u8]) -> Option<AacConfig> {
-    for i in 4..b.len().saturating_sub(3) {
-        if b[i] == 0x05 {
-            let (mut p, mut len) = (i + 1, 0usize);
-            for _ in 0..4 {
-                if p >= b.len() { return None; }
-                let byte = b[p]; p += 1;
-                len = (len << 7) | (byte & 0x7F) as usize;
-                if (byte & 0x80) == 0 { break; }
+    if b.len() < 10 { return None; }
+    let mut p = 4usize; // skip version + flags
+    while p < b.len() {
+        let tag = b[p];
+        p += 1;
+        let len = read_esds_len(b, &mut p)?;
+        let end = (p + len).min(b.len());
+        match tag {
+            0x03 => {
+                // ES_Descriptor: skip ES_ID (2) + flags (1) + optional fields
+                if p + 3 > end { return None; }
+                let flags = b[p + 2];
+                p += 3;
+                if (flags & 0x80) != 0 { p = (p + 2).min(end); }
+                if (flags & 0x40) != 0 && p < end { let ulen = b[p] as usize; p = (p + 1 + ulen).min(end); }
+                if (flags & 0x20) != 0 { p = (p + 2).min(end); }
             }
-            if len >= 2 && p + 2 <= b.len() {
-                let (b0, b1) = (b[p], b[p + 1]);
-                let obj = (b0 >> 3) & 0x1F;
-                let freq_idx = ((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01);
-                let chan = (b1 >> 3) & 0x0F;
-                if (freq_idx as usize) < AAC_RATES.len() && chan > 0 {
-                    return Some(AacConfig { object_type: obj.max(2), sample_rate_index: freq_idx, sample_rate: AAC_RATES[freq_idx as usize], channels: chan });
+            0x04 => {
+                // DecoderConfigDescriptor: skip 13-byte header then descend into child descriptors
+                if p + 13 > end { return None; }
+                p += 13;
+            }
+            0x05 => {
+                if len >= 2 && p + 2 <= end {
+                    let b0 = b[p];
+                    let b1 = b[p + 1];
+                    let obj = (b0 >> 3) & 0x1F;
+                    let freq_idx = ((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01);
+                    let chan = (b1 >> 3) & 0x0F;
+                    if (freq_idx as usize) < AAC_RATES.len() && chan > 0 {
+                        return Some(AacConfig {
+                            object_type: obj.max(2),
+                            sample_rate_index: freq_idx,
+                            sample_rate: AAC_RATES[freq_idx as usize],
+                            channels: chan,
+                        });
+                    }
                 }
+                return None;
             }
+            _ => { p = end; }
         }
     }
     None
 }
 
+/// Parses a single fMP4 segment (`moof` + `mdat`) and returns samples with byte offsets relative to `segment_bytes`.
 pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Sample> {
     let mut out = Vec::new();
     let ts = track.timescale.max(1) as f64;
-    let (mut base_decode_time, mut def_dur, mut def_sz, mut mdat_payload_offset) = (0u64, track.default_sample_duration, track.default_sample_size, 0u64);
-    for (k, _b, off) in BoxIter::new(segment_bytes, 0) { if &k == b"mdat" { mdat_payload_offset = off + 8; } }
-    for (k, b, off) in BoxIter::new(segment_bytes, 0) {
+    let boxes: Vec<([u8; 4], &[u8], u64)> = BoxIter::new(segment_bytes, 0).collect();
+
+    for (bi, &(k, b, off)) in boxes.iter().enumerate() {
         if &k == b"moof" {
             let moof_start = off;
+            let mut base_decode_time: u64 = 0;
+            let mut def_dur = track.default_sample_duration;
+            let mut def_sz = track.default_sample_size;
+            let mut def_flags: u32 = 0;
+            let mut base_data_offset: Option<u64> = None;
+            let next_mdat_payload: u64 = boxes[bi + 1..]
+                .iter()
+                .find(|(mk, _, _)| mk == b"mdat")
+                .map(|(_, _, moff)| {
+                    let hdr = if (*moff as usize) + 4 <= segment_bytes.len() && be32(segment_bytes, *moff as usize) == 1 { 16u64 } else { 8u64 };
+                    moff + hdr
+                })
+                .unwrap_or(0);
+
             for (tk, tb, _) in BoxIter::new(b, off + 8) {
                 if &tk == b"traf" {
                     let mut trun_data_offset: Option<i32> = None;
@@ -246,34 +298,52 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                         if &ck == b"tfhd" && cb.len() >= 8 {
                             let flags = be32(cb, 0) & 0x00FF_FFFF;
                             let mut p = 8usize;
-                            if (flags & 0x01) != 0 { p += 8; }
+                            if (flags & 0x01) != 0 && p + 8 <= cb.len() { base_data_offset = Some(be64(cb, p)); p += 8; }
                             if (flags & 0x02) != 0 { p += 4; }
                             if (flags & 0x08) != 0 && p + 4 <= cb.len() { def_dur = be32(cb, p); p += 4; }
-                            if (flags & 0x10) != 0 && p + 4 <= cb.len() { def_sz = be32(cb, p); }
+                            if (flags & 0x10) != 0 && p + 4 <= cb.len() { def_sz = be32(cb, p); p += 4; }
+                            if (flags & 0x20) != 0 && p + 4 <= cb.len() { def_flags = be32(cb, p); }
                         } else if &ck == b"tfdt" && cb.len() >= 8 {
-                            base_decode_time = if cb[0] == 1 && cb.len() >= 12 { be64(cb, 4) } else { be32(cb, 4) as u64 };
+                            let ver = cb[0];
+                            base_decode_time = if ver == 1 && cb.len() >= 12 { be64(cb, 4) } else { be32(cb, 4) as u64 };
                         } else if &ck == b"trun" && cb.len() >= 8 {
                             let flags = be32(cb, 0) & 0x00FF_FFFF;
                             let count = be32(cb, 4) as usize;
                             let mut p = 8usize;
-                            if (flags & 0x01) != 0 && p + 4 <= cb.len() { trun_data_offset = Some(be32(cb, p) as i32); p += 4; }
-                            let mut first_flags = 0u32;
-                            if (flags & 0x04) != 0 && p + 4 <= cb.len() { first_flags = be32(cb, p); p += 4; }
-                            let mut cur_off = match trun_data_offset { Some(rel) => (moof_start as i64 + rel as i64).max(0) as u64, None => mdat_payload_offset };
+                            if (flags & 0x01) != 0 && p + 4 <= cb.len() {
+                                trun_data_offset = Some(be32(cb, p) as i32);
+                                p += 4;
+                            }
+                            let mut first_flags = def_flags;
+                            if (flags & 0x04) != 0 && p + 4 <= cb.len() {
+                                first_flags = be32(cb, p);
+                                p += 4;
+                            }
+                            let base_off = base_data_offset.unwrap_or(moof_start);
+                            let mut cur_off = match trun_data_offset {
+                                Some(rel) => (base_off as i64 + rel as i64).max(0) as u64,
+                                None => next_mdat_payload,
+                            };
                             let mut cur_dts = base_decode_time;
                             for i in 0..count {
                                 let dur = if (flags & 0x100) != 0 && p + 4 <= cb.len() { let v = be32(cb, p); p += 4; v } else { def_dur };
                                 let sz = if (flags & 0x200) != 0 && p + 4 <= cb.len() { let v = be32(cb, p); p += 4; v } else { def_sz };
-                                let sflags = if (flags & 0x400) != 0 && p + 4 <= cb.len() { let v = be32(cb, p); p += 4; v } else if i == 0 { first_flags } else { 0 };
+                                let sflags = if (flags & 0x400) != 0 && p + 4 <= cb.len() { let v = be32(cb, p); p += 4; v } else if i == 0 { first_flags } else { def_flags };
                                 let cts = if (flags & 0x800) != 0 && p + 4 <= cb.len() { let v = be32(cb, p) as i32; p += 4; v } else { 0 };
-                                let is_kf = if !track.is_video || i == 0 { true } else { (sflags & 0x0001_0000) == 0 };
+                                let is_kf = if !track.is_video { true } else if i == 0 { true } else if (flags & 0x400) != 0 || def_flags != 0 { (sflags & 0x0001_0000) == 0 } else { false };
+                                let dts_s = cur_dts as f64 / ts;
+                                let pts_s = (cur_dts as i64 + cts as i64).max(0) as f64 / ts;
                                 out.push(Mp4Sample {
-                                    offset: cur_off, size: sz,
-                                    pts_secs: (cur_dts as i64 + cts as i64).max(0) as f64 / ts,
-                                    dts_secs: cur_dts as f64 / ts, duration_secs: dur as f64 / ts,
-                                    is_keyframe: is_kf, is_video: track.is_video,
+                                    offset: cur_off,
+                                    size: sz,
+                                    pts_secs: pts_s,
+                                    dts_secs: dts_s,
+                                    duration_secs: dur as f64 / ts,
+                                    is_keyframe: is_kf,
+                                    is_video: track.is_video,
                                 });
-                                cur_off += sz as u64; cur_dts += dur as u64;
+                                cur_off += sz as u64;
+                                cur_dts += dur as u64;
                             }
                         }
                     }
