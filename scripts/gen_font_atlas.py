@@ -18,9 +18,9 @@ CHARS = (
     + ["Ё", "ё", "•", "—", "–", "…", "«", "»", "№", "✓", "×", "·", "₽", "€", "°"]
 )
 
-FONT_SIZE = 44
-ATLAS_W = 1024
-PAD = 3
+FONT_SIZE = 68
+ATLAS_W = 2048
+PAD = 4
 
 def build_atlas():
     font_reg = ImageFont.truetype(REG_PATH, FONT_SIZE)
