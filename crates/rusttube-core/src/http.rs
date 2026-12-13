@@ -22,23 +22,23 @@ impl HttpRequest {
     pub fn get(url: impl Into<String>) -> Self {
         Self { method: HttpMethod::Get, url: url.into(), headers: Vec::new(), body: None, timeout_ms: 15_000 }
     }
+    pub fn get_range(url: impl Into<String>, start: u64, end: u64) -> Self {
+        Self::get(url).with_header("Range", format!("bytes={}-{}", start, end))
+    }
     pub fn post_json(url: impl Into<String>, body: String) -> Self {
         Self {
-            method: HttpMethod::Post,
-            url: url.into(),
+            method: HttpMethod::Post, url: url.into(),
             headers: vec![("Content-Type".into(), "application/json".into())],
-            body: Some(body.into_bytes()),
-            timeout_ms: 15_000,
+            body: Some(body.into_bytes()), timeout_ms: 15_000,
         }
     }
-    pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.headers.push((k.into(), v.into()));
-        self
-    }
+    pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.headers.push((k.into(), v.into())); self }
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self { self.timeout_ms = timeout_ms; self }
 }
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse { pub status: u16, pub body: Vec<u8> }
+
 impl HttpResponse {
     pub fn text(&self) -> Result<String> { String::from_utf8(self.body.clone()).map_err(|e| Error::Network(e.to_string())) }
 }
@@ -58,12 +58,14 @@ pub fn url_encode(input: &str) -> String {
 
 #[derive(Default)]
 pub struct MockHttpClient { routes: Mutex<HashMap<String, HttpResponse>> }
+
 impl MockHttpClient {
     pub fn new() -> Self { Self::default() }
     pub fn stub(&self, url_substring: impl Into<String>, status: u16, body: impl Into<Vec<u8>>) {
         self.routes.lock().unwrap().insert(url_substring.into(), HttpResponse { status, body: body.into() });
     }
 }
+
 impl HttpClient for MockHttpClient {
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
         for (needle, resp) in self.routes.lock().unwrap().iter() {
@@ -84,6 +86,7 @@ pub struct CurlHttpClient {
     slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     slist_free_all: unsafe extern "C" fn(*mut c_void),
 }
+
 unsafe impl Send for CurlHttpClient {}
 unsafe impl Sync for CurlHttpClient {}
 
@@ -143,10 +146,13 @@ impl HttpClient for CurlHttpClient {
             let curl = (self.easy_init)();
             if curl.is_null() { return Err(Error::Network("curl_easy_init null".into())); }
             let c_url = CString::new(req.url.as_str()).map_err(|_| Error::Network("NUL in URL".into()))?;
+            let has_custom_ua = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
             let c_ua = CString::new("Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Cobalt/24.lts.13").unwrap();
             (self.easy_setopt_ptr)(curl, 10002, c_url.as_ptr() as *const c_void);
-            (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void);
+            if !has_custom_ua { (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void); }
             (self.easy_setopt_long)(curl, 52, 1);
+            let c_enc = CString::new("").unwrap();
+            (self.easy_setopt_ptr)(curl, 10102, c_enc.as_ptr() as *const c_void);
             (self.easy_setopt_long)(curl, 99, 1);
             (self.easy_setopt_long)(curl, 64, 0);
             (self.easy_setopt_long)(curl, 81, 0);
@@ -154,9 +160,7 @@ impl HttpClient for CurlHttpClient {
             (self.easy_setopt_long)(curl, 156, 8_000 as c_long);
             let mut slist: *mut c_void = std::ptr::null_mut();
             for (k, v) in &req.headers {
-                if let Ok(line) = CString::new(format!("{}: {}", k, v)) {
-                    slist = (self.slist_append)(slist, line.as_ptr());
-                }
+                if let Ok(line) = CString::new(format!("{}: {}", k, v)) { slist = (self.slist_append)(slist, line.as_ptr()); }
             }
             if !slist.is_null() { (self.easy_setopt_ptr)(curl, 10023, slist); }
             if req.method == HttpMethod::Post {
