@@ -87,9 +87,29 @@ fn collect_shelves(node: &JsonValue, out: &mut Vec<Shelf>) {
             }
             for key in ["shelfRenderer", "richShelfRenderer", "reelShelfRenderer"] {
                 if let Some(shelf) = map.get(key) {
-                    let title = shelf.get("title").and_then(JsonValue::yt_text)
+                    let raw_title = shelf.get("title").and_then(JsonValue::yt_text)
                         .or_else(|| shelf.path(&["headerRenderer", "shelfHeaderRenderer", "title"]).and_then(JsonValue::yt_text))
-                        .unwrap_or_else(|| if key == "reelShelfRenderer" { "Shorts".into() } else { "Рекомендуемые".into() });
+                        .or_else(|| shelf.path(&["headerRenderer", "shelfHeaderRenderer", "avatarLockup", "avatarLockupRenderer", "title"]).and_then(JsonValue::yt_text))
+                        .or_else(|| shelf.path(&["header", "richListHeaderRenderer", "title"]).and_then(JsonValue::yt_text))
+                        .or_else(|| shelf.path(&["header", "shelfHeaderRenderer", "title"]).and_then(JsonValue::yt_text))
+                        .or_else(|| shelf.path(&["headerRenderer", "tvShelfHeaderRenderer", "title"]).and_then(JsonValue::yt_text))
+                        .or_else(|| shelf.get("subtitle").and_then(JsonValue::yt_text))
+                        .filter(|t| !t.trim().is_empty());
+                    let title = raw_title.unwrap_or_else(|| {
+                        if key == "reelShelfRenderer" {
+                            "Shorts".into()
+                        } else {
+                            match out.len() {
+                                0 => "Рекомендованные".into(),
+                                1 => "Недавно опубликованные".into(),
+                                2 => "Популярное сейчас".into(),
+                                3 => "Новые видео".into(),
+                                4 => "Специально для вас".into(),
+                                5 => "В тренде".into(),
+                                _ => "Подборка для вас".into(),
+                            }
+                        }
+                    });
                     let mut items = Vec::new();
                     collect_videos(shelf, &mut items);
                     if !items.is_empty() {
