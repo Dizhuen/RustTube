@@ -421,13 +421,13 @@ pub mod navigation {
                     _ => {}
                 },
                 FocusZone::PlayerSeekbar => match key {
-                    RemoteKey::Down => self.focus = FocusZone::PlayerControls { button: 1 },
+                    RemoteKey::Down => self.focus = FocusZone::PlayerControls { button: 3 },
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
                 },
                 FocusZone::PlayerControls { button } => match key {
                     RemoteKey::Left if button > 0 => self.focus = FocusZone::PlayerControls { button: button - 1 },
-                    RemoteKey::Right if button < 11 => self.focus = FocusZone::PlayerControls { button: button + 1 },
+                    RemoteKey::Right if button < 10 => self.focus = FocusZone::PlayerControls { button: button + 1 },
                     RemoteKey::Up => self.focus = FocusZone::PlayerSeekbar,
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
@@ -445,6 +445,86 @@ pub mod navigation {
                 | FocusZone::AccountPickerGear { .. }
                 | FocusZone::AccountPickerGuest => {}
             }
+        }
+    }
+}
+
+pub mod animation {
+    use crate::navigation::{ActiveScreen, FocusZone, NavigationState};
+    use crate::theme::{RAIL_COLLAPSED_W, RAIL_EXPANDED_W};
+
+    #[inline]
+    pub fn exp_damp(current: f32, target: f32, speed: f32, dt: f32) -> f32 {
+        let t = 1.0 - (-speed * dt.clamp(0.0, 0.1)).exp();
+        current + (target - current) * t
+    }
+
+    #[inline]
+    pub fn ease_out_cubic(t: f32) -> f32 {
+        let u = 1.0 - t.clamp(0.0, 1.0);
+        1.0 - u * u * u
+    }
+
+    #[inline]
+    pub fn ease_out_back(t: f32) -> f32 {
+        let x = t.clamp(0.0, 1.0);
+        let c1 = 1.70158_f32;
+        let c3 = c1 + 1.0;
+        1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct UiAnimState {
+        pub sidebar_w: f32,
+        pub shelf_scroll_y: f32,
+        pub card_scroll_x: f32,
+        pub focus_pop: f32,
+        pub watch_osd_alpha: f32,
+        pub seekbar_focus: f32,
+        pub up_next_lift: f32,
+        pub panel_slide: f32,
+        last_focus: Option<FocusZone>,
+        last_screen: Option<ActiveScreen>,
+    }
+
+    impl Default for UiAnimState {
+        fn default() -> Self {
+            Self {
+                sidebar_w: RAIL_COLLAPSED_W,
+                shelf_scroll_y: 0.0,
+                card_scroll_x: 0.0,
+                focus_pop: 1.0,
+                watch_osd_alpha: 1.0,
+                seekbar_focus: 0.0,
+                up_next_lift: 0.0,
+                panel_slide: 0.0,
+                last_focus: None,
+                last_screen: None,
+            }
+        }
+    }
+
+    impl UiAnimState {
+        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) {
+            if self.last_screen != Some(nav.screen) {
+                self.last_screen = Some(nav.screen);
+                self.shelf_scroll_y = nav.shelf_scroll_y as f32;
+                self.card_scroll_x = nav.card_scroll_x as f32;
+                self.focus_pop = 0.0;
+            }
+            if self.last_focus != Some(nav.focus) {
+                self.last_focus = Some(nav.focus);
+                self.focus_pop = 0.0;
+            }
+            let target_rail = if nav.rail_expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W };
+            self.sidebar_w = exp_damp(self.sidebar_w, target_rail, 16.0, dt);
+            self.shelf_scroll_y = exp_damp(self.shelf_scroll_y, nav.shelf_scroll_y as f32, 13.0, dt);
+            self.card_scroll_x = exp_damp(self.card_scroll_x, nav.card_scroll_x as f32, 14.0, dt);
+            self.focus_pop = exp_damp(self.focus_pop, 1.0, 18.0, dt);
+            self.watch_osd_alpha = exp_damp(self.watch_osd_alpha, if show_osd { 1.0 } else { 0.0 }, 12.0, dt);
+            self.seekbar_focus = exp_damp(self.seekbar_focus, if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }, 18.0, dt);
+            self.up_next_lift = exp_damp(self.up_next_lift, if show_up_next { 1.0 } else { 0.0 }, 14.0, dt);
+            self.panel_slide = exp_damp(self.panel_slide, if has_panel { 1.0 } else { 0.0 }, 16.0, dt);
         }
     }
 }
@@ -537,6 +617,7 @@ pub mod screens {
         pub shorts_liked: bool,
         pub search_suggestions: &'a [String],
         pub search_filter: SearchFilter,
+        pub anim: Option<&'a crate::animation::UiAnimState>,
     }
 
     impl<'a> Default for FrameExtra<'a> {
@@ -561,6 +642,7 @@ pub mod screens {
                 shorts_liked: false,
                 search_suggestions: &[],
                 search_filter: SearchFilter::All,
+                anim: None,
             }
         }
     }
@@ -623,33 +705,43 @@ pub mod screens {
     }
 
     fn draw_splash(dl: &mut DrawList, progress: f32) {
+        use crate::animation::{ease_out_back, ease_out_cubic};
         let p = progress.clamp(0.0, 1.0);
         dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, BG_SPLASH, None);
         let cx = LOGICAL_WIDTH * 0.5;
         let cy = LOGICAL_HEIGHT * 0.5;
-        if p < 0.35 {
-            let t = p / 0.35;
-            let bar_w = 540.0 * t;
-            dl.rounded_rect(cx - bar_w * 0.5, cy - 4.0, bar_w, 8.0, 4.0, YT_RED, None);
-            dl.circle(cx + bar_w * 0.5, cy, 12.0 * (0.5 + 0.5 * t), YT_RED);
+
+        let final_logo_h = 112.0_f32;
+        let final_logo_w = final_logo_h * 1.4285;
+        let word_size = 96.0_f32;
+        let word_w = measure_text("YouTube", word_size, true);
+        let gap = 22.0_f32;
+        let total_w = final_logo_w + gap + word_w;
+        let final_badge_cx = cx - total_w * 0.5 + final_logo_w * 0.5;
+        let final_word_x = cx - total_w * 0.5 + final_logo_w + gap;
+
+        let exit_alpha = if p > 0.88 { 1.0 - ease_out_cubic((p - 0.88) / 0.12) } else { 1.0 };
+
+        if p < 0.28 {
+            let t = p / 0.28;
+            let scale = 0.52 + 0.48 * ease_out_back(t);
+            let alpha = (ease_out_cubic((t * 1.6).min(1.0)) * 255.0) as u8;
+            dl.icon(IconKind::YoutubeBadge, cx, cy, final_logo_h * scale, [0xFF, 0xFF, 0xFF, alpha]);
             return;
         }
-        let alpha_t = ((p - 0.35) / 0.30).clamp(0.0, 1.0);
-        let alpha = (alpha_t * 255.0) as u8;
-        let logo_h = 104.0 * (0.90 + 0.10 * alpha_t);
-        let logo_w = logo_h * 1.4285;
-        let word_w = measure_text("YouTube", 86.0, true);
-        let total_w = logo_w + 22.0 + word_w;
-        let start_x = cx - total_w * 0.5;
 
-        dl.icon(IconKind::YoutubeBadge, start_x + logo_w * 0.5, cy, logo_h, [0xFF, 0xFF, 0xFF, alpha]);
-        dl.text(start_x + logo_w + 20.0, cy - 44.0, 86.0, [0xFF, 0xFF, 0xFF, alpha], true, "YouTube");
+        let slide_t = ease_out_cubic(((p - 0.28) / 0.34).clamp(0.0, 1.0));
+        let badge_cx = cx + (final_badge_cx - cx) * slide_t;
+        let badge_alpha = (exit_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 
-        let load_w = 240.0;
-        let lx = cx - load_w * 0.5;
-        let ly = cy + 128.0;
-        dl.rounded_rect(lx, ly, load_w, 4.0, 2.0, [0x38, 0x38, 0x38, alpha], None);
-        dl.rounded_rect(lx, ly, load_w * p, 4.0, 2.0, [0xFF, 0x00, 0x00, alpha], None);
+        let word_t = ease_out_cubic(((p - 0.34) / 0.28).clamp(0.0, 1.0));
+        let word_alpha = (word_t * exit_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        let word_x = final_word_x - (1.0 - word_t) * 44.0;
+
+        if word_alpha > 4 {
+            dl.text(word_x, cy - word_size * 0.50, word_size, [0xFF, 0xFF, 0xFF, word_alpha], true, "YouTube");
+        }
+        dl.icon(IconKind::YoutubeBadge, badge_cx, cy, final_logo_h, [0xFF, 0xFF, 0xFF, badge_alpha]);
     }
 
     /// 1:1 Official YouTube TV Account Picker («Кто смотрит?»).
