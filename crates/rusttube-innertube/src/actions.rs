@@ -292,26 +292,46 @@ impl InnerTubeClient {
         Ok(())
     }
 
-    pub fn fetch_account_name(&self) -> Option<String> {
-        let root = self.post("account/account_menu", ClientProfile::Web, Vec::new()).ok()?;
-        let mut out = None;
-        fn find_name(n: &JsonValue, out: &mut Option<String>) {
-            if out.is_some() { return; }
-            match n {
-                JsonValue::Object(m) => {
-                    if let Some(h) = m.get("activeAccountHeaderRenderer") {
-                        if let Some(name) = h.get("accountName").and_then(JsonValue::yt_text) {
-                            *out = Some(name);
-                            return;
-                        }
-                    }
-                    for v in m.values() { find_name(v, out); }
-                }
-                JsonValue::Array(a) => for i in a { find_name(i, out); },
-                _ => {}
-            }
-        }
-        find_name(&root, &mut out);
-        out
+    pub fn fetch_account_info(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let root = match self
+            .post("account/account_menu", ClientProfile::TvHtml5, Vec::new())
+            .or_else(|_| self.post("account/account_menu", ClientProfile::Web, Vec::new()))
+        {
+            Ok(r) => r,
+            Err(_) => return (None, None, None),
+        };
+        parse_account_menu(&root)
     }
+
+    pub fn fetch_account_name(&self) -> Option<String> {
+        self.fetch_account_info().0
+    }
+}
+
+pub fn parse_account_menu(root: &JsonValue) -> (Option<String>, Option<String>, Option<String>) {
+    let mut out: (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    fn find_info(n: &JsonValue, out: &mut (Option<String>, Option<String>, Option<String>)) {
+        if out.0.is_some() { return; }
+        match n {
+            JsonValue::Object(m) => {
+                if let Some(h) = m.get("activeAccountHeaderRenderer") {
+                    out.0 = h.get("accountName").and_then(JsonValue::yt_text);
+                    out.1 = h.get("channelHandle").and_then(JsonValue::yt_text)
+                        .or_else(|| h.get("email").and_then(JsonValue::yt_text));
+                    out.2 = h.path(&["accountPhoto", "thumbnails"])
+                        .and_then(JsonValue::as_array)
+                        .and_then(|arr| arr.last())
+                        .and_then(|t| t.get("url"))
+                        .and_then(JsonValue::as_str)
+                        .map(|u| if u.starts_with("//") { format!("https:{}", u) } else { u.to_string() });
+                    return;
+                }
+                for v in m.values() { find_info(v, out); }
+            }
+            JsonValue::Array(a) => for i in a { find_info(i, out); },
+            _ => {}
+        }
+    }
+    find_info(root, &mut out);
+    out
 }
