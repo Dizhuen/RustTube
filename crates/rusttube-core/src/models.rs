@@ -102,10 +102,10 @@ impl SearchFilter {
     pub fn innertube_params(self) -> Option<&'static str> {
         match self {
             SearchFilter::All => None,
-            SearchFilter::Videos => Some("EgIQAQ%3D%3D"),
-            SearchFilter::Channels => Some("EgIQAg%3D%3D"),
-            SearchFilter::Playlists => Some("EgIQAw%3D%3D"),
-            SearchFilter::Live => Some("EgJAAQ%3D%3D"),
+            SearchFilter::Videos => Some("EgIQAQ=="),
+            SearchFilter::Channels => Some("EgIQAg=="),
+            SearchFilter::Playlists => Some("EgIQAw=="),
+            SearchFilter::Live => Some("EgJAAQ=="),
         }
     }
 }
