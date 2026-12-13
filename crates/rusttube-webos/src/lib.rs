@@ -1,6 +1,7 @@
 //! `rusttube-webos`: LG webOS 3.5 native SDL2 + OpenGL ES 2.0 renderer (SDF rounded rects,
 //! gradients, SVG icon sprite atlas, Roboto font atlas, dynamic JPEG thumbnail textures) & Magic Remote keymap.
 
+pub mod ndl;
 use rusttube_core::error::{Error, Result};
 use rusttube_core::jpeg::RgbaImage;
 use rusttube_ui::font_atlas::{decode_atlas_alpha, find_glyph, ATLAS_H, ATLAS_W, BAKED_SIZE};
@@ -39,10 +40,12 @@ pub mod keymap {
             _ => None,
         }
     }
+    pub fn map_sdl_scancode(scancode: i32) -> Option<RemoteKey> { match scancode { 82 => Some(RemoteKey::Up), 81 => Some(RemoteKey::Down), 80 => Some(RemoteKey::Left), 79 => Some(RemoteKey::Right), 40 | 88 => Some(RemoteKey::Select), 41 | 270 | 374 | 461 => Some(RemoteKey::Back), 44 => Some(RemoteKey::PlayPause), _ => None } }
 }
 
 #[cfg(unix)]
 extern "C" {
+    fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
@@ -462,6 +465,7 @@ impl WebOsWindow {
     #[cfg(unix)]
     pub fn open(title: &str, width: i32, height: i32, fullscreen: bool) -> Result<Self> {
         unsafe {
+if fullscreen { for (k, v) in [("EGL_PLATFORM", "wayland"), ("XDG_RUNTIME_DIR", "/tmp/xdg")] { let ck = CString::new(k).unwrap(); let cv = CString::new(v).unwrap(); setenv(ck.as_ptr(), cv.as_ptr(), 0); } }
             let mut handle = std::ptr::null_mut();
             for lib in ["libSDL2-2.0.so.0", "libSDL2.so"] {
                 let c_lib = CString::new(lib).unwrap();
@@ -486,7 +490,9 @@ impl WebOsWindow {
             let destroy_window_fn = sym!("SDL_DestroyWindow", unsafe extern "C" fn(*mut c_void));
             let gl_delete_ctx_fn = sym!("SDL_GL_DeleteContext", unsafe extern "C" fn(*mut c_void));
             let quit_fn = sym!("SDL_Quit", unsafe extern "C" fn());
+let set_hint = sym!("SDL_SetHint", unsafe extern "C" fn(*const c_char, *const c_char) -> c_int); for (k, v) in [("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"), ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true")] { let ck = CString::new(k).unwrap(); let cv = CString::new(v).unwrap(); set_hint(ck.as_ptr(), cv.as_ptr()); }
             if sdl_init(0x20) != 0 { return Err(Error::Platform("SDL_Init failed".into())); }
+gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
             gl_set_attr(21, 4); // SDL_GL_CONTEXT_PROFILE_ES
             gl_set_attr(17, 2); // GLES 2.0
             gl_set_attr(18, 0);
@@ -506,7 +512,8 @@ impl WebOsWindow {
                     0x100 => return Some(PlatformEvent::Quit),
                     0x300 => {
                         let sym = i32::from_ne_bytes([ev.raw[20], ev.raw[21], ev.raw[22], ev.raw[23]]);
-                        if let Some(key) = keymap::map_sdl_keycode(sym) { return Some(PlatformEvent::Key(key)); }
+let scancode = i32::from_ne_bytes([ev.raw[16], ev.raw[17], ev.raw[18], ev.raw[19]]);
+                        if let Some(key) = keymap::map_sdl_keycode(sym) .or_else(|| keymap::map_sdl_scancode(scancode)){ return Some(PlatformEvent::Key(key)); }
                     }
                     _ => {}
                 }
@@ -529,7 +536,7 @@ impl Drop for WebOsWindow {
 }
 
 pub fn is_webos_runtime() -> bool {
-    std::path::Path::new("/usr/lib/libNDL_directmedia.so.1").exists() || std::env::var("WEBOS_APP_ID").is_ok()
+    std::path::Path::new("/usr/lib/libNDL_directmedia.so.1").exists() || std::env::var("WEBOS_APP_ID").is_ok() || std::env::var("APPID").is_ok()
 }
 
 #[cfg(test)]
