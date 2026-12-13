@@ -175,6 +175,15 @@ fn main() {
     let mut ui_anim = UiAnimState::default();
     let mut last_frame_time = Instant::now();
     let mut needs_redraw = true;
+    let mut pending_event: Option<PlatformEvent> = None;
+    let mut last_rendered_pos_q: u64 = u64::MAX;
+    let mut last_rendered_buf_q: u64 = u64::MAX;
+    let mut last_rendered_sub_hash: u64 = 0;
+    let mut last_rendered_osd: bool = false;
+    let mut last_rendered_pstate: PlaybackState = PlaybackState::Idle;
+    let mut last_rendered_toast: bool = false;
+    let mut last_rendered_prompt: bool = false;
+    let mut last_animating: bool = false;
     let mut dl = DrawList::default();
 
     let mut active_panel = PlayerPanel::None;
@@ -460,7 +469,8 @@ fn main() {
         }
 
         let mut uploaded_this_frame = 0usize;
-        while uploaded_this_frame < 2 {
+        let max_uploads = if last_animating { 1 } else { 2 };
+        while uploaded_this_frame < max_uploads {
             match thumb_rx.try_recv() {
                 Ok((vid, img)) => {
                     if let Some(ref mut gl) = gles {
@@ -484,6 +494,7 @@ fn main() {
         if let Some((_, t0)) = &sb_toast {
             if t0.elapsed() > Duration::from_millis(4500) {
                 sb_toast = None;
+                needs_redraw = true;
             }
         }
 
@@ -504,7 +515,7 @@ fn main() {
             }
         }
 
-        while let Some(ev) = window.poll_event() {
+        while let Some(ev) = pending_event.take().or_else(|| window.poll_event()) {
             needs_redraw = true;
             let key = match ev {
                 PlatformEvent::Quit => {
@@ -550,7 +561,6 @@ fn main() {
                             store.select_account(Some(index));
                             if let Some(ref tok) = store.auth_tokens {
                                 innertube.set_access_token(Some(tok.access_token.clone()));
-                                innertube.set_refresh_token(tok.refresh_token.clone());
                                 innertube.set_refresh_token(tok.refresh_token.clone());
                                 // Background token refresh if refresh_token is available
                                 if let Some(ref rtok) = tok.refresh_token {
@@ -1448,12 +1458,48 @@ fn main() {
         let watch_show_osd = watch_state.as_ref().map(|w| w.show_osd).unwrap_or(false);
         let has_panel = active_panel != PlayerPanel::None;
         let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
-        let active_video_screen = matches!(nav.screen, ActiveScreen::Splash | ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
-        if !needs_redraw && !animating && !active_video_screen && sb_toast.is_none() {
-            std::thread::sleep(Duration::from_millis(20));
+        last_animating = animating;
+        let splash_active = nav.screen == ActiveScreen::Splash;
+        let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
+
+        let mut sub_hash: u64 = 14695981039346656037u64;
+        for line in &active_sub_lines {
+            for b in line.as_bytes() {
+                sub_hash ^= *b as u64;
+                sub_hash = sub_hash.wrapping_mul(1099511628211u64);
+            }
+            sub_hash ^= 0xFF;
+            sub_hash = sub_hash.wrapping_mul(1099511628211u64);
+        }
+        let pos_q = (pos_secs * 4.0) as u64;
+        let buf_q = (player.buffered_secs().max(pos_secs) * 2.0) as u64;
+        let has_toast = sb_toast.is_some();
+        let has_prompt = sb_prompt_txt.is_some();
+        let watch_dirty = on_video_screen
+            && (watch_show_osd != last_rendered_osd
+                || pstate != last_rendered_pstate
+                || sub_hash != last_rendered_sub_hash
+                || has_toast != last_rendered_toast
+                || has_prompt != last_rendered_prompt
+                || ((watch_show_osd || has_panel || autoplay_started.is_some())
+                    && (pos_q != last_rendered_pos_q || buf_q != last_rendered_buf_q)));
+
+        if !needs_redraw && !animating && !splash_active && !watch_dirty {
+            let wait_ms = if on_video_screen { 33 } else { 50 };
+            pending_event = window.wait_event_timeout(wait_ms);
+            if pending_event.is_some() {
+                needs_redraw = true;
+            }
             continue;
         }
-        needs_redraw = animating || active_video_screen;
+        needs_redraw = animating || splash_active;
+        last_rendered_pos_q = pos_q;
+        last_rendered_buf_q = buf_q;
+        last_rendered_sub_hash = sub_hash;
+        last_rendered_osd = watch_show_osd;
+        last_rendered_pstate = pstate;
+        last_rendered_toast = has_toast;
+        last_rendered_prompt = has_prompt;
         ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, has_panel);
         let extra = FrameExtra {
             feed_loading,
