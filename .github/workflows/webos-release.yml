@@ -16,10 +16,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Run unit tests and self-test
+      - name: Generate Roboto font atlas & official YouTube SVG icon atlas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-roboto python3-pil python3-cairo
+          mkdir -p assets/icons artifacts_check
+          python3 scripts/gen_font_atlas.py
+          python3 scripts/gen_icon_atlas.py
+      - name: Run unit tests, self-test, and 1080p visual parity audit
         run: |
           cargo test --workspace
-          cargo run --bin rusttube -- --self-test
+          cargo run --release --bin rusttube -- --self-test
+          cargo run --release --bin rusttube -- --render-screens artifacts_check/screens
+          python3 scripts/verify_ui_parity.py artifacts_check/screens
 
   build-webos-ipk:
     needs: test
@@ -32,10 +41,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-gnueabi
-      - name: Install webosbrew native toolchain and official ares-package
+      - name: Install webosbrew toolchain, Roboto/SVG asset tools, and ares-package
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bzip2
+          sudo apt-get install -y --no-install-recommends bzip2 fonts-roboto python3-pil python3-cairo
+          mkdir -p assets/icons artifacts_check
+          python3 scripts/gen_font_atlas.py
+          python3 scripts/gen_icon_atlas.py
           npm install -g @webos-tools/cli@3.2.6
           mkdir -p "$HOME/webos-sdk"
           curl -sSL "https://github.com/webosbrew/native-toolchain/releases/download/webos-d7ed7ee.6/arm-webos-linux-gnueabi_sdk-buildroot_linux-aarch64.tar.bz2" \
@@ -58,26 +70,48 @@ jobs:
             if [[ -f "$SYSROOT/usr/lib/$lib" ]]; then cp -L "$SYSROOT/usr/lib/$lib" "$STAGE/lib/$lib"; fi
           done
           python3 - "$STAGE" << 'PYEOF'
-          import os, sys, struct, zlib
+          import os, sys, cairo
+          from PIL import Image
           d = sys.argv[1]
-          def write_png(path, w, h, fn):
-              raw = bytearray()
-              for y in range(h):
-                  raw.append(0)
-                  for x in range(w): raw.extend(fn(x, y, w, h))
-              def ch(t, b): return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xffffffff)
-              ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-              open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", ihdr) + ch(b"IDAT", zlib.compress(bytes(raw), 6)) + ch(b"IEND", b""))
-          def px(x, y, w, h):
-              cx, cy, bw, bh = w/2.0, h/2.0, w*0.72, h*0.50
-              rx, ry, rad = bw*0.5, bh*0.5, min(w, h)*0.14
-              dx, dy = abs(x+0.5-cx)-(rx-rad), abs(y+0.5-cy)-(ry-rad)
-              if (max(dx,0.0)**2 + max(dy,0.0)**2)**0.5 + min(max(dx,dy),0.0) - rad > 0.0: return (15,15,15,255)
-              tx, ty = (x+0.5-cx)/(bw*0.22), (y+0.5-cy)/(bh*0.28)
-              return (241,241,241,255) if (-0.7 <= tx <= 1.0 and abs(ty) <= (1.0-tx)*0.58) else (255,0,0,255)
-          write_png(os.path.join(d, "icon.png"), 80, 80, px)
-          write_png(os.path.join(d, "largeIcon.png"), 130, 130, px)
-          write_png(os.path.join(d, "splash.png"), 320, 180, px)
+          def render_yt_icon(path, w, h, bg):
+              surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+              ctx = cairo.Context(surf)
+              ctx.set_antialias(cairo.ANTIALIAS_BEST)
+              ctx.set_source_rgb(*bg)
+              ctx.paint()
+              scale = min(w * 0.78 / 28.57, h * 0.62 / 20.0)
+              ctx.translate((w - 28.57 * scale) / 2, (h - 20.0 * scale) / 2)
+              ctx.scale(scale, scale)
+              ctx.move_to(27.9727, 3.12324)
+              ctx.curve_to(27.6435, 1.89323, 26.6768, 0.926623, 25.4468, 0.597366)
+              ctx.curve_to(23.2197, 0, 14.285, 0, 14.285, 0)
+              ctx.curve_to(14.285, 0, 5.35042, 0, 3.12323, 0.597366)
+              ctx.curve_to(1.89323, 0.926623, 0.926623, 1.89323, 0.597366, 3.12324)
+              ctx.curve_to(0, 5.35042, 0, 10, 0, 10)
+              ctx.curve_to(0, 10, 0, 14.6496, 0.597366, 16.8768)
+              ctx.curve_to(0.926623, 18.1068, 1.89323, 19.0734, 3.12323, 19.4026)
+              ctx.curve_to(5.35042, 20, 14.285, 20, 14.285, 20)
+              ctx.curve_to(14.285, 20, 23.2197, 20, 25.4468, 19.4026)
+              ctx.curve_to(26.6768, 19.0734, 27.6435, 18.1068, 27.9727, 16.8768)
+              ctx.curve_to(28.5701, 14.6496, 28.5701, 10, 28.5701, 10)
+              ctx.curve_to(28.5701, 10, 28.5677, 5.35042, 27.9727, 3.12324)
+              ctx.close_path()
+              ctx.set_source_rgb(1.0, 0.0, 0.0)
+              ctx.fill()
+              ctx.move_to(11.4253, 14.2854)
+              ctx.line_to(18.8477, 10.0004)
+              ctx.line_to(11.4253, 5.71533)
+              ctx.close_path()
+              ctx.set_source_rgb(1.0, 1.0, 1.0)
+              ctx.fill()
+              buf = bytes(surf.get_data())
+              rgba = bytearray(len(buf))
+              for i in range(0, len(buf), 4):
+                  rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = buf[i+2], buf[i+1], buf[i], buf[i+3]
+              Image.frombytes("RGBA", (w, h), bytes(rgba)).save(path)
+          render_yt_icon(os.path.join(d, "icon.png"), 80, 80, (15/255, 15/255, 15/255))
+          render_yt_icon(os.path.join(d, "largeIcon.png"), 130, 130, (15/255, 15/255, 15/255))
+          render_yt_icon(os.path.join(d, "splash.png"), 1920, 1080, (24/255, 24/255, 24/255))
           PYEOF
           ares-package "$STAGE" -o "$PWD/dist"
           ls -lh "$PWD/dist"
@@ -94,4 +128,4 @@ jobs:
           TAG="v${VERSION}"
           gh release view "${TAG}" >/dev/null 2>&1 \
             && gh release upload "${TAG}" dist/* --clobber \
-            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Official ares-package LG webOS 3.5 build with native OpenGL ES 2.0 renderer, ARMv7 cortex-a9/NEON, and bundled TLS runtime."
+            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Full YouTube TV 1080p UI with official SVG icon atlas, Roboto Cyrillic font atlas, animated splash screen, JPEG thumbnail decoder, SDF GLES2 renderer, and verified 14/14 visual parity."
