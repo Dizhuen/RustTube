@@ -1,0 +1,445 @@
+//! InnerTube JSON response parsers for feeds, shelves, videos, players, chapters, comments, and live chat.
+
+use crate::ad_filter;
+use rusttube_core::error::Result;
+use rusttube_core::i18n::Language;
+use rusttube_core::json::JsonValue;
+use rusttube_core::models::{
+    AudioStream, CaptionTrack, CategoryChip, Chapter, CommentItem, FeedPage, LiveBroadcastInfo,
+    LiveChatMessage, PlaybackInfo, Shelf, VideoItem, VideoStream,
+};
+
+pub(crate) fn ensure_default_chips(feed: &mut FeedPage, lang: Language) {
+    if !feed.chips.is_empty() { return; }
+    let s = rusttube_core::i18n::strings(lang);
+    let names = [s.chip_all, s.nav_music, "Игры", s.chip_live, s.chip_mixes, "Новости", "Спорт"];
+    for (i, &t) in names.iter().enumerate() {
+        feed.chips.push(CategoryChip { title: t.into(), browse_params: None, selected: i == 0 });
+    }
+}
+
+pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
+    let mut chips = Vec::new();
+    let mut shelves = Vec::new();
+    collect_chips(root, &mut chips);
+    collect_shelves(root, &mut shelves);
+    if shelves.is_empty() {
+        let mut items = Vec::new();
+        collect_videos(root, &mut items);
+        if !items.is_empty() {
+            for (idx, chunk) in items.chunks(8).enumerate() {
+                let title = match idx {
+                    0 => "Рекомендуемые".into(),
+                    1 => "Популярное сейчас".into(),
+                    2 => "Продолжить просмотр".into(),
+                    _ => format!("Подборка {}", idx + 1),
+                };
+                shelves.push(Shelf {
+                    id: format!("shelf_{}", idx),
+                    title,
+                    subtitle: None,
+                    items: chunk.to_vec(),
+                    continuation_token: None,
+                });
+            }
+        }
+    }
+    FeedPage { chips, shelves, continuation_token: None }
+}
+
+fn collect_chips(node: &JsonValue, out: &mut Vec<CategoryChip>) {
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(chip) = map.get("chipCloudChipRenderer") {
+                if let Some(title) = chip.get("text").and_then(JsonValue::yt_text) {
+                    if !out.iter().any(|c| c.title == title) {
+                        out.push(CategoryChip {
+                            title,
+                            browse_params: chip.path(&["navigationEndpoint", "browseEndpoint", "params"]).and_then(JsonValue::as_str).map(str::to_string),
+                            selected: chip.get("isSelected").and_then(JsonValue::as_bool).unwrap_or(false),
+                        });
+                    }
+                }
+            }
+            for v in map.values() { collect_chips(v, out); }
+        }
+        JsonValue::Array(arr) => for i in arr { collect_chips(i, out); },
+        _ => {}
+    }
+}
+
+fn collect_shelves(node: &JsonValue, out: &mut Vec<Shelf>) {
+    match node {
+        JsonValue::Object(map) => {
+            if ad_filter::is_ad_node(node) { return; }
+            for key in ["shelfRenderer", "richShelfRenderer", "reelShelfRenderer"] {
+                if let Some(shelf) = map.get(key) {
+                    let title = shelf.get("title").and_then(JsonValue::yt_text)
+                        .or_else(|| shelf.path(&["headerRenderer", "shelfHeaderRenderer", "title"]).and_then(JsonValue::yt_text))
+                        .unwrap_or_else(|| if key == "reelShelfRenderer" { "Shorts".into() } else { "Рекомендуемые".into() });
+                    let mut items = Vec::new();
+                    collect_videos(shelf, &mut items);
+                    if !items.is_empty() {
+                        out.push(Shelf { id: format!("shelf_{}", out.len()), title, subtitle: None, items, continuation_token: None });
+                    }
+                    return;
+                }
+            }
+            for v in map.values() { collect_shelves(v, out); }
+        }
+        JsonValue::Array(arr) => for i in arr { collect_shelves(i, out); },
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
+    match node {
+        JsonValue::Object(map) => {
+            if ad_filter::is_ad_node(node) { return; }
+            if let Some(tile) = map.get("tileRenderer") {
+                if let Some(vid) = tile.get("contentId").and_then(JsonValue::as_str) {
+                    let playlist_id = tile.path(&["onSelectCommand", "watchEndpoint", "playlistId"]).and_then(JsonValue::as_str).map(str::to_string);
+                    let is_mix = playlist_id.as_deref().map(|p| p.starts_with("RD")).unwrap_or(false);
+                    let meta = tile.path(&["metadata", "tileMetadataRenderer"]);
+                    let title = meta.and_then(|m| m.get("title")).and_then(JsonValue::yt_text).unwrap_or_else(|| vid.to_string());
+                    let mut channel_name = String::new();
+                    let mut views_text = None;
+                    let mut published_text = None;
+                    if let Some(lines) = meta.and_then(|m| m.get("lines")).and_then(JsonValue::as_array) {
+                        for (idx, line) in lines.iter().enumerate() {
+                            if let Some(items) = line.path(&["lineRenderer", "items"]).and_then(JsonValue::as_array) {
+                                let parts: Vec<String> = items.iter()
+                                    .filter_map(|it| it.path(&["lineItemRenderer", "text"]).and_then(JsonValue::yt_text))
+                                    .collect();
+                                if idx == 0 && !parts.is_empty() {
+                                    channel_name = parts[0].clone();
+                                    if parts.len() > 1 { views_text = Some(parts[1].clone()); }
+                                } else if !parts.is_empty() {
+                                    if views_text.is_none() { views_text = Some(parts[0].clone()); }
+                                    if parts.len() > 1 { published_text = Some(parts[1].clone()); }
+                                }
+                            }
+                        }
+                    }
+                    let mut duration_text = None;
+                    let mut is_live = false;
+                    if let Some(overlays) = tile.path(&["header", "tileHeaderRenderer", "thumbnailOverlays"]).and_then(JsonValue::as_array) {
+                        for ov in overlays {
+                            if let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") {
+                                if ts.get("style").and_then(JsonValue::as_str) == Some("LIVE") { is_live = true; }
+                                if let Some(t) = ts.get("text").and_then(JsonValue::yt_text) {
+                                    if t.to_uppercase().contains("LIVE") || t.contains("ЭФИР") { is_live = true; }
+                                    duration_text = Some(t);
+                                }
+                            }
+                        }
+                    }
+                    push_unique(out, VideoItem {
+                        video_id: vid.to_string(), title, channel_name, channel_id: None,
+                        channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                        duration_text, duration_secs: None, views_text, published_text,
+                        is_live, is_short: false, is_mix, playlist_id, watched_progress: 0.0, badges: Vec::new(),
+                    });
+                }
+                return;
+            }
+            for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer"] {
+                if let Some(vr) = map.get(key) {
+                    if let Some(vid) = vr.get("videoId").and_then(JsonValue::as_str) {
+                        let title = vr.get("title").and_then(JsonValue::yt_text).unwrap_or_else(|| vid.to_string());
+                        let channel_name = vr.get("ownerText").and_then(JsonValue::yt_text)
+                            .or_else(|| vr.get("longBylineText").and_then(JsonValue::yt_text))
+                            .or_else(|| vr.get("shortBylineText").and_then(JsonValue::yt_text))
+                            .unwrap_or_default();
+                        let duration_text = vr.get("lengthText").and_then(JsonValue::yt_text);
+                        let views_text = vr.get("shortViewCountText").and_then(JsonValue::yt_text);
+                        let published_text = vr.get("publishedTimeText").and_then(JsonValue::yt_text);
+                        let is_live = duration_text.is_none() && vr.get("badges").is_some();
+                        push_unique(out, VideoItem {
+                            video_id: vid.to_string(), title, channel_name, channel_id: None,
+                            channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                            duration_text, duration_secs: None, views_text, published_text,
+                            is_live, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                        });
+                    }
+                    return;
+                }
+            }
+            if let Some(reel) = map.get("reelItemRenderer") {
+                if let Some(vid) = reel.get("videoId").and_then(JsonValue::as_str) {
+                    let title = reel.get("headline").and_then(JsonValue::yt_text).unwrap_or_else(|| "Shorts".into());
+                    let views_text = reel.get("viewCountText").and_then(JsonValue::yt_text);
+                    push_unique(out, VideoItem {
+                        video_id: vid.to_string(), title, channel_name: "Shorts".into(), channel_id: None,
+                        channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                        duration_text: Some("SHORTS".into()), duration_secs: Some(60), views_text, published_text: None,
+                        is_live: false, is_short: true, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                    });
+                }
+                return;
+            }
+            if let Some(vm) = map.get("lockupViewModel") {
+                if let Some(vid) = vm.get("contentId").and_then(JsonValue::as_str) {
+                    if vid.len() == 11 {
+                        let title = vm.path(&["metadata", "lockupMetadataViewModel", "title", "content"])
+                            .and_then(JsonValue::as_str).unwrap_or(vid).to_string();
+                        let channel_name = vm.path(&["metadata", "lockupMetadataViewModel", "metadata", "contentMetadataViewModel", "metadataRows"])
+                            .and_then(JsonValue::as_array)
+                            .and_then(|rows| rows.first())
+                            .and_then(|r| r.get("metadataParts")).and_then(JsonValue::as_array)
+                            .and_then(|p| p.first())
+                            .and_then(|p| p.path(&["text", "content"])).and_then(JsonValue::as_str)
+                            .unwrap_or_default().to_string();
+                        push_unique(out, VideoItem {
+                            video_id: vid.to_string(), title, channel_name, channel_id: None,
+                            channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                            duration_text: None, duration_secs: None, views_text: None, published_text: None,
+                            is_live: false, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                        });
+                    }
+                }
+                return;
+            }
+            for v in map.values() { collect_videos(v, out); }
+        }
+        JsonValue::Array(arr) => for i in arr { collect_videos(i, out); },
+        _ => {}
+    }
+}
+
+fn push_unique(out: &mut Vec<VideoItem>, item: VideoItem) {
+    if !out.iter().any(|existing| existing.video_id == item.video_id) {
+        out.push(item);
+    }
+}
+
+pub fn extract_codec(mime: &str) -> String {
+    if let Some(pos) = mime.find("codecs=\"") {
+        let rest = &mime[pos + 8..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<PlaybackInfo> {
+    let details = root.get("videoDetails");
+    let is_live = details.and_then(|d| d.get("isLive")).and_then(JsonValue::as_bool).unwrap_or(false);
+    let streaming = root.get("streamingData");
+    let hls = streaming.and_then(|s| s.get("hlsManifestUrl")).and_then(JsonValue::as_str).map(str::to_string);
+    let mut video_streams = Vec::new();
+    let mut audio_streams = Vec::new();
+    for key in ["formats", "adaptiveFormats"] {
+        if let Some(arr) = streaming.and_then(|s| s.get(key)).and_then(JsonValue::as_array) {
+            for f in arr {
+                let url = match f.get("url").and_then(JsonValue::as_str) { Some(u) => u.to_string(), None => continue };
+                let mime = f.get("mimeType").and_then(JsonValue::as_str).unwrap_or("").to_string();
+                let codec = extract_codec(&mime);
+                let itag = f.get("itag").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
+                let bitrate = f.get("bitrate").and_then(JsonValue::as_u64).unwrap_or(0);
+                if mime.starts_with("video/") {
+                    let h = f.get("height").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
+                    let w = f.get("width").and_then(JsonValue::as_u64).unwrap_or(0) as u32;
+                    let ql = f.get("qualityLabel").and_then(JsonValue::as_str).map(str::to_string).unwrap_or_else(|| format!("{}p", h));
+                    video_streams.push(VideoStream {
+                        itag, url, mime_type: mime, codec,
+                        width: w, height: h,
+                        fps: f.get("fps").and_then(JsonValue::as_u64).unwrap_or(30) as u32, bitrate,
+                        quality_label: ql, is_hdr: false, has_audio: key == "formats",
+                    });
+                } else if mime.starts_with("audio/") {
+                    let is_def = f.path(&["audioTrack", "audioIsDefault"]).and_then(JsonValue::as_bool).unwrap_or(true);
+                    let lang = f.path(&["audioTrack", "id"]).and_then(JsonValue::as_str).map(str::to_string);
+                    audio_streams.push(AudioStream { itag, url, mime_type: mime, codec, bitrate, language: lang, is_default: is_def });
+                }
+            }
+        }
+    }
+    let mut captions = Vec::new();
+    if let Some(tracks) = root.path(&["captions", "playerCaptionsTracklistRenderer", "captionTracks"]).and_then(JsonValue::as_array) {
+        for t in tracks {
+            if let (Some(u), Some(l)) = (t.get("baseUrl").and_then(JsonValue::as_str), t.get("languageCode").and_then(JsonValue::as_str)) {
+                captions.push(CaptionTrack {
+                    base_url: u.into(), name: t.get("name").and_then(JsonValue::yt_text).unwrap_or_else(|| l.into()),
+                    language_code: l.into(),
+                    is_auto_generated: t.get("kind").and_then(JsonValue::as_str) == Some("asr"),
+                    is_translatable: t.get("isTranslatable").and_then(JsonValue::as_bool).unwrap_or(true),
+                });
+            }
+        }
+    }
+    let length_secs = details
+        .and_then(|d| d.get("lengthSeconds"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
+        .unwrap_or(0.0);
+    Ok(PlaybackInfo {
+        video_id: video_id.into(),
+        title: details.and_then(|d| d.get("title")).and_then(JsonValue::as_str).unwrap_or(video_id).into(),
+        channel_name: details.and_then(|d| d.get("author")).and_then(JsonValue::as_str).unwrap_or("").into(),
+        channel_id: details.and_then(|d| d.get("channelId")).and_then(JsonValue::as_str).map(str::to_string),
+        description: details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("").into(),
+        length_secs,
+        view_count: None, is_live,
+        live_info: hls.map(|h| LiveBroadcastInfo { is_live_now: is_live, concurrent_viewers: None, hls_manifest_url: Some(h), dash_manifest_url: None, live_chat_continuation: None, is_low_latency: false }),
+        video_streams, audio_streams, captions,
+        chapters: parse_chapters_from_description(details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("")),
+        related_videos: Vec::new(),
+        mix_playlist_id: Some(format!("RD{}", video_id)),
+        comments_continuation: None,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NextDetails {
+    pub related: Vec<VideoItem>,
+    pub chapters: Vec<Chapter>,
+    pub comments_token: Option<String>,
+    pub live_chat_token: Option<String>,
+}
+
+pub fn parse_chapters_from_description(desc: &str) -> Vec<Chapter> {
+    let mut out = Vec::new();
+    for line in desc.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        let mut parts = trimmed.split_whitespace();
+        let first = match parts.next() { Some(f) => f, None => continue };
+        let clean = first.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        if let Some(secs) = parse_timestamp_secs(clean) {
+            let rest = trimmed[first.len()..].trim().trim_start_matches(|c: char| c == '-' || c == '—' || c == '–' || c == '|' || c == ':').trim();
+            if !rest.is_empty() {
+                out.push(Chapter { title: rest.to_string(), start_secs: secs, thumbnail_url: None });
+            }
+        }
+    }
+    if out.len() >= 2 { out } else { Vec::new() }
+}
+
+fn parse_timestamp_secs(s: &str) -> Option<f64> {
+    let nums: Vec<u64> = s.split(':').map(|p| p.parse::<u64>().ok()).collect::<Option<Vec<_>>>()?;
+    match nums.len() {
+        2 if nums[1] < 60 => Some((nums[0] * 60 + nums[1]) as f64),
+        3 if nums[1] < 60 && nums[2] < 60 => Some((nums[0] * 3600 + nums[1] * 60 + nums[2]) as f64),
+        _ => None,
+    }
+}
+
+pub(crate) fn collect_chapters(node: &JsonValue, out: &mut Vec<Chapter>) {
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(cm) = map.get("chapterRenderer") {
+                if let Some(ms) = cm.get("timeRangeStartMillis").and_then(JsonValue::as_f64) {
+                    let title = cm.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
+                    if !title.is_empty() {
+                        out.push(Chapter { title, start_secs: ms / 1000.0, thumbnail_url: None });
+                    }
+                }
+                return;
+            }
+            for v in map.values() { collect_chapters(v, out); }
+        }
+        JsonValue::Array(arr) => for i in arr { collect_chapters(i, out); },
+        _ => {}
+    }
+}
+
+pub(crate) fn find_continuation_for(node: &JsonValue, hint: &str) -> Option<String> {
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(tok) = node.path(&["continuationCommand", "token"]).and_then(JsonValue::as_str) {
+                if hint.is_empty() || tok.len() > 20 {
+                    return Some(tok.to_string());
+                }
+            }
+            for (k, v) in map {
+                if k == "commentsEntryPointHeaderRenderer" || k == "itemSectionRenderer" || k == "continuationItemRenderer" || k == "engagementPanels" {
+                    if let Some(t) = find_continuation_for(v, "") { return Some(t); }
+                }
+                if hint.is_empty() {
+                    if let Some(t) = find_continuation_for(v, "") { return Some(t); }
+                }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for i in arr {
+                if let Some(t) = find_continuation_for(i, hint) { return Some(t); }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn find_live_chat_token(node: &JsonValue) -> Option<String> {
+    match node {
+        JsonValue::Object(map) => {
+            for k in ["invalidationContinuationData", "timedContinuationData", "reloadContinuationData"] {
+                if let Some(tok) = map.get(k).and_then(|d| d.get("continuation")).and_then(JsonValue::as_str) {
+                    return Some(tok.to_string());
+                }
+            }
+            for v in map.values() {
+                if let Some(t) = find_live_chat_token(v) { return Some(t); }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for i in arr {
+                if let Some(t) = find_live_chat_token(i) { return Some(t); }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn collect_comments(node: &JsonValue, out: &mut Vec<CommentItem>) {
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(cp) = map.get("commentEntityPayload") {
+                let author = cp.path(&["author", "displayName"]).and_then(JsonValue::as_str).unwrap_or("Пользователь").to_string();
+                let text = cp.path(&["properties", "content", "content"]).and_then(JsonValue::as_str).unwrap_or("").to_string();
+                let published = cp.path(&["properties", "publishedTime"]).and_then(JsonValue::as_str).unwrap_or("").to_string();
+                let likes = cp.path(&["toolbar", "likeCountNotliked"]).and_then(JsonValue::as_str).unwrap_or("").to_string();
+                if !text.is_empty() {
+                    out.push(CommentItem { author, text, published_text: published, likes_text: likes });
+                }
+                return;
+            }
+            if let Some(cr) = map.get("commentRenderer") {
+                let author = cr.get("authorText").and_then(JsonValue::yt_text).unwrap_or_else(|| "Пользователь".into());
+                let text = cr.get("contentText").and_then(JsonValue::yt_text).unwrap_or_default();
+                let published = cr.get("publishedTimeText").and_then(JsonValue::yt_text).unwrap_or_default();
+                let likes = cr.get("voteCount").and_then(JsonValue::yt_text).unwrap_or_default();
+                if !text.is_empty() {
+                    out.push(CommentItem { author, text, published_text: published, likes_text: likes });
+                }
+                return;
+            }
+            for v in map.values() { collect_comments(v, out); }
+        }
+        JsonValue::Array(arr) => for i in arr { collect_comments(i, out); },
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_live_chat(node: &JsonValue, out: &mut Vec<LiveChatMessage>) {
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(msg) = map.get("liveChatTextMessageRenderer") {
+                let author = msg.get("authorName").and_then(JsonValue::yt_text).unwrap_or_else(|| "Зритель".into());
+                let text = msg.get("message").and_then(JsonValue::yt_text).unwrap_or_default();
+                let ts = msg.get("timestampText").and_then(JsonValue::yt_text).unwrap_or_default();
+                if !text.is_empty() {
+                    out.push(LiveChatMessage { author, message: text, timestamp_text: ts, is_moderator: false });
+                }
+                return;
+            }
+            for v in map.values() { collect_live_chat(v, out); }
+        }
+        JsonValue::Array(arr) => for i in arr { collect_live_chat(i, out); },
+        _ => {}
+    }
+}
