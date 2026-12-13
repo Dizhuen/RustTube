@@ -382,6 +382,7 @@ impl Gles2Renderer {
                 gl_draw_arrays: sym!("glDrawArrays", unsafe extern "C" fn(c_uint, c_int, c_int)),
                 gl_gen_textures,
                 gl_delete_textures,
+            gl_delete_program: sym!("glDeleteProgram", unsafe extern "C" fn(c_uint)),
                 gl_bind_texture,
                 gl_active_texture: sym!("glActiveTexture", unsafe extern "C" fn(c_uint)),
                 gl_tex_param_i,
