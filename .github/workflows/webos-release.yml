@@ -11,45 +11,12 @@ permissions:
   contents: write
 
 jobs:
-  unpack-if-uploaded:
-    runs-on: ubuntu-24.04
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Unpack rusttube-source.zip if present
-        run: |
-          if [[ -f rusttube-source.zip ]]; then
-            unzip -o rusttube-source.zip -d .
-            rm -f rusttube-source.zip
-            git config user.name "Dizhuen"
-            git config user.email "Dizhuen@users.noreply.github.com"
-            git add -A
-            if ! git diff --cached --quiet; then
-              git commit -m "feat: unpack RustTube modular workspace"
-              git push origin HEAD:main
-            fi
-          fi
-
   test:
-    needs: unpack-if-uploaded
-    if: always() && (needs.unpack-if-uploaded.result == 'success' || needs.unpack-if-uploaded.result == 'skipped')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Check Cargo workspace exists
-        id: has_cargo
-        run: |
-          if [[ -f Cargo.toml ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.has_cargo.outputs.exists == 'true'
       - name: Run unit tests and self-test
-        if: steps.has_cargo.outputs.exists == 'true'
         run: |
           cargo test --workspace
           cargo run --bin rusttube -- --self-test
@@ -59,44 +26,67 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Verify workspace ready
-        id: has_cargo
-        run: |
-          if [[ -f Cargo.toml ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.has_cargo.outputs.exists == 'true'
         with:
           targets: armv7-unknown-linux-gnueabi
-      - name: Install webosbrew native toolchain
-        if: steps.has_cargo.outputs.exists == 'true'
+      - name: Install webosbrew native toolchain and official ares-package
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bzip2 binutils
+          sudo apt-get install -y --no-install-recommends bzip2
+          npm install -g @webos-tools/cli@3.2.6
           mkdir -p "$HOME/webos-sdk"
           curl -sSL "https://github.com/webosbrew/native-toolchain/releases/download/webos-d7ed7ee.6/arm-webos-linux-gnueabi_sdk-buildroot_linux-aarch64.tar.bz2" \
             | tar -xjf - -C "$HOME/webos-sdk" --strip-components=1
           "$HOME/webos-sdk/relocate-sdk.sh"
-      - name: Cross-compile RustTube for LG webOS 3.5 (ARMv7)
-        if: steps.has_cargo.outputs.exists == 'true'
+      - name: Cross-compile and package LG webOS 3.5 IPK via ares-package
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
+          RUSTFLAGS: "-C target-cpu=cortex-a9 -C target-feature=+neon -C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
         run: |
+          umask 022
           cargo build --release --target armv7-unknown-linux-gnueabi --bin rusttube
-          chmod +x packaging/webos/build-ipk.sh
-          ./packaging/webos/build-ipk.sh \
-            target/armv7-unknown-linux-gnueabi/release/rusttube \
-            dist
+          STAGE="$PWD/build/webos/app"
+          mkdir -p "$STAGE/lib" "$PWD/dist"
+          cp target/armv7-unknown-linux-gnueabi/release/rusttube "$STAGE/rusttube"
+          chmod 755 "$STAGE/rusttube"
+          cp packaging/webos/appinfo.json "$STAGE/appinfo.json"
+          SYSROOT="$HOME/webos-sdk/arm-webos-linux-gnueabi/sysroot"
+          for lib in libcurl.so.4 libssl.so.1.1 libcrypto.so.1.1; do
+            if [[ -f "$SYSROOT/usr/lib/$lib" ]]; then cp -L "$SYSROOT/usr/lib/$lib" "$STAGE/lib/$lib"; fi
+          done
+          python3 - "$STAGE" << 'PYEOF'
+          import os, sys, struct, zlib
+          d = sys.argv[1]
+          def write_png(path, w, h, fn):
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)
+                  for x in range(w): raw.extend(fn(x, y, w, h))
+              def ch(t, b): return struct.pack(">I", len(b)) + t + b + struct.pack(">I", zlib.crc32(t + b) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+              open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", ihdr) + ch(b"IDAT", zlib.compress(bytes(raw), 6)) + ch(b"IEND", b""))
+          def px(x, y, w, h):
+              cx, cy, bw, bh = w/2.0, h/2.0, w*0.72, h*0.50
+              rx, ry, rad = bw*0.5, bh*0.5, min(w, h)*0.14
+              dx, dy = abs(x+0.5-cx)-(rx-rad), abs(y+0.5-cy)-(ry-rad)
+              if (max(dx,0.0)**2 + max(dy,0.0)**2)**0.5 + min(max(dx,dy),0.0) - rad > 0.0: return (15,15,15,255)
+              tx, ty = (x+0.5-cx)/(bw*0.22), (y+0.5-cy)/(bh*0.28)
+              return (241,241,241,255) if (-0.7 <= tx <= 1.0 and abs(ty) <= (1.0-tx)*0.58) else (255,0,0,255)
+          write_png(os.path.join(d, "icon.png"), 80, 80, px)
+          write_png(os.path.join(d, "largeIcon.png"), 130, 130, px)
+          write_png(os.path.join(d, "splash.png"), 320, 180, px)
+          PYEOF
+          ares-package "$STAGE" -o "$PWD/dist"
+          ls -lh "$PWD/dist"
       - uses: actions/upload-artifact@v4
-        if: steps.has_cargo.outputs.exists == 'true'
         with:
           name: rusttube-webos-ipk
           path: dist/
       - name: Publish GitHub Release
-        if: steps.has_cargo.outputs.exists == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -104,4 +94,4 @@ jobs:
           TAG="v${VERSION}"
           gh release view "${TAG}" >/dev/null 2>&1 \
             && gh release upload "${TAG}" dist/* --clobber \
-            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Native ARMv7 LG webOS 3.5 build with 100% YouTube TV UI parity, SponsorBlock, Subtitles, Mixes, Live streams, and zero ads."
+            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Official ares-package LG webOS 3.5 build with native OpenGL ES 2.0 renderer, ARMv7 cortex-a9/NEON, and bundled TLS runtime."
