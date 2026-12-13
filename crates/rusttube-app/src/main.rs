@@ -20,10 +20,11 @@ use rusttube_subtitles::{timedtext_json3_url, SubtitleTrackData};
 use rusttube_ui::navigation::{ActiveScreen, FocusZone, NavigationState, RemoteKey};
 use rusttube_ui::panels::{PanelData, PlayerPanel, QUALITIES, SB_CATS, SPEEDS};
 use rusttube_ui::renderer::DrawList;
+use rusttube_ui::animation::UiAnimState;
 use rusttube_ui::screens::{build_frame, FrameExtra, WatchOverlayState};
 use rusttube_ui::software::render_to_png;
 use rusttube_ui::theme::{BG_CANVAS, BG_SPLASH, BG_TRANSPARENT};
-use rusttube_webos::ndl::NdlMediaBackend;
+use rusttube_webos::starfish::StarfishMediaBackend;
 use rusttube_webos::{is_webos_runtime, Gles2Renderer, PlatformEvent, WebOsWindow};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -166,7 +167,9 @@ fn main() {
     let mut active_video_id = String::new();
     let mut watch_queue: Vec<VideoItem> = Vec::new();
     let mut watch_queue_idx: usize = 0;
-    let mut player = PlayerController::new(Box::new(NdlMediaBackend::new(http.clone())));
+    let mut player = PlayerController::new(Box::new(StarfishMediaBackend::new(http.clone())));
+    let mut ui_anim = UiAnimState::default();
+    let mut last_frame_time = Instant::now();
     let mut dl = DrawList::default();
 
     let mut active_panel = PlayerPanel::None;
@@ -942,90 +945,81 @@ fn main() {
                     RemoteKey::Select => {
                         if let FocusZone::PlayerControls { button } = nav.focus {
                             match button {
-                                0 => {
-                                    if let Some(prev_entry) = store.history.get(1).cloned() {
-                                        save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
-                                        start_video_watch(
-                                            &prev_entry.video, true, &mut nav, &mut active_video_id,
-                                            &mut active_video_item, &mut active_watch, &mut player,
-                                            &mut subtitles_data, &mut comments, &mut live_chat,
-                                            &mut live_chat_token, &innertube, &msg_tx,
-                                            #[cfg(feature = "sponsorblock")] &sb_client,
-                                            #[cfg(feature = "sponsorblock")] &mut sb_segments,
-                                            #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
-                                        );
-                                    }
+                            0 => { active_panel = PlayerPanel::Description; panel_idx = 0; }
+                            1 => {
+                                if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
+                                    let ch_name = active_watch.as_ref().map(|w| w.channel_name.clone()).unwrap_or_default();
+                                    let subbed = store.toggle_subscribe(&cid, &ch_name);
+                                    let it = innertube.clone();
+                                    let cid_clone = cid.clone();
+                                    std::thread::spawn(move || { let _ = it.toggle_subscribe(&cid_clone, subbed); });
+                                    sb_toast = Some((if subbed { "Вы подписались на канал" } else { "Подписка отменена" }.into(), Instant::now()));
+                                } else {
+                                    sb_toast = Some(("ID канала недоступен".into(), Instant::now()));
                                 }
-                                1 => { let _ = player.toggle_play_pause(); }
-                                2 => {
-                                    if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
-                                        save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
-                                        start_video_watch(
-                                            &next_item, true, &mut nav, &mut active_video_id,
-                                            &mut active_video_item, &mut active_watch, &mut player,
-                                            &mut subtitles_data, &mut comments, &mut live_chat,
-                                            &mut live_chat_token, &innertube, &msg_tx,
-                                            #[cfg(feature = "sponsorblock")] &sb_client,
-                                            #[cfg(feature = "sponsorblock")] &mut sb_segments,
-                                            #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
-                                        );
-                                    }
+                            }
+                            2 => {
+                                if let Some(prev_entry) = store.history.get(1).cloned() {
+                                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                    start_video_watch(
+                                        &prev_entry.video, true, &mut nav, &mut active_video_id,
+                                        &mut active_video_item, &mut active_watch, &mut player,
+                                        &mut subtitles_data, &mut comments, &mut live_chat,
+                                        &mut live_chat_token, &innertube, &msg_tx,
+                                        #[cfg(feature = "sponsorblock")] &sb_client,
+                                        #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                        #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                    );
                                 }
-                                3 => {
-                                    if let Some(item) = active_video_item.clone() {
-                                        let liked = store.toggle_like(item.clone());
-                                        spawn_rate(&innertube, item.video_id, if liked { "like" } else { "none" });
-                                        sb_toast = Some((if liked { "Отмечено «Нравится»" } else { "Отметка «Нравится» снята" }.into(), Instant::now()));
-                                    }
+                            }
+                            3 => { let _ = player.toggle_play_pause(); }
+                            4 => {
+                                if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
+                                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                    start_video_watch(
+                                        &next_item, true, &mut nav, &mut active_video_id,
+                                        &mut active_video_item, &mut active_watch, &mut player,
+                                        &mut subtitles_data, &mut comments, &mut live_chat,
+                                        &mut live_chat_token, &innertube, &msg_tx,
+                                        #[cfg(feature = "sponsorblock")] &sb_client,
+                                        #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                        #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                    );
                                 }
-                                4 => {
-                                    if let Some(item) = active_video_item.clone() {
-                                        let added = store.toggle_watch_later(item.clone());
-                                        let it = innertube.clone();
-                                        let vid = item.video_id.clone();
-                                        std::thread::spawn(move || {
-                                            if added { let _ = it.add_to_watch_later(&vid); } else { let _ = it.remove_from_watch_later(&vid); }
-                                        });
-                                        sb_toast = Some((if added { "Добавлено в «Смотреть позже»" } else { "Удалено из «Смотреть позже»" }.into(), Instant::now()));
-                                    }
+                            }
+                            5 => {
+                                if let Some(item) = active_video_item.clone() {
+                                    let liked = store.toggle_like(item.clone());
+                                    spawn_rate(&innertube, item.video_id, if liked { "like" } else { "none" });
+                                    sb_toast = Some((if liked { "Отмечено «Нравится»" } else { "Отметка «Нравится» снята" }.into(), Instant::now()));
                                 }
-                                5 => {
-                                    if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
-                                        let it = innertube.clone();
-                                        let tx = msg_tx.clone();
-                                        std::thread::spawn(move || {
-                                            let res = it.browse_channel(&cid, None).map_err(|e| e.to_string());
-                                            let _ = tx.send(AsyncMsg::ChannelLoaded(res));
-                                        });
-                                    } else {
-                                        sb_toast = Some(("ID канала недоступен".into(), Instant::now()));
-                                    }
+                            }
+                            6 => {
+                                if let Some(item) = active_video_item.clone() {
+                                    spawn_rate(&innertube, item.video_id, "dislike");
+                                    sb_toast = Some(("Отмечено «Не нравится»".into(), Instant::now()));
                                 }
-                                6 => { active_panel = PlayerPanel::Captions; panel_idx = active_caption_idx.map(|i| i + 1).unwrap_or(0); }
-                                7 => { active_panel = PlayerPanel::Quality; panel_idx = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0); }
-                                8 => { active_panel = PlayerPanel::Speed; panel_idx = SPEEDS.iter().position(|&s| (s - player.speed).abs() < 0.01).unwrap_or(3); }
-                                9 => {
-                                    let has_chapters = active_watch.as_ref().map(|w| !w.chapters.is_empty()).unwrap_or(false);
-                                    if has_chapters {
-                                        active_panel = PlayerPanel::Chapters;
-                                        panel_idx = 0;
-                                    } else if !active_video_id.is_empty() {
-                                        let mix_id = format!("RD{}", active_video_id);
-                                        let it = innertube.clone();
-                                        let tx = msg_tx.clone();
-                                        std::thread::spawn(move || {
-                                            let res = it.browse_playlist(&mix_id).map_err(|e| e.to_string());
-                                            let _ = tx.send(AsyncMsg::PlaylistLoaded(res));
-                                        });
-                                    }
+                            }
+                            7 => {
+                                let is_live = active_watch.as_ref().map(|w| w.is_live).unwrap_or(false);
+                                active_panel = if is_live { PlayerPanel::LiveChat } else { PlayerPanel::Comments };
+                                panel_idx = 0;
+                            }
+                            8 => { active_panel = PlayerPanel::Captions; panel_idx = active_caption_idx.map(|i| i + 1).unwrap_or(0); }
+                            9 => {
+                                if let Some(item) = active_video_item.clone() {
+                                    let added = store.toggle_watch_later(item.clone());
+                                    let it = innertube.clone();
+                                    let vid = item.video_id.clone();
+                                    std::thread::spawn(move || {
+                                        if added { let _ = it.add_to_watch_later(&vid); } else { let _ = it.remove_from_watch_later(&vid); }
+                                    });
+                                    sb_toast = Some((if added { "Добавлено в «Смотреть позже»" } else { "Удалено из «Смотреть позже»" }.into(), Instant::now()));
                                 }
-                                10 => {
-                                    let is_live = active_watch.as_ref().map(|w| w.is_live).unwrap_or(false);
-                                    active_panel = if is_live { PlayerPanel::LiveChat } else { PlayerPanel::Comments };
-                                    panel_idx = 0;
-                                }
-                                11 => { active_panel = PlayerPanel::SponsorBlock; panel_idx = 0; }
-                                _ => {}
+                            }
+                            10 => { active_panel = PlayerPanel::Quality; panel_idx = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0); }
+                            _ => {}
+                     
                             }
                             continue;
                         }
@@ -1430,6 +1424,11 @@ fn main() {
             is_subscribed: is_sub,
         };
 
+        let now_frame = Instant::now();
+        let frame_dt = now_frame.saturating_duration_since(last_frame_time).as_secs_f32().clamp(0.001, 0.05);
+        last_frame_time = now_frame;
+        let watch_show_osd = watch_state.as_ref().map(|w| w.show_osd).unwrap_or(false);
+        ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, active_panel != PlayerPanel::None);
         let extra = FrameExtra {
             feed_loading,
             feed_error: feed_error.as_deref(),
@@ -1446,7 +1445,7 @@ fn main() {
             panel_data: Some(panel_data),
             channel: active_channel.as_ref(),
             channel_tab,
-            is_channel_subscribed: is_ch_sub,
+            is_channel_subscribed: if nav.screen == ActiveScreen::Watch { is_sub } else { is_ch_sub },
             playlist: active_playlist.as_ref(),
             playlist_idx,
             shorts_items: &shorts_items,
@@ -1454,6 +1453,7 @@ fn main() {
             shorts_liked,
             search_suggestions: &search_suggestions,
             search_filter,
+            anim: Some(&ui_anim),
         };
 
         build_frame(&mut dl, &nav, &cfg, &feed, &search_query, watch_state.as_ref(), &extra);
