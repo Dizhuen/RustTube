@@ -17,12 +17,29 @@ impl<K: Eq + Hash + Clone, V> ByteBoundedLru<K, V> {
     pub fn current_bytes(&self) -> usize { self.current_bytes }
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    pub fn contains_key(&self, key: &K) -> bool { self.entries.contains_key(key) }
+    pub fn peek(&self, key: &K) -> Option<&V> {
+        self.entries.get(key).map(|(v, _)| v)
+    }
     pub fn get(&mut self, key: &K) -> Option<&V> {
         if self.entries.contains_key(key) {
             self.order.retain(|k| k != key);
             self.order.push_back(key.clone());
             self.entries.get(key).map(|(v, _)| v)
         } else { None }
+    }
+    pub fn set_max_bytes(&mut self, max_bytes: usize) -> Vec<V> {
+        self.max_bytes = max_bytes.max(1024);
+        let mut evicted = Vec::new();
+        while self.current_bytes > self.max_bytes {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some((val, sz)) = self.entries.remove(&oldest) {
+                    self.current_bytes = self.current_bytes.saturating_sub(sz);
+                    evicted.push(val);
+                }
+            } else { break; }
+        }
+        evicted
     }
     pub fn insert(&mut self, key: K, value: V, size_bytes: usize) -> Vec<V> {
         let mut evicted = Vec::new();
@@ -43,6 +60,11 @@ impl<K: Eq + Hash + Clone, V> ByteBoundedLru<K, V> {
         self.order.push_back(key.clone());
         self.entries.insert(key, (value, size_bytes));
         evicted
+    }
+    pub fn drain_all(&mut self) -> Vec<V> {
+        self.current_bytes = 0;
+        self.order.clear();
+        self.entries.drain().map(|(_, (v, _))| v).collect()
     }
 }
 
