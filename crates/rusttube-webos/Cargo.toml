@@ -8,3 +8,4 @@ license = "MIT"
 [dependencies]
 rusttube-core = { path = "../rusttube-core" }
 rusttube-ui = { path = "../rusttube-ui" }
+rusttube-player = { path = "../rusttube-player" }
