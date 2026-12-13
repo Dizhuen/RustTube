@@ -44,7 +44,7 @@ jobs:
       - name: Cross-compile and package LG webOS 3.5 IPK via ares-package
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
-          RUSTFLAGS: "-C target-cpu=cortex-a9 -C target-feature=+neon -C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
+          RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
         run: |
           umask 022
           cargo build --release --target armv7-unknown-linux-gnueabi --bin rusttube
