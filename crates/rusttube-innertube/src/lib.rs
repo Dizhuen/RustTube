@@ -71,6 +71,18 @@ impl ClientProfile {
             ClientProfile::TvEmbedded => "85",
         }
     }
+    pub fn user_agent(self) -> &'static str {
+        match self {
+            ClientProfile::TvHtml5 | ClientProfile::TvEmbedded =>
+                "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Cobalt/24.lts.13",
+            ClientProfile::Web =>
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ClientProfile::AndroidVr =>
+                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            ClientProfile::Ios =>
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
+        }
+    }
 }
 
 pub struct InnerTubeClient {
