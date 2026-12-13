@@ -1,0 +1,11 @@
+[package]
+name = "rusttube-ui"
+version = "0.1.0"
+edition = "2021"
+description = "100%-parity YouTube TV UI, spatial D-pad focus engine, draw command batcher, and OpenGL ES 2.0 / headless renderer"
+license = "MIT"
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
+rusttube-sponsorblock = { path = "../rusttube-sponsorblock" }
+rusttube-subtitles = { path = "../rusttube-subtitles" }
