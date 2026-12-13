@@ -59,6 +59,10 @@ pub(crate) enum AsyncMsg {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let _ = std::fs::write("/tmp/rusttube_crash.log", format!("{}\n", info));
+        eprintln!("[RustTube PANIC] {}", info);
+    }));
     let args: Vec<String> = std::env::args().collect();
     let data_dir = AppConfig::persistent_dir();
     let cfg_path = data_dir.join("rusttube_config.json");
@@ -211,6 +215,7 @@ fn main() {
     let mut screensaver_disabled = false;
 
     'main_loop: loop {
+        let frame_start = Instant::now();
         while let Ok(msg) = msg_rx.try_recv() {
             match msg {
                 AsyncMsg::FeedLoaded(sec, res) => {
@@ -452,9 +457,16 @@ fn main() {
             }
         }
 
-        while let Ok((vid, img)) = thumb_rx.try_recv() {
-            if let Some(ref mut gl) = gles {
-                gl.upload_image(&vid, &img);
+        let mut uploaded_this_frame = 0usize;
+        while uploaded_this_frame < 2 {
+            match thumb_rx.try_recv() {
+                Ok((vid, img)) => {
+                    if let Some(ref mut gl) = gles {
+                        gl.upload_image(&vid, &img);
+                    }
+                    uploaded_this_frame += 1;
+                }
+                Err(_) => break,
             }
         }
 
@@ -1466,7 +1478,10 @@ fn main() {
             gl.render(&dl, bg, 1920, 1080);
         }
         window.swap_buffers();
-        std::thread::sleep(Duration::from_millis(16));
+        let rem = Duration::from_millis(16).saturating_sub(frame_start.elapsed());
+        if !rem.is_zero() {
+            std::thread::sleep(rem);
+        }
     }
 }
 
