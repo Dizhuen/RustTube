@@ -5,9 +5,9 @@ use rusttube_core::http::{HttpClient, HttpRequest};
 use rusttube_core::models::{AudioStream, PlaybackInfo, VideoStream};
 use rusttube_player::hls::{demux_mpegts, parse_master_playlist, parse_media_playlist, select_best_variant};
 use rusttube_player::mp4::{avcc_to_annexb, parse_fragment, parse_init, wrap_adts, AacConfig, AvcConfig, Mp4Init};
-use rusttube_player::selector::select_streams;
+use rusttube_player::selector::select_streams_with_audio;
 use rusttube_player::{MediaBackend, PlaybackState};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int, c_uint, c_ulonglong};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -38,7 +38,11 @@ fn ndl_freq_enum(hz: u32) -> c_int {
     }
 }
 
-extern "C" fn ndl_resource_released(_kind: *const c_char) {}
+static RESOURCE_RELEASED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn ndl_resource_released(_kind: *const c_char) {
+    RESOURCE_RELEASED.store(true, Ordering::Relaxed);
+}
 extern "C" fn ndl_video_frame_cb(_userdata: c_ulonglong) {}
 
 struct NdlV1Ffi {
@@ -97,7 +101,8 @@ impl NdlV1Ffi {
 struct NdlSession { ffi: Option<Arc<NdlV1Ffi>>, video_open: bool, audio_open: bool, frame_seq: u64 }
 
 impl NdlSession {
-    fn open(ffi: Option<Arc<NdlV1Ffi>>, app_id: &str, width: u32, height: u32, aac: Option<&AacConfig>) -> Self {
+    fn open(ffi: Option<Arc<NdlV1Ffi>>, app_id: &str, width: u32, height: u32, area: (i32, i32, i32, i32), aac: Option<&AacConfig>) -> Self {
+        RESOURCE_RELEASED.store(false, Ordering::Relaxed);
         let mut s = Self { ffi, video_open: false, audio_open: false, frame_seq: 0 };
         if let Some(ref f) = s.ffi {
             unsafe {
@@ -108,7 +113,7 @@ impl NdlSession {
                     if (f.video_open)(&mut vinfo) == 0 {
                         s.video_open = true;
                         let _ = (f.video_set_cb)(Some(ndl_video_frame_cb));
-                        let _ = (f.video_set_area)(0, 0, 1920, 1080);
+                        let _ = (f.video_set_area)(area.0, area.1, area.2, area.3);
                     }
                     if let Some(ac) = aac {
                         let mut ainfo = NdlAudioInfo {
@@ -123,20 +128,28 @@ impl NdlSession {
         }
         s
     }
+    fn set_area(&self, x: i32, y: i32, w: i32, h: i32) {
+        if !self.video_open { return; }
+        if let Some(ref f) = self.ffi {
+            unsafe { let _ = (f.video_set_area)(x as c_int, y as c_int, w as c_int, h as c_int); }
+        }
+    }
     fn feed_video(&mut self, annexb: &[u8]) {
-        if annexb.is_empty() || !self.video_open { return; }
+        if annexb.is_empty() || !self.video_open || RESOURCE_RELEASED.load(Ordering::Relaxed) { return; }
         if let Some(ref f) = self.ffi {
             self.frame_seq += 1;
             for _ in 0..40 {
+                if RESOURCE_RELEASED.load(Ordering::Relaxed) { break; }
                 if unsafe { (f.video_play_cb)(annexb.as_ptr() as *const c_void, annexb.len() as c_uint, self.frame_seq) } == 0 { break; }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
     fn feed_audio(&mut self, adts: &[u8], muted: bool) {
-        if muted || adts.is_empty() || !self.audio_open { return; }
+        if muted || adts.is_empty() || !self.audio_open || RESOURCE_RELEASED.load(Ordering::Relaxed) { return; }
         if let Some(ref f) = self.ffi {
             for _ in 0..25 {
+                if RESOURCE_RELEASED.load(Ordering::Relaxed) { break; }
                 if unsafe { (f.audio_play)(adts.as_ptr() as *mut c_void, adts.len() as c_uint) } == 0 { break; }
                 std::thread::sleep(Duration::from_millis(4));
             }
@@ -169,14 +182,17 @@ struct SharedState {
     position_ms: AtomicU64, buffered_ms: AtomicU64, state: AtomicU32, paused: AtomicBool,
     muted: AtomicBool, speed_x100: AtomicU32, stop_flag: AtomicBool, seek_target_ms: AtomicI64,
     last_error: Mutex<Option<String>>,
+    video_area: Mutex<(i32, i32, i32, i32)>,
+    area_dirty: AtomicBool,
 }
 
 impl SharedState {
-    fn new() -> Self {
+    fn new(area: (i32, i32, i32, i32)) -> Self {
         Self {
             position_ms: AtomicU64::new(0), buffered_ms: AtomicU64::new(0), state: AtomicU32::new(0),
             paused: AtomicBool::new(false), muted: AtomicBool::new(false), speed_x100: AtomicU32::new(100),
             stop_flag: AtomicBool::new(false), seek_target_ms: AtomicI64::new(-1), last_error: Mutex::new(None),
+            video_area: Mutex::new(area), area_dirty: AtomicBool::new(false),
         }
     }
     fn set_state(&self, s: PlaybackState) {
@@ -186,6 +202,7 @@ impl SharedState {
     fn get_state(&self) -> PlaybackState {
         match self.state.load(Ordering::Relaxed) { 1 => PlaybackState::Buffering, 2 => PlaybackState::Playing, 3 => PlaybackState::Paused, 4 => PlaybackState::Ended, 5 => PlaybackState::Error, _ => PlaybackState::Idle }
     }
+    fn get_area(&self) -> (i32, i32, i32, i32) { self.video_area.lock().map(|g| *g).unwrap_or((0, 0, 1920, 1080)) }
     fn set_error(&self, msg: String) {
         if let Ok(mut g) = self.last_error.lock() { *g = Some(msg); }
         self.set_state(PlaybackState::Error);
@@ -195,12 +212,14 @@ impl SharedState {
 pub struct NdlMediaBackend {
     http: Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: String,
     shared: Arc<SharedState>, worker: Option<JoinHandle<()>>,
+    desired_area: (i32, i32, i32, i32),
 }
 
 impl NdlMediaBackend {
     pub fn new(http: Arc<dyn HttpClient>) -> Self {
         let app_id = std::env::var("APPID").or_else(|_| std::env::var("WEBOS_APP_ID")).unwrap_or_else(|_| "com.rusttube.app".into());
-        Self { http, ffi: NdlV1Ffi::try_load().map(Arc::new), app_id, shared: Arc::new(SharedState::new()), worker: None }
+        let desired_area = (0, 0, 1920, 1080);
+        Self { http, ffi: NdlV1Ffi::try_load().map(Arc::new), app_id, shared: Arc::new(SharedState::new(desired_area)), worker: None, desired_area }
     }
     pub fn has_hardware_ndl(&self) -> bool { self.ffi.is_some() }
 }
@@ -208,16 +227,27 @@ impl NdlMediaBackend {
 impl MediaBackend for NdlMediaBackend {
     fn name(&self) -> &'static str { if self.ffi.is_some() { "NDL DirectMedia v1 (HW H.264/AAC)" } else { "RustTube Stream Demuxer (Host)" } }
     fn open_playback(&mut self, info: &PlaybackInfo, max_height: u32) -> Result<()> {
+        self.open_playback_with_audio(info, max_height, None)
+    }
+    fn open_playback_with_audio(&mut self, info: &PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
         let _ = self.stop();
-        let selected = select_streams(info, max_height, true);
+        let selected = select_streams_with_audio(info, max_height, true, audio_idx);
         if selected.video.is_none() && selected.hls_live_url.is_none() { return Err(Error::Media("No playable H.264 or HLS stream found".into())); }
-        self.shared = Arc::new(SharedState::new());
+        self.shared = Arc::new(SharedState::new(self.desired_area));
         self.shared.set_state(PlaybackState::Buffering);
         let (shared, http, ffi, app_id) = (self.shared.clone(), self.http.clone(), self.ffi.clone(), self.app_id.clone());
         self.worker = Some(std::thread::spawn(move || {
             if let Some(hls_url) = selected.hls_live_url { run_hls_loop(&http, ffi, &app_id, &hls_url, max_height, &shared); }
             else if let Some(vstream) = selected.video { run_mp4_loop(&http, ffi, &app_id, &vstream, selected.audio.as_ref(), &shared); }
         }));
+        Ok(())
+    }
+    fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        self.desired_area = (x, y, w, h);
+        if let Ok(mut g) = self.shared.video_area.lock() {
+            *g = (x, y, w, h);
+        }
+        self.shared.area_dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
     fn play(&mut self) -> Result<()> { self.shared.paused.store(false, Ordering::Relaxed); if self.shared.get_state() == PlaybackState::Paused { self.shared.set_state(PlaybackState::Playing); } Ok(()) }
@@ -244,7 +274,14 @@ impl MediaBackend for NdlMediaBackend {
 
 impl Drop for NdlMediaBackend { fn drop(&mut self) { let _ = self.stop(); } }
 
-fn wait_if_paused(shared: &SharedState, session: &NdlSession) -> bool {
+fn check_area_and_pause(shared: &SharedState, session: &NdlSession) -> bool {
+    if shared.area_dirty.swap(false, Ordering::Relaxed) {
+        let (x, y, w, h) = shared.get_area();
+        session.set_area(x, y, w, h);
+    }
+    if RESOURCE_RELEASED.load(Ordering::Relaxed) {
+        shared.paused.store(true, Ordering::Relaxed);
+    }
     if !shared.paused.load(Ordering::Relaxed) { return false; }
     session.set_audio_paused(true);
     shared.set_state(PlaybackState::Paused);
@@ -258,12 +295,20 @@ fn wait_if_paused(shared: &SharedState, session: &NdlSession) -> bool {
 }
 
 fn run_mp4_loop(http: &Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: &str, vstream: &VideoStream, astream: Option<&AudioStream>, shared: &SharedState) {
-    let v_hdr_resp = match http.execute(&HttpRequest::get_range(&vstream.url, 0, 262_143).with_timeout_ms(12_000)) {
+    let mut v_hdr_resp = match http.execute(&HttpRequest::get_range(&vstream.url, 0, 524_287).with_timeout_ms(12_000)) {
         Ok(r) if r.status == 200 || r.status == 206 => r.body,
         Ok(r) => { shared.set_error(format!("HTTP {} при загрузке видеопотока", r.status)); return; }
         Err(e) => { shared.set_error(format!("Ошибка сети: {}", e)); return; }
     };
-    let v_init = parse_init(&v_hdr_resp);
+    let mut v_init = parse_init(&v_hdr_resp);
+    if v_init.video.is_none() && v_hdr_resp.len() >= 524_288 {
+        if let Ok(r2) = http.execute(&HttpRequest::get_range(&vstream.url, 524_288, 1_048_575).with_timeout_ms(12_000)) {
+            if r2.status == 200 || r2.status == 206 {
+                v_hdr_resp.extend_from_slice(&r2.body);
+                v_init = parse_init(&v_hdr_resp);
+            }
+        }
+    }
     let a_init: Option<Mp4Init> = astream.and_then(|a| {
         http.execute(&HttpRequest::get_range(&a.url, 0, 131_071).with_timeout_ms(12_000)).ok().filter(|r| r.status == 200 || r.status == 206).map(|r| parse_init(&r.body))
     });
@@ -272,7 +317,7 @@ fn run_mp4_loop(http: &Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: 
         None => { shared.set_error("Видеопоток не содержит H.264 (avcC)".into()); return; }
     };
     let aac_cfg: Option<AacConfig> = a_init.as_ref().and_then(|ai| ai.audio.as_ref().and_then(|t| t.aac.clone())).or_else(|| v_init.audio.as_ref().and_then(|t| t.aac.clone()));
-    let mut session = NdlSession::open(ffi, app_id, if avc_cfg.width > 0 { avc_cfg.width } else { vstream.width }, if avc_cfg.height > 0 { avc_cfg.height } else { vstream.height }, aac_cfg.as_ref());
+    let mut session = NdlSession::open(ffi, app_id, if avc_cfg.width > 0 { avc_cfg.width } else { vstream.width }, if avc_cfg.height > 0 { avc_cfg.height } else { vstream.height }, shared.get_area(), aac_cfg.as_ref());
     if v_init.is_fragmented && !v_init.segments.is_empty() {
         run_fmp4_segments(http, &mut session, vstream, &v_init, &avc_cfg, astream, a_init.as_ref(), aac_cfg.as_ref(), shared);
     } else {
@@ -285,11 +330,13 @@ fn run_mp4_loop(http: &Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: 
 fn run_fmp4_segments(http: &Arc<dyn HttpClient>, session: &mut NdlSession, vstream: &VideoStream, v_init: &Mp4Init, avc_cfg: &AvcConfig, astream: Option<&AudioStream>, a_init: Option<&Mp4Init>, aac_cfg: Option<&AacConfig>, shared: &SharedState) {
     let v_track = match v_init.video.as_ref() { Some(t) => t, None => return };
     let (mut seg_idx, mut wall_anchor, mut pts_anchor, mut anchor_set) = (0usize, Instant::now(), 0.0f64, false);
+    let mut a_seg_cursor = 0usize;
     while seg_idx < v_init.segments.len() && !shared.stop_flag.load(Ordering::Relaxed) {
         let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
         if seek_ms >= 0 {
             let target_s = seek_ms as f64 / 1000.0;
             seg_idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+            if let Some(ai) = a_init { a_seg_cursor = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0); }
             anchor_set = false;
         }
         let vseg = &v_init.segments[seg_idx];
@@ -301,8 +348,12 @@ fn run_fmp4_segments(http: &Arc<dyn HttpClient>, session: &mut NdlSession, vstre
         let mut a_frames: Vec<(f64, Vec<u8>)> = Vec::new();
         if let (Some(ast), Some(ai), Some(acfg)) = (astream, a_init, aac_cfg) {
             if let Some(atrack) = ai.audio.as_ref() {
-                for aseg in &ai.segments {
-                    if aseg.start_secs + aseg.duration_secs >= vseg.start_secs && aseg.start_secs < vseg.start_secs + vseg.duration_secs {
+                while a_seg_cursor < ai.segments.len() && ai.segments[a_seg_cursor].start_secs + ai.segments[a_seg_cursor].duration_secs < vseg.start_secs {
+                    a_seg_cursor += 1;
+                }
+                let mut scan = a_seg_cursor;
+                while scan < ai.segments.len() && ai.segments[scan].start_secs < vseg.start_secs + vseg.duration_secs {
+                    let aseg = &ai.segments[scan];
                         if let Ok(r) = http.execute(&HttpRequest::get_range(&ast.url, aseg.byte_offset, aseg.byte_offset + aseg.byte_size.saturating_sub(1)).with_timeout_ms(12_000)) {
                             if r.status == 200 || r.status == 206 {
                                 for s in parse_fragment(&r.body, atrack) {
@@ -311,7 +362,7 @@ fn run_fmp4_segments(http: &Arc<dyn HttpClient>, session: &mut NdlSession, vstre
                                 }
                             }
                         }
-                    }
+                    scan += 1;
                 }
             }
         }
@@ -321,7 +372,7 @@ fn run_fmp4_segments(http: &Arc<dyn HttpClient>, session: &mut NdlSession, vstre
         if !shared.paused.load(Ordering::Relaxed) { shared.set_state(PlaybackState::Playing); }
         for s in &v_samples {
             if shared.stop_flag.load(Ordering::Relaxed) || shared.seek_target_ms.load(Ordering::Relaxed) >= 0 { break; }
-            if wait_if_paused(shared, session) { anchor_set = false; }
+            if check_area_and_pause(shared, session) { anchor_set = false; }
             if !anchor_set { wall_anchor = Instant::now(); pts_anchor = s.dts_secs; anchor_set = true; }
             let muted = shared.muted.load(Ordering::Relaxed);
             while a_idx < a_frames.len() && a_frames[a_idx].0 <= s.dts_secs + 0.04 { session.feed_audio(&a_frames[a_idx].1, muted); a_idx += 1; }
@@ -355,7 +406,7 @@ fn run_progressive_mp4(http: &Arc<dyn HttpClient>, session: &mut NdlSession, vst
             idx = all_samples.iter().rposition(|s| s.is_video && s.is_keyframe && s.dts_secs <= target_s).unwrap_or(0);
             anchor_set = false;
         }
-        if wait_if_paused(shared, session) { anchor_set = false; }
+        if check_area_and_pause(shared, session) { anchor_set = false; }
         let s = &all_samples[idx];
         let s_end = s.offset + s.size as u64;
         if s.offset < chunk_start || s_end > chunk_start + chunk_buf.len() as u64 {
@@ -394,11 +445,12 @@ fn run_hls_loop(http: &Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: 
     let variants = parse_master_playlist(hls_url, &master_txt);
     let (media_url, vw, vh) = if let Some(v) = select_best_variant(&variants, max_height) { (v.url.clone(), v.width.max(1280), v.height.max(720)) } else { (hls_url.to_string(), 1280, 720) };
     let default_aac = AacConfig { object_type: 2, sample_rate_index: 3, sample_rate: 48000, channels: 2 };
-    let mut session = NdlSession::open(ffi, app_id, vw, vh, Some(&default_aac));
+    let mut session = NdlSession::open(ffi, app_id, vw, vh, shared.get_area(), Some(&default_aac));
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_order: VecDeque<String> = VecDeque::new();
     let mut elapsed_secs = 0.0f64;
     while !shared.stop_flag.load(Ordering::Relaxed) {
-        wait_if_paused(shared, &session);
+        check_area_and_pause(shared, &session);
         let media_txt = match http.execute(&HttpRequest::get(&media_url).with_timeout_ms(10_000)).and_then(|r| r.text()) {
             Ok(t) => t, Err(_) => { std::thread::sleep(Duration::from_secs(1)); continue; }
         };
@@ -406,6 +458,10 @@ fn run_hls_loop(http: &Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: 
         for seg in parse_media_playlist(&media_url, &media_txt) {
             if shared.stop_flag.load(Ordering::Relaxed) { break; }
             if !seen.insert(seg.url.clone()) { continue; }
+            seen_order.push_back(seg.url.clone());
+            while seen_order.len() > 256 {
+                if let Some(old) = seen_order.pop_front() { seen.remove(&old); }
+            }
             played_any = true;
             if let Ok(r) = http.execute(&HttpRequest::get(&seg.url).with_timeout_ms(10_000)) {
                 if r.status == 200 {
