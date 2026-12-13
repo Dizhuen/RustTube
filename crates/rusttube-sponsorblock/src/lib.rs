@@ -91,7 +91,7 @@ impl SponsorBlockClient {
                 }
             }
         }
-        out.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        out.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap_or(std::cmp::Ordering::Equal));
         Ok(out)
     }
 }
