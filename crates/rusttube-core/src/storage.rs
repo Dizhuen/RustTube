@@ -119,6 +119,17 @@ impl UserStore {
         self.search_history.retain(|x| !x.eq_ignore_ascii_case(q));
         self.search_history.insert(0, q.to_string()); self.search_history.truncate(20); self.save();
     }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.search_history.clear();
+        self.save();
+    }
+
+    pub fn sign_out(&mut self) {
+        self.auth_tokens = None;
+        self.save();
+    }
 }
 
 fn video_to_fields(v: &VideoItem) -> Vec<(&'static str, JsonValue)> {
