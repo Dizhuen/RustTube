@@ -1,0 +1,152 @@
+//! `rusttube-sponsorblock`: Standalone SponsorBlock v2 integration.
+
+use rusttube_core::config::{SponsorAction, SponsorBlockConfig};
+use rusttube_core::error::Result;
+use rusttube_core::http::{url_encode, HttpClient, HttpRequest};
+use rusttube_core::json::JsonValue;
+use rusttube_core::sha256::sha256_hex;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SponsorSegment {
+    pub uuid: String,
+    pub category: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    pub action_type: String,
+}
+
+impl SponsorSegment {
+    pub fn marker_rgba(&self) -> [u8; 4] {
+        match self.category.as_str() {
+            "sponsor" => [0x00, 0xD4, 0x00, 0xFF],
+            "selfpromo" => [0xFF, 0xFF, 0x00, 0xFF],
+            "interaction" => [0xCC, 0x00, 0xFF, 0xFF],
+            "intro" => [0x00, 0xFF, 0xFF, 0xFF],
+            "outro" => [0x02, 0x02, 0xED, 0xFF],
+            "preview" => [0x00, 0x8F, 0xD6, 0xFF],
+            "music_offtopic" => [0xFF, 0x99, 0x00, 0xFF],
+            "filler" => [0x73, 0x00, 0xFF, 0xFF],
+            _ => [0x00, 0xD4, 0x00, 0xFF],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkipDirective {
+    None,
+    AutoSkip { target_secs: f64, undo_secs: f64, segment: SponsorSegment },
+    PromptSkip(SponsorSegment),
+    MuteAudio(bool),
+}
+
+pub struct SponsorBlockClient { http: Arc<dyn HttpClient>, base_url: String }
+
+impl SponsorBlockClient {
+    pub fn new(http: Arc<dyn HttpClient>, base_url: impl Into<String>) -> Self {
+        Self { http, base_url: base_url.into() }
+    }
+
+    pub fn fetch_segments(&self, video_id: &str, config: &SponsorBlockConfig) -> Result<Vec<SponsorSegment>> {
+        if !config.enabled { return Ok(Vec::new()); }
+        let active_cats: Vec<String> = config.categories.iter()
+            .filter(|(_, act)| **act != SponsorAction::Off)
+            .map(|(cat, _)| format!("\"{}\"", cat))
+            .collect();
+        if active_cats.is_empty() { return Ok(Vec::new()); }
+        let prefix = &sha256_hex(video_id.as_bytes())[..4];
+        let cats_param = url_encode(&format!("[{}]", active_cats.join(",")));
+        let url = format!("{}/api/skipSegments/{}?categories={}", self.base_url.trim_end_matches('/'), prefix, cats_param);
+        let resp = self.http.execute(&HttpRequest::get(url))?;
+        if resp.status < 200 || resp.status >= 300 { return Ok(Vec::new()); }
+        let json = JsonValue::parse(&resp.text()?)?;
+        let mut out = Vec::new();
+        if let Some(videos) = json.as_array() {
+            for entry in videos {
+                if entry.get("videoID").and_then(JsonValue::as_str) != Some(video_id) { continue; }
+                if let Some(segs) = entry.get("segments").and_then(JsonValue::as_array) {
+                    for seg in segs {
+                        let pair = match seg.get("segment").and_then(JsonValue::as_array) {
+                            Some(p) if p.len() == 2 => p, _ => continue,
+                        };
+                        let start = pair[0].as_f64().unwrap_or(0.0);
+                        let end = pair[1].as_f64().unwrap_or(0.0);
+                        if end <= start { continue; }
+                        out.push(SponsorSegment {
+                            uuid: seg.get("UUID").and_then(JsonValue::as_str).unwrap_or_default().to_string(),
+                            category: seg.get("category").and_then(JsonValue::as_str).unwrap_or("sponsor").to_string(),
+                            start_secs: start, end_secs: end,
+                            action_type: seg.get("actionType").and_then(JsonValue::as_str).unwrap_or("skip").to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.start_secs.partial_cmp(&b.start_secs).unwrap());
+        Ok(out)
+    }
+}
+
+#[derive(Default)]
+pub struct SponsorBlockEngine {
+    segments: Vec<SponsorSegment>,
+    skipped_uuids: HashSet<String>,
+    last_undo: Option<(String, f64)>,
+}
+
+impl SponsorBlockEngine {
+    pub fn load_segments(&mut self, segments: Vec<SponsorSegment>) {
+        self.segments = segments; self.skipped_uuids.clear(); self.last_undo = None;
+    }
+    pub fn segments(&self) -> &[SponsorSegment] { &self.segments }
+    pub fn evaluate(&mut self, position_secs: f64, cfg: &SponsorBlockConfig) -> SkipDirective {
+        if !cfg.enabled { return SkipDirective::None; }
+        let mut should_mute = false;
+        for seg in &self.segments {
+            if position_secs >= seg.start_secs && position_secs < seg.end_secs - 0.25 {
+                let action = cfg.categories.get(&seg.category).copied().unwrap_or(SponsorAction::Off);
+                match action {
+                    SponsorAction::AutoSkip => {
+                        if !self.skipped_uuids.contains(&seg.uuid) {
+                            self.skipped_uuids.insert(seg.uuid.clone());
+                            self.last_undo = Some((seg.uuid.clone(), position_secs));
+                            return SkipDirective::AutoSkip { target_secs: seg.end_secs, undo_secs: position_secs, segment: seg.clone() };
+                        }
+                    }
+                    SponsorAction::ManualPrompt => {
+                        if !self.skipped_uuids.contains(&seg.uuid) { return SkipDirective::PromptSkip(seg.clone()); }
+                    }
+                    SponsorAction::Mute => { should_mute = true; }
+                    SponsorAction::Off => {}
+                }
+            }
+        }
+        if should_mute { SkipDirective::MuteAudio(true) } else { SkipDirective::None }
+    }
+    pub fn undo_last_skip(&mut self) -> Option<f64> { self.last_undo.take().map(|(_, pos)| pos) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusttube_core::http::MockHttpClient;
+    #[test]
+    fn test_privacy_hash_lookup_and_auto_skip_with_undo() {
+        let mock = Arc::new(MockHttpClient::new());
+        mock.stub("/api/skipSegments/5f6b", 200,
+            r#"[{"videoID":"dQw4w9WgXcQ","segments":[{"UUID":"seg-1","category":"sponsor","actionType":"skip","segment":[10.0,42.5]}]}]"#);
+        let client = SponsorBlockClient::new(mock, "https://sponsor.ajay.app");
+        let cfg = SponsorBlockConfig::default();
+        let segs = client.fetch_segments("dQw4w9WgXcQ", &cfg).unwrap();
+        assert_eq!(segs.len(), 1);
+        let mut engine = SponsorBlockEngine::default();
+        engine.load_segments(segs);
+        match engine.evaluate(12.0, &cfg) {
+            SkipDirective::AutoSkip { target_secs, .. } => assert_eq!(target_secs, 42.5),
+            other => panic!("Expected AutoSkip, got {:?}", other),
+        }
+        assert_eq!(engine.undo_last_skip(), Some(12.0));
+        assert_eq!(engine.evaluate(12.5, &cfg), SkipDirective::None);
+    }
+}
