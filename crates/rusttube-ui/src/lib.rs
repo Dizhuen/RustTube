@@ -1,14 +1,16 @@
 //! `rusttube-ui`: Pixel-accurate 1080p YouTube for TV UI, animated splash screen,
 //! real SVG-rasterized icon atlas, Roboto font atlas, spatial D-pad focus engine,
-//! TV search keyboard, Player OSD, and Settings.
+//! TV search keyboard + selectable results, transparent video-plane Watch OSD,
+//! OAuth2 activation modal, and Settings.
 
 pub mod font_atlas;
 pub mod icon_atlas;
+pub mod panels;
 pub mod software;
 
 use rusttube_core::config::AppConfig;
 use rusttube_core::i18n::strings;
-use rusttube_core::models::{FeedPage, NavSection, PlaybackInfo, VideoItem};
+use rusttube_core::models::{ChannelPage, DeviceCodePrompt, FeedPage, NavSection, PlaybackInfo, Playlist, SearchFilter, VideoItem};
 use rusttube_sponsorblock::SponsorSegment;
 
 pub mod theme {
@@ -16,6 +18,7 @@ pub mod theme {
     pub const LOGICAL_WIDTH: f32 = 1920.0;
     pub const LOGICAL_HEIGHT: f32 = 1080.0;
 
+    pub const BG_TRANSPARENT: Rgba = [0x00, 0x00, 0x00, 0x00];
     pub const BG_SPLASH: Rgba = [0x18, 0x18, 0x18, 0xFF];
     pub const BG_CANVAS: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
     pub const BG_RAIL_COLLAPSED: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
@@ -63,6 +66,7 @@ pub mod navigation {
         CategoryChips { index: usize },
         ShelfCard { shelf: usize, card: usize },
         SearchKeyboard { row: usize, col: usize },
+        SearchResult { index: usize },
         PlayerSeekbar,
         PlayerControls { button: usize },
         SettingsList { index: usize },
@@ -74,6 +78,8 @@ pub mod navigation {
         Browse(NavSection),
         Watch,
         PlaylistMix,
+        Channel,
+        ShortsPlayer,
     }
 
     #[derive(Debug, Clone)]
@@ -147,6 +153,7 @@ pub mod navigation {
                 self.screen = ActiveScreen::Browse(NavSection::Home);
                 return;
             }
+            let search_results = shelf_counts.first().copied().unwrap_or(0).min(4);
             match self.focus {
                 FocusZone::SidebarRail { index } => match key {
                     RemoteKey::Up if index > 0 => self.focus = FocusZone::SidebarRail { index: index - 1 },
@@ -227,7 +234,36 @@ pub mod navigation {
                     RemoteKey::Down if row < 4 => self.focus = FocusZone::SearchKeyboard { row: row + 1, col: col.min(if row + 1 == 4 { 2 } else { 7 }) },
                     RemoteKey::Left if col > 0 => self.focus = FocusZone::SearchKeyboard { row, col: col - 1 },
                     RemoteKey::Left | RemoteKey::Back => { self.rail_expanded = true; self.focus = FocusZone::SidebarRail { index: 0 }; }
-                    RemoteKey::Right if col < (if row == 4 { 2 } else { 7 }) => self.focus = FocusZone::SearchKeyboard { row, col: col + 1 },
+                    RemoteKey::Right => {
+                        let max_c = if row == 4 { 2 } else { 7 };
+                        if col < max_c {
+                            self.focus = FocusZone::SearchKeyboard { row, col: col + 1 };
+                        } else if search_results > 0 {
+                            self.focus = FocusZone::SearchResult { index: 0 };
+                        }
+                    }
+                    _ => {}
+                },
+                FocusZone::SearchResult { index } => match key {
+                    RemoteKey::Left => {
+                        if index % 2 == 1 {
+                            self.focus = FocusZone::SearchResult { index: index - 1 };
+                        } else {
+                            self.focus = FocusZone::SearchKeyboard { row: 0, col: 7 };
+                        }
+                    }
+                    RemoteKey::Right if index + 1 < search_results && index % 2 == 0 => {
+                        self.focus = FocusZone::SearchResult { index: index + 1 };
+                    }
+                    RemoteKey::Down if index + 2 < search_results => {
+                        self.focus = FocusZone::SearchResult { index: index + 2 };
+                    }
+                    RemoteKey::Up if index >= 2 => {
+                        self.focus = FocusZone::SearchResult { index: index - 2 };
+                    }
+                    RemoteKey::Back => {
+                        self.focus = FocusZone::SearchKeyboard { row: 0, col: 0 };
+                    }
                     _ => {}
                 },
                 FocusZone::PlayerSeekbar => match key {
@@ -237,7 +273,7 @@ pub mod navigation {
                 },
                 FocusZone::PlayerControls { button } => match key {
                     RemoteKey::Left if button > 0 => self.focus = FocusZone::PlayerControls { button: button - 1 },
-                    RemoteKey::Right if button < 7 => self.focus = FocusZone::PlayerControls { button: button + 1 },
+                    RemoteKey::Right if button < 11 => self.focus = FocusZone::PlayerControls { button: button + 1 },
                     RemoteKey::Up => self.focus = FocusZone::PlayerSeekbar,
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
@@ -314,28 +350,98 @@ pub mod screens {
         pub is_paused: bool,
         pub speed: f32,
         pub subtitles_enabled: bool,
+        pub sponsorblock_enabled: bool,
+        pub quality_label: &'a str,
+        pub status_message: Option<&'a str>,
         pub active_subtitle_lines: &'a [&'a str],
         pub sponsor_segments: &'a [SponsorSegment],
         pub sponsor_toast: Option<&'a str>,
         pub show_osd: bool,
     }
 
-    pub fn build_frame(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, feed: &FeedPage, search: &str, watch: Option<&WatchOverlayState<'_>>) {
+    pub struct FrameExtra<'a> {
+        pub feed_loading: bool,
+        pub feed_error: Option<&'a str>,
+        pub device_code: Option<&'a DeviceCodePrompt>,
+        pub account_name: Option<&'a str>,
+        pub backend_name: &'a str,
+        pub panel_data: Option<crate::panels::PanelData<'a>>,
+        pub channel: Option<&'a ChannelPage>,
+        pub channel_tab: usize,
+        pub is_channel_subscribed: bool,
+        pub playlist: Option<&'a Playlist>,
+        pub playlist_idx: usize,
+        pub shorts_items: &'a [VideoItem],
+        pub shorts_idx: usize,
+        pub shorts_liked: bool,
+        pub search_suggestions: &'a [String],
+        pub search_filter: SearchFilter,
+    }
+
+    impl<'a> Default for FrameExtra<'a> {
+        fn default() -> Self {
+            Self {
+                feed_loading: false,
+                feed_error: None,
+                device_code: None,
+                account_name: None,
+                backend_name: "",
+                panel_data: None,
+                channel: None,
+                channel_tab: 0,
+                is_channel_subscribed: false,
+                playlist: None,
+                playlist_idx: 0,
+                shorts_items: &[],
+                shorts_idx: 0,
+                shorts_liked: false,
+                search_suggestions: &[],
+                search_filter: SearchFilter::All,
+            }
+        }
+    }
+
+    pub fn build_frame(
+        dl: &mut DrawList,
+        nav: &NavigationState,
+        cfg: &AppConfig,
+        feed: &FeedPage,
+        search: &str,
+        watch: Option<&WatchOverlayState<'_>>,
+        extra: &FrameExtra<'_>,
+    ) {
         dl.clear();
         match nav.screen {
             ActiveScreen::Splash => draw_splash(dl, nav.splash_progress),
-            ActiveScreen::Watch => draw_watch(dl, nav, watch),
+            ActiveScreen::Watch => draw_watch(dl, nav, cfg, watch, extra),
+            ActiveScreen::ShortsPlayer => {
+                if let Some(item) = extra.shorts_items.get(extra.shorts_idx) {
+                    crate::panels::draw_shorts_overlay(dl, item, extra.shorts_idx, extra.shorts_items.len(), extra.shorts_liked);
+                }
+            }
+            ActiveScreen::Channel => {
+                if let Some(ch) = extra.channel {
+                    crate::panels::draw_channel_screen(dl, ch, nav, extra.channel_tab, extra.is_channel_subscribed);
+                }
+                draw_sidebar(dl, nav, cfg, extra);
+            }
+            ActiveScreen::PlaylistMix => {
+                if let Some(pl) = extra.playlist {
+                    crate::panels::draw_playlist_screen(dl, pl, extra.playlist_idx);
+                }
+                draw_sidebar(dl, nav, cfg, extra);
+            }
             ActiveScreen::Browse(NavSection::Search) => {
-                draw_search_screen(dl, nav, feed, search);
-                draw_sidebar(dl, nav, cfg);
+                draw_search_screen(dl, nav, feed, search, extra);
+                draw_sidebar(dl, nav, cfg, extra);
             }
             ActiveScreen::Browse(NavSection::Settings) => {
-                draw_settings_screen(dl, nav, cfg);
-                draw_sidebar(dl, nav, cfg);
+                draw_settings_screen(dl, nav, cfg, extra);
+                draw_sidebar(dl, nav, cfg, extra);
             }
             _ => {
-                draw_home_screen(dl, nav, cfg, feed);
-                draw_sidebar(dl, nav, cfg);
+                draw_home_screen(dl, nav, cfg, feed, extra);
+                draw_sidebar(dl, nav, cfg, extra);
             }
         }
     }
@@ -375,7 +481,7 @@ pub mod screens {
         dl.text(1742.0, 39.0, 31.0, TEXT_PRIMARY, true, "YouTube");
     }
 
-    fn draw_home_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, feed: &FeedPage) {
+    fn draw_home_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, feed: &FeedPage, extra: &FrameExtra<'_>) {
         let s = strings(cfg.language);
         let left = if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT };
 
@@ -401,6 +507,28 @@ pub mod screens {
             dl.rounded_rect(cx, 102.0, w, 44.0, 22.0, bg, stroke);
             dl.text(cx + 22.0, 113.0, 20.0, fg, focused || active, &chip.title);
             cx += w + 14.0;
+        }
+
+        if feed.shelves.is_empty() {
+            if let Some(err) = extra.feed_error {
+                dl.rounded_rect(left, 220.0, 960.0, 180.0, 20.0, BG_SURFACE, Some((2.0, YT_RED)));
+                dl.text(left + 36.0, 256.0, 28.0, TEXT_PRIMARY, true, "Нет подключения к YouTube");
+                dl.text_clipped(left + 36.0, 304.0, 20.0, TEXT_SECONDARY, false, err, 888.0);
+                dl.text(left + 36.0, 348.0, 20.0, TEXT_PRIMARY, true, "Нажмите OK для повторной загрузки");
+            } else {
+                dl.text(left, 178.0, 28.0, TEXT_SECONDARY, true, "Загрузка ленты YouTube...");
+                for row in 0..2 {
+                    let sy = 222.0 + (row as f32) * SHELF_STEP_Y;
+                    for col in 0..3 {
+                        let x = left + (col as f32) * (CARD_W + CARD_GAP);
+                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 16.0, [0x1E, 0x1E, 0x1E, 0xFF], None);
+                        dl.circle(x + 20.0, sy + CARD_H + 34.0, 20.0, [0x22, 0x22, 0x22, 0xFF]);
+                        dl.rounded_rect(x + 52.0, sy + CARD_H + 18.0, 340.0, 18.0, 6.0, [0x22, 0x22, 0x22, 0xFF], None);
+                        dl.rounded_rect(x + 52.0, sy + CARD_H + 46.0, 210.0, 14.0, 6.0, [0x1C, 0x1C, 0x1C, 0xFF], None);
+                    }
+                }
+            }
+            return;
         }
 
         for (vis_idx, (si, shelf)) in feed.shelves.iter().enumerate().skip(nav.shelf_scroll_y).take(3).enumerate() {
@@ -484,7 +612,7 @@ pub mod screens {
         }
     }
 
-    fn draw_sidebar(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig) {
+    fn draw_sidebar(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
         let s = strings(cfg.language);
         let rw = if nav.rail_expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W };
         let bg = if nav.rail_expanded { BG_RAIL_EXPANDED } else { BG_RAIL_COLLAPSED };
@@ -495,7 +623,7 @@ pub mod screens {
 
         dl.icon(IconKind::User, 52.0, 56.0, 42.0, [0x4E, 0x8F, 0xDF, 0xFF]);
         if nav.rail_expanded {
-            dl.text(92.0, 44.0, 22.0, TEXT_PRIMARY, true, "Войти");
+            dl.text(92.0, 44.0, 22.0, TEXT_PRIMARY, true, extra.account_name.unwrap_or("Войти"));
         }
 
         let entries: [(NavSection, IconKind, &str, f32); 7] = [
@@ -534,7 +662,7 @@ pub mod screens {
         }
     }
 
-    fn draw_search_screen(dl: &mut DrawList, nav: &NavigationState, feed: &FeedPage, query: &str) {
+    fn draw_search_screen(dl: &mut DrawList, nav: &NavigationState, feed: &FeedPage, query: &str, extra: &FrameExtra<'_>) {
         let left = CONTENT_LEFT + 16.0;
         draw_top_brand(dl);
 
@@ -593,6 +721,26 @@ pub mod screens {
             dl.text(x + (aw - tw) * 0.5, ay + 20.0, 20.0, fg, true, lbl);
         }
 
+        let mut fx = left;
+        let fy = ay + 84.0;
+        for f in SearchFilter::ALL {
+            let active = extra.search_filter == f;
+            let bg = if active { BG_CHIP_ACTIVE } else { BG_SURFACE };
+            let fg = if active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+            let w = (measure_text(f.label_ru(), 18.0, true) + 34.0).max(96.0);
+            dl.rounded_rect(fx, fy, w, 40.0, 20.0, bg, None);
+            dl.text(fx + 17.0, fy + 10.0, 18.0, fg, active, f.label_ru());
+            fx += w + 10.0;
+        }
+        if !extra.search_suggestions.is_empty() {
+            dl.text(left, fy + 58.0, 19.0, TEXT_SECONDARY, true, "Подсказки:");
+            for (si, sug) in extra.search_suggestions.iter().take(5).enumerate() {
+                let sy = fy + 90.0 + si as f32 * 44.0;
+                dl.rounded_rect(left, sy, 660.0, 38.0, 10.0, BG_SURFACE, None);
+                dl.text_clipped(left + 16.0, sy + 9.0, 19.0, TEXT_PRIMARY, false, sug, 628.0);
+            }
+        }
+
         let rx = left + 706.0;
         dl.text(rx, 156.0, 26.0, TEXT_PRIMARY, true, "Результаты поиска");
         if let Some(shelf) = feed.shelves.first() {
@@ -601,18 +749,25 @@ pub mod screens {
                 let row_i = i / 2;
                 let cx = rx + (col_i as f32) * 518.0;
                 let cy = 204.0 + (row_i as f32) * 412.0;
-                draw_video_card(dl, item, cx, cy, false, "ЭФИР", "Джем");
+                let focused = matches!(nav.focus, FocusZone::SearchResult { index } if index == i);
+                draw_video_card(dl, item, cx, cy, focused, "ЭФИР", "Джем");
             }
         }
     }
 
-    fn draw_watch(dl: &mut DrawList, nav: &NavigationState, watch: Option<&WatchOverlayState<'_>>) {
+    fn draw_watch(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, watch: Option<&WatchOverlayState<'_>>, extra: &FrameExtra<'_>) {
         let w = match watch { Some(w) => w, None => return };
-        dl.gradient_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0x14, 0x16, 0x1E, 0xFF], [0x0A, 0x0A, 0x0E, 0xFF]);
-
         if w.show_osd {
             dl.gradient_rect(0.0, 0.0, LOGICAL_WIDTH, 220.0, 0.0, [0, 0, 0, 215], [0, 0, 0, 0]);
             dl.gradient_rect(0.0, 740.0, LOGICAL_WIDTH, 340.0, 0.0, [0, 0, 0, 0], [0, 0, 0, 235]);
+        }
+
+        if let Some(msg) = w.status_message {
+            let tw = measure_text(msg, 24.0, true);
+            let bw = (tw + 72.0).clamp(320.0, 1200.0);
+            let bx = (LOGICAL_WIDTH - bw) * 0.5;
+            dl.rounded_rect(bx, 480.0, bw, 68.0, 16.0, BG_TOAST, Some((2.0, BG_SURFACE_ELEVATED)));
+            dl.text(bx + 36.0, 502.0, 24.0, TEXT_PRIMARY, true, msg);
         }
 
         if w.subtitles_enabled && !w.active_subtitle_lines.is_empty() {
@@ -621,7 +776,7 @@ pub mod screens {
             let bw = (tw + 48.0).min(1440.0);
             let bx = (LOGICAL_WIDTH - bw) * 0.5;
             dl.rounded_rect(bx, 728.0, bw, 58.0, 10.0, [0, 0, 0, 200], None);
-            dl.text(bx + 24.0, 742.0, 30.0, TEXT_PRIMARY, true, line);
+            dl.text_clipped(bx + 24.0, 742.0, 30.0, TEXT_PRIMARY, true, line, bw - 48.0);
         }
 
         if let Some(toast) = w.sponsor_toast {
@@ -646,8 +801,10 @@ pub mod screens {
             dl.rounded_rect(250.0, 834.0, 96.0, 30.0, 6.0, YT_LIVE_RED, None);
             dl.text(266.0, 840.0, 18.0, TEXT_PRIMARY, true, "ЭФИР");
         } else {
-            dl.rounded_rect(1758.0, 834.0, 90.0, 30.0, 6.0, BG_SURFACE_ELEVATED, None);
-            dl.text(1772.0, 840.0, 17.0, TEXT_PRIMARY, true, "1080p");
+            let q = if w.quality_label.is_empty() { "1080p" } else { w.quality_label };
+            let qw = (measure_text(q, 17.0, true) + 28.0).max(86.0);
+            dl.rounded_rect(LOGICAL_WIDTH - 72.0 - qw, 834.0, qw, 30.0, 6.0, BG_SURFACE_ELEVATED, None);
+            dl.text(LOGICAL_WIDTH - 72.0 - qw + 14.0, 840.0, 17.0, TEXT_PRIMARY, true, q);
         }
 
         let bar_x = 72.0;
@@ -666,44 +823,99 @@ pub mod screens {
         let knob_x = bar_x + bar_w * (w.position_secs / dur).clamp(0.0, 1.0) as f32;
         dl.circle(knob_x, bar_y + bar_h * 0.5, if bar_focused { 14.0 } else { 11.0 }, TEXT_PRIMARY);
 
-        let buttons: [(IconKind, &str); 8] = [
+        if !w.info.chapters.is_empty() {
+            for ch in &w.info.chapters {
+                let cx = bar_x + ((ch.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
+                dl.rounded_rect(cx - 1.5, bar_y, 3.0, bar_h, 0.0, BG_CANVAS, None);
+            }
+            if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| w.position_secs >= c.start_secs) {
+                dl.text_clipped(250.0, 838.0, 20.0, TEXT_SECONDARY, false, format!("• {}", active_ch.title), 900.0);
+            }
+        }
+
+        let pd = extra.panel_data.as_ref();
+        let is_liked = pd.map(|p| p.is_liked).unwrap_or(false);
+        let is_wl = pd.map(|p| p.is_watch_later).unwrap_or(false);
+        let loop_lbl = pd.map(|p| p.loop_mode.label_ru()).unwrap_or("Повтор");
+        let chat_lbl = if w.info.is_live { "Чат эфира" } else { "Комментарии" };
+
+        let buttons: [(IconKind, &str); 12] = [
             (IconKind::Prev, "Назад"),
             (if w.is_paused { IconKind::Play } else { IconKind::Pause }, if w.is_paused { "Пуск" } else { "Пауза" }),
             (IconKind::Next, "Далее"),
-            (IconKind::ThumbUp, "Нравится"),
-            (IconKind::ThumbDown, "Не нравится"),
+            (IconKind::ThumbUp, if is_liked { "Нравится ✓" } else { "Нравится" }),
+            (IconKind::Library, if is_wl { "В списке ✓" } else { "Позже" }),
+            (IconKind::User, "Канал"),
             (IconKind::Subtitles, "Субтитры"),
-            (IconKind::Shield, "SponsorBlock"),
-            (IconKind::Playlist, "Джем"),
+            (IconKind::Settings, "Качество"),
+            (IconKind::Globe, "Скорость"),
+            (IconKind::Playlist, "Главы / Джем"),
+            (IconKind::Subscriptions, chat_lbl),
+            (IconKind::Shield, "SponsorBlock / Инфо"),
         ];
         for (i, &(icon, label)) in buttons.iter().enumerate() {
             let focused = matches!(nav.focus, FocusZone::PlayerControls { button } if button == i);
-            let bx = 104.0 + (i as f32) * 116.0;
+            let bx = 104.0 + (i as f32) * 108.0;
             let by = 964.0;
             let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
             let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            dl.circle(bx, by, 30.0, bg);
-            dl.icon(icon, bx, by, 28.0, fg);
+            dl.circle(bx, by, 28.0, bg);
+            dl.icon(icon, bx, by, 26.0, fg);
+            let active_ind = match i {
+                3 if is_liked => Some(YT_RED),
+                4 if is_wl => Some(YT_RED),
+                6 if w.subtitles_enabled => Some(YT_RED),
+                11 if w.sponsorblock_enabled => Some([0x00, 0xD4, 0x00, 0xFF]),
+                _ => None,
+            };
+            if let Some(ind) = active_ind {
+                dl.rounded_rect(bx - 12.0, by + 20.0, 24.0, 3.0, 1.5, ind, None);
+            }
             if focused {
                 let tw = measure_text(label, 16.0, true);
-                dl.text(bx - tw * 0.5, by + 38.0, 16.0, TEXT_PRIMARY, true, label);
+                dl.text(bx - tw * 0.5, by + 36.0, 16.0, TEXT_PRIMARY, true, label);
+            }
+        }
+        dl.text(1420.0, 954.0, 16.0, TEXT_SECONDARY, false, format!("▼ Похожие • {} • Инфо", loop_lbl));
+
+        if let Some(pd) = pd {
+            if pd.show_up_next {
+                crate::panels::draw_up_next_shelf(dl, &w.info.related_videos, pd.up_next_idx);
+            }
+            if pd.panel != crate::panels::PlayerPanel::None {
+                crate::panels::draw_player_panel(dl, w.info, cfg, pd);
+            }
+            if let Some(secs) = pd.autoplay_countdown {
+                if let Some(next_v) = w.info.related_videos.first() {
+                    crate::panels::draw_autoplay_countdown(dl, next_v, secs);
+                }
             }
         }
     }
 
-    fn draw_settings_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig) {
+    fn draw_settings_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
         let left = CONTENT_LEFT + 32.0;
         draw_top_brand(dl);
         dl.text(left, 56.0, 36.0, TEXT_PRIMARY, true, "Настройки");
 
-        let items = [
-            ("Аккаунт YouTube", "Войти через youtube.com/activate"),
-            ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен" }),
+        let qual_desc = format!("Макс. разрешение: {}p (H.264 / Hardware NDL)", cfg.max_video_height);
+        let sub_desc = if cfg.subtitles.enabled_by_default {
+            format!("Включены • Язык: {}", cfg.subtitles.preferred_language.to_uppercase())
+        } else {
+            "Выключены (нажмите OK для включения)".into()
+        };
+        let lang_desc = format!("{} ({})", if cfg.language.code() == "ru" { "Русский" } else { "English" }, cfg.region_code);
+        let about_desc = format!("RustTube v0.4.0 • {}", if extra.backend_name.is_empty() { "NDL DirectMedia v1" } else { extra.backend_name });
+        let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {}", a)).unwrap_or_else(|| "Нажмите OK для входа через youtube.com/activate".into());
+
+        let items: [(&str, &str); 7] = [
+            ("Аккаунт YouTube", &acc_desc),
+            ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен (нажмите OK)" }),
             ("Блокировка рекламы", "Включена постоянно (нулевое внедрение рекламы)"),
-            ("Качество видео", "Авто (до 1080p 60fps H.264 / Hardware NDL)"),
-            ("Субтитры", "Русский • Автоматические субтитры YouTube"),
-            ("Язык и регион", "Русский (RU)"),
-            ("О приложении", "RustTube v0.3.0 • Нативный Rust + GLES2 для LG webOS 3.5"),
+            ("Качество видео", &qual_desc),
+            ("Субтитры", &sub_desc),
+            ("Язык и регион", &lang_desc),
+            ("О приложении", &about_desc),
         ];
 
         for (i, &(title, desc)) in items.iter().enumerate() {
@@ -715,6 +927,18 @@ pub mod screens {
             dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None);
             dl.text(left + 28.0, y + 18.0, 24.0, fg1, true, title);
             dl.text(left + 28.0, y + 50.0, 18.0, fg2, false, desc);
+        }
+
+        if let Some(dc) = extra.device_code {
+            let mx = 1280.0;
+            let my = 200.0;
+            dl.rounded_rect(mx, my, 540.0, 320.0, 20.0, BG_SURFACE, Some((3.0, FOCUS_RING)));
+            dl.text(mx + 32.0, my + 32.0, 26.0, TEXT_PRIMARY, true, "Вход в аккаунт YouTube");
+            dl.text(mx + 32.0, my + 84.0, 20.0, TEXT_SECONDARY, false, "1. Откройте на телефоне или ПК:");
+            dl.text(mx + 32.0, my + 118.0, 24.0, TEXT_PRIMARY, true, &dc.verification_url);
+            dl.text(mx + 32.0, my + 170.0, 20.0, TEXT_SECONDARY, false, "2. Введите код активации:");
+            dl.rounded_rect(mx + 32.0, my + 208.0, 476.0, 74.0, 14.0, BG_CANVAS, None);
+            dl.text(mx + 64.0, my + 226.0, 42.0, YT_RED, true, &dc.user_code);
         }
     }
 
