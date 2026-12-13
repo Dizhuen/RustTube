@@ -18,9 +18,9 @@ CHARS = (
     + ["Ё", "ё", "•", "—", "–", "…", "«", "»", "№", "✓", "×", "·", "₽", "€", "°"]
 )
 
-FONT_SIZE = 68
-ATLAS_W = 2048
-PAD = 4
+FONT_SIZE = 54
+ATLAS_W = 1024
+PAD = 3
 
 def build_atlas():
     font_reg = ImageFont.truetype(REG_PATH, FONT_SIZE)
@@ -61,11 +61,12 @@ def build_atlas():
     with open("crates/rusttube-ui/src/font_atlas.rs", "w", encoding="utf-8") as f:
         f.write(f"pub const ATLAS_W: u32 = {ATLAS_W};\npub const ATLAS_H: u32 = {atlas_h};\npub const BAKED_SIZE: f32 = {FONT_SIZE}.0;\n")
         f.write("#[derive(Debug, Clone, Copy)]\npub struct GlyphMetric { pub cp: u32, pub bold: bool, pub x: u16, pub y: u16, pub w: u16, pub h: u16, pub xoff: i16, pub yoff: i16, pub adv_16: u16 }\n")
+        glyphs.sort(key=lambda g: (g[1], g[0]))
         f.write("pub const GLYPHS: &[GlyphMetric] = &[\n")
         for cp, bold, gx, gy, gw, gh, xoff, yoff, adv16 in glyphs:
             f.write(f"    GlyphMetric {{ cp: {cp}, bold: {'true' if bold else 'false'}, x: {gx}, y: {gy}, w: {gw}, h: {gh}, xoff: {xoff}, yoff: {yoff}, adv_16: {adv16} }},\n")
         f.write("];\n")
-        f.write("pub fn find_glyph(ch: char, bold: bool) -> Option<&'static GlyphMetric> { let cp = ch as u32; GLYPHS.iter().find(|g| g.cp == cp && g.bold == bold).or_else(|| GLYPHS.iter().find(|g| g.cp == cp)) }\n")
+        f.write("pub fn find_glyph(ch: char, bold: bool) -> Option<&'static GlyphMetric> { let cp = ch as u32; GLYPHS.binary_search_by_key(&(bold, cp), |g| (g.bold, g.cp)).ok().or_else(|| GLYPHS.binary_search_by_key(&(!bold, cp), |g| (g.bold, g.cp)).ok()).map(|i| &GLYPHS[i]) }\n")
         f.write("pub fn measure_text(text: &str, size: f32, bold: bool) -> f32 { let s = size / BAKED_SIZE; text.chars().map(|c| find_glyph(c, bold).map(|g| (g.adv_16 as f32 / 16.0) * s).unwrap_or(size * 0.5)).sum() }\n")
         f.write("pub fn decode_atlas_alpha() -> Vec<u8> { let mut out = Vec::with_capacity((ATLAS_W * ATLAS_H) as usize); let mut i = 0; while i + 1 < ATLAS_RLE.len() { out.resize(out.len() + ATLAS_RLE[i] as usize, ATLAS_RLE[i+1]); i += 2; } out }\n")
         f.write("static ATLAS_RLE: &[u8] = &[\n")
