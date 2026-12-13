@@ -11,7 +11,18 @@ use rusttube_core::models::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlayerPanel { None, Quality, Speed, Captions, AudioTrack, Chapters, Comments, LiveChat, Description, SponsorBlock }
+pub enum PlayerPanel {
+    None,
+    Quality,
+    Speed,
+    Captions,
+    AudioTrack,
+    Chapters,
+    Comments,
+    LiveChat,
+    Description,
+    SponsorBlock,
+}
 
 impl PlayerPanel {
     pub fn title_ru(self) -> &'static str {
@@ -61,25 +72,44 @@ pub const SB_CATS: [(&str, &str); 6] = [
     ("music_offtopic", "Немузыкальная часть"),
 ];
 
-pub fn draw_player_panel(dl: &mut DrawList, info: &PlaybackInfo, cfg: &AppConfig, pd: &PanelData<'_>) {
-    if pd.panel == PlayerPanel::None { return; }
-    let (px, pw) = (1320.0, 600.0);
+pub fn draw_player_panel(
+    dl: &mut DrawList,
+    info: &PlaybackInfo,
+    cfg: &AppConfig,
+    pd: &PanelData<'_>,
+) {
+    if pd.panel == PlayerPanel::None {
+        return;
+    }
+    let px = 1320.0;
+    let pw = 600.0;
     dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x0F, 0x0F, 0x0F, 0xEC], None);
     dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, DIVIDER, None);
     dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, pd.panel.title_ru());
     dl.text(px + 36.0, 92.0, 18.0, TEXT_SECONDARY, false, "Вверх/Вниз выбор • OK применить • Назад закрыть");
-    let (start_y, row_h) = (148.0, 68.0);
+
+    let start_y = 148.0;
+    let row_h = 68.0;
+
     match pd.panel {
         PlayerPanel::Quality => {
             for (i, &h) in QUALITIES.iter().enumerate() {
-                let label = if h == 0 { "Авто (рекомендуется для webOS 3.5)".to_string() } else { format!("{}p (H.264 Hardware)", h) };
-                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, pd.active_quality_height == h, pd.selected_idx == i);
+                let focused = pd.selected_idx == i;
+                let active = pd.active_quality_height == h;
+                let label = if h == 0 {
+                    "Авто (рекомендуется для webOS 3.5)".to_string()
+                } else {
+                    format!("{}p (H.264 Hardware)", h)
+                };
+                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, active, focused);
             }
         }
         PlayerPanel::Speed => {
             for (i, &sp) in SPEEDS.iter().enumerate() {
+                let focused = pd.selected_idx == i;
+                let active = (pd.speed - sp).abs() < 0.01;
                 let label = if (sp - 1.0).abs() < 0.01 { "Обычная (1.0x)".to_string() } else { format!("{}x", sp) };
-                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, (pd.speed - sp).abs() < 0.01, pd.selected_idx == i);
+                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, active, focused);
             }
         }
         PlayerPanel::Captions => {
@@ -90,7 +120,9 @@ pub fn draw_player_panel(dl: &mut DrawList, info: &PlaybackInfo, cfg: &AppConfig
                 let label = format!("{} [{}]{}", track.name, track.language_code.to_uppercase(), suffix);
                 draw_panel_row(dl, px + 28.0, start_y + idx as f32 * row_h, pw - 56.0, &label, pd.active_caption_idx == Some(i), pd.selected_idx == idx);
             }
-            if info.captions.is_empty() { dl.text(px + 36.0, start_y + 92.0, 20.0, TEXT_SECONDARY, false, "У этого видео нет дорожек субтитров."); }
+            if info.captions.is_empty() {
+                dl.text(px + 36.0, start_y + 92.0, 20.0, TEXT_SECONDARY, false, "У этого видео нет дорожек субтитров.");
+            }
         }
         PlayerPanel::AudioTrack => {
             for (i, a) in info.audio_streams.iter().take(10).enumerate() {
@@ -98,35 +130,44 @@ pub fn draw_player_panel(dl: &mut DrawList, info: &PlaybackInfo, cfg: &AppConfig
                 let label = format!("{} • {} kbps ({})", lang, a.bitrate / 1000, a.codec);
                 draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, pd.active_audio_idx == i, pd.selected_idx == i);
             }
-            if info.audio_streams.is_empty() { dl.text(px + 36.0, start_y + 20.0, 20.0, TEXT_SECONDARY, false, "Используется встроенная аудиодорожка потока."); }
+            if info.audio_streams.is_empty() {
+                dl.text(px + 36.0, start_y + 20.0, 20.0, TEXT_SECONDARY, false, "Используется встроенная аудиодорожка потока.");
+            }
         }
         PlayerPanel::Chapters => {
-            if info.chapters.is_empty() { dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Эпизоды (главы) не указаны автором видео."); }
-            else {
+            if info.chapters.is_empty() {
+                dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Эпизоды (главы) не указаны автором видео.");
+            } else {
                 let scroll = pd.selected_idx.saturating_sub(8);
                 for (vis, ch) in info.chapters.iter().enumerate().skip(scroll).take(12) {
-                    let label = format!("{}  {}", fmt_time(ch.start_secs), truncate_str(&ch.title, 34));
-                    draw_panel_row(dl, px + 28.0, start_y + (vis - scroll) as f32 * row_h, pw - 56.0, &label, false, pd.selected_idx == vis);
+                    let y = start_y + (vis - scroll) as f32 * row_h;
+                    let ts = fmt_time(ch.start_secs);
+                    let label = format!("{}  {}", ts, truncate_str(&ch.title, 34));
+                    draw_panel_row(dl, px + 28.0, y, pw - 56.0, &label, false, pd.selected_idx == vis);
                 }
             }
         }
         PlayerPanel::Comments => {
-            if pd.comments.is_empty() { dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Загрузка комментариев или комментарии отключены..."); }
-            else {
+            if pd.comments.is_empty() {
+                dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Загрузка комментариев или комментарии отключены...");
+            } else {
                 let scroll = pd.selected_idx.min(pd.comments.len().saturating_sub(1));
                 for (row, c) in pd.comments.iter().skip(scroll).take(6).enumerate() {
                     let y = start_y + row as f32 * 142.0;
                     dl.rounded_rect(px + 28.0, y, pw - 56.0, 128.0, 12.0, BG_SURFACE, None);
-                    dl.text(px + 44.0, y + 16.0, 18.0, TEXT_SECONDARY, true, format!("{} • {} • {}", truncate_str(&c.author, 24), c.published_text, c.likes_text));
-                    for (li, line) in wrap_lines(&c.text, 44, 3).iter().enumerate() {
+                    let meta = format!("{} • {} • {}", truncate_str(&c.author, 24), c.published_text, c.likes_text);
+                    dl.text(px + 44.0, y + 16.0, 18.0, TEXT_SECONDARY, true, meta);
+                    let lines = wrap_lines(&c.text, 44, 3);
+                    for (li, line) in lines.iter().enumerate() {
                         dl.text(px + 44.0, y + 44.0 + li as f32 * 24.0, 19.0, TEXT_PRIMARY, false, line);
                     }
                 }
             }
         }
         PlayerPanel::LiveChat => {
-            if pd.live_chat.is_empty() { dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Ожидание сообщений чата трансляции..."); }
-            else {
+            if pd.live_chat.is_empty() {
+                dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Ожидание сообщений чата трансляции...");
+            } else {
                 let start = pd.live_chat.len().saturating_sub(11);
                 for (row, m) in pd.live_chat[start..].iter().enumerate() {
                     let y = start_y + row as f32 * 78.0;
@@ -138,7 +179,8 @@ pub fn draw_player_panel(dl: &mut DrawList, info: &PlaybackInfo, cfg: &AppConfig
         PlayerPanel::Description => {
             dl.text(px + 36.0, start_y, 22.0, TEXT_PRIMARY, true, truncate_str(&info.title, 42));
             dl.text(px + 36.0, start_y + 34.0, 19.0, TEXT_SECONDARY, false, &info.channel_name);
-            for (i, line) in wrap_lines(&info.description, 46, 10).iter().enumerate() {
+            let desc_lines = wrap_lines(&info.description, 46, 10);
+            for (i, line) in desc_lines.iter().enumerate() {
                 dl.text(px + 36.0, start_y + 76.0 + i as f32 * 26.0, 19.0, TEXT_PRIMARY, false, line);
             }
             let sy = 740.0;
@@ -155,7 +197,9 @@ pub fn draw_player_panel(dl: &mut DrawList, info: &PlaybackInfo, cfg: &AppConfig
                 format!("Потоков видео/аудио: {} / {}", info.video_streams.len(), info.audio_streams.len()),
                 format!("Субтитров: {} • Глав: {}", info.captions.len(), info.chapters.len()),
             ];
-            for (i, line) in stats.iter().enumerate() { dl.text(px + 46.0, sy + 56.0 + i as f32 * 30.0, 18.0, TEXT_SECONDARY, false, line); }
+            for (i, line) in stats.iter().enumerate() {
+                dl.text(px + 46.0, sy + 56.0 + i as f32 * 30.0, 18.0, TEXT_SECONDARY, false, line);
+            }
         }
         PlayerPanel::SponsorBlock => {
             for (i, &(cat, title)) in SB_CATS.iter().enumerate() {
@@ -175,6 +219,7 @@ fn draw_panel_row(dl: &mut DrawList, x: f32, y: f32, w: f32, label: &str, checke
     dl.text(x + 20.0, y + 16.0, 21.0, fg, focused || checked, format!("{}{}", prefix, label));
 }
 
+/// Horizontal "Далее и похожие видео" shelf shown when pressing Down during playback.
 pub fn draw_up_next_shelf(dl: &mut DrawList, items: &[VideoItem], selected_idx: usize) {
     if items.is_empty() { return; }
     let y0 = 720.0;
@@ -182,8 +227,15 @@ pub fn draw_up_next_shelf(dl: &mut DrawList, items: &[VideoItem], selected_idx: 
     dl.text(96.0, y0 - 6.0, 24.0, TEXT_PRIMARY, true, "Далее и похожие видео");
     let scroll = selected_idx.saturating_sub(2);
     for (vis, item) in items.iter().enumerate().skip(scroll).take(4) {
-        let (cx, cy, cw, ch) = (96.0 + (vis - scroll) as f32 * 440.0, y0 + 36.0, 412.0, 232.0);
-        if vis == selected_idx { dl.rounded_rect(cx - 4.0, cy - 4.0, cw + 8.0, ch + 8.0, 16.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING))); }
+        let col = vis - scroll;
+        let cx = 96.0 + col as f32 * 440.0;
+        let cy = y0 + 36.0;
+        let cw = 412.0;
+        let ch = 232.0;
+        let focused = vis == selected_idx;
+        if focused {
+            dl.rounded_rect(cx - 4.0, cy - 4.0, cw + 8.0, ch + 8.0, 16.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
+        }
         dl.image(&item.thumbnail_url, cx, cy, cw, ch, 12.0);
         if let Some(dur) = &item.duration_text {
             dl.rounded_rect(cx + cw - 78.0, cy + ch - 34.0, 68.0, 26.0, 6.0, BG_BADGE_DURATION, None);
@@ -195,7 +247,10 @@ pub fn draw_up_next_shelf(dl: &mut DrawList, items: &[VideoItem], selected_idx: 
 }
 
 pub fn draw_autoplay_countdown(dl: &mut DrawList, next_video: &VideoItem, secs_left: u8) {
-    let (bx, by, bw, bh) = (1220.0, 680.0, 620.0, 250.0);
+    let bx = 1220.0;
+    let by = 680.0;
+    let bw = 620.0;
+    let bh = 250.0;
     dl.rounded_rect(bx, by, bw, bh, 18.0, [0x14, 0x14, 0x14, 0xF2], Some((2.0, FOCUS_RING)));
     dl.text(bx + 28.0, by + 22.0, 20.0, TEXT_SECONDARY, true, format!("Следующее видео через {} сек", secs_left));
     dl.image(&next_video.thumbnail_url, bx + 28.0, by + 62.0, 210.0, 118.0, 10.0);
@@ -204,38 +259,56 @@ pub fn draw_autoplay_countdown(dl: &mut DrawList, next_video: &VideoItem, secs_l
     dl.text(bx + 28.0, by + 200.0, 18.0, TEXT_PRIMARY, false, "OK — Включить сейчас   •   Назад — Отмена");
 }
 
-pub fn draw_channel_screen(dl: &mut DrawList, channel: &ChannelPage, nav: &NavigationState, active_tab: usize, is_subscribed: bool) {
+pub fn draw_channel_screen(
+    dl: &mut DrawList,
+    channel: &ChannelPage,
+    nav: &NavigationState,
+    active_tab: usize,
+    is_subscribed: bool,
+) {
     let left = CONTENT_LEFT + 20.0;
     dl.rounded_rect(left, 36.0, 1700.0, 176.0, 18.0, BG_SURFACE, None);
     dl.circle(left + 88.0, 124.0, 56.0, [0xC6, 0x28, 0x28, 0xFF]);
-    dl.text(left + 72.0, 100.0, 44.0, TEXT_PRIMARY, true, channel.title.chars().next().unwrap_or('Y').to_uppercase().to_string());
+    let initial = channel.title.chars().next().unwrap_or('Y').to_uppercase().to_string();
+    dl.text(left + 72.0, 100.0, 44.0, TEXT_PRIMARY, true, initial);
     dl.text(left + 172.0, 66.0, 34.0, TEXT_PRIMARY, true, &channel.title);
-    dl.text(left + 172.0, 112.0, 21.0, TEXT_SECONDARY, false, channel.subscriber_count.as_deref().unwrap_or("Официальный канал YouTube"));
+    let sub_line = channel.subscriber_count.as_deref().unwrap_or("Официальный канал YouTube");
+    dl.text(left + 172.0, 112.0, 21.0, TEXT_SECONDARY, false, sub_line);
+
     let sub_focused = matches!(nav.focus, FocusZone::CategoryChips { index: 0 });
     let sub_bg = if sub_focused { FOCUS_RING } else if is_subscribed { BG_SURFACE_ELEVATED } else { YT_RED };
     let sub_fg = if sub_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+    let sub_label = if is_subscribed { "Вы подписаны ✓" } else { "Подписаться" };
     dl.rounded_rect(left + 1410.0, 94.0, 250.0, 56.0, 28.0, sub_bg, None);
-    dl.text(left + 1446.0, 110.0, 22.0, sub_fg, true, if is_subscribed { "Вы подписаны ✓" } else { "Подписаться" });
+    dl.text(left + 1446.0, 110.0, 22.0, sub_fg, true, sub_label);
+
     let mut tx = left;
     for (i, (tab_title, _)) in channel.tabs.iter().enumerate() {
         let focused = matches!(nav.focus, FocusZone::CategoryChips { index } if index == i + 1);
         let active = active_tab == i;
-        dl.rounded_rect(tx, 236.0, 176.0, 48.0, 24.0, if focused { FOCUS_RING } else if active { BG_CHIP_ACTIVE } else { BG_SURFACE }, None);
-        dl.text(tx + 28.0, 249.0, 21.0, if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY }, active || focused, tab_title);
+        let bg = if focused { FOCUS_RING } else if active { BG_CHIP_ACTIVE } else { BG_SURFACE };
+        let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+        dl.rounded_rect(tx, 236.0, 176.0, 48.0, 24.0, bg, None);
+        dl.text(tx + 28.0, 249.0, 21.0, fg, active || focused, tab_title);
         tx += 192.0;
     }
+
     if let Some(shelf) = channel.shelves.first() {
         let sy = 326.0;
         dl.text(left, sy, 26.0, TEXT_PRIMARY, true, &shelf.title);
         let scroll = nav.card_scroll_x;
         for (idx, item) in shelf.items.iter().enumerate().skip(scroll).take(3) {
-            let (cx, cy) = (left + (idx - scroll) as f32 * (CARD_W + CARD_GAP), sy + 44.0);
-            if matches!(nav.focus, FocusZone::ShelfCard { card, .. } if card == idx) {
+            let col = idx - scroll;
+            let cx = left + col as f32 * (CARD_W + CARD_GAP);
+            let cy = sy + 44.0;
+            let focused = matches!(nav.focus, FocusZone::ShelfCard { card, .. } if card == idx);
+            if focused {
                 dl.rounded_rect(cx - 4.0, cy - 4.0, CARD_W + 8.0, CARD_H + 8.0, 18.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
             }
             dl.image(&item.thumbnail_url, cx, cy, CARD_W, CARD_H, 14.0);
             dl.text(cx + 4.0, cy + CARD_H + 14.0, 22.0, TEXT_PRIMARY, true, truncate_str(&item.title, 40));
-            dl.text(cx + 4.0, cy + CARD_H + 46.0, 18.0, TEXT_SECONDARY, false, item.views_text.as_deref().unwrap_or(""));
+            let meta = item.views_text.as_deref().unwrap_or("");
+            dl.text(cx + 4.0, cy + CARD_H + 46.0, 18.0, TEXT_SECONDARY, false, meta);
         }
     }
 }
@@ -243,20 +316,29 @@ pub fn draw_channel_screen(dl: &mut DrawList, channel: &ChannelPage, nav: &Navig
 pub fn draw_playlist_screen(dl: &mut DrawList, pl: &Playlist, selected_idx: usize) {
     let left = CONTENT_LEFT + 20.0;
     dl.rounded_rect(left, 48.0, 520.0, 960.0, 20.0, BG_SURFACE, None);
-    if let Some(first) = pl.items.first() { dl.image(&first.thumbnail_url, left + 28.0, 76.0, 464.0, 261.0, 14.0); }
-    dl.text(left + 28.0, 366.0, 18.0, YT_RED, true, if pl.is_mix { "ДЖЕМ • АВТОПЛЕЙЛИСТ" } else { "ПЛЕЙЛИСТ" });
+    if let Some(first) = pl.items.first() {
+        dl.image(&first.thumbnail_url, left + 28.0, 76.0, 464.0, 261.0, 14.0);
+    }
+    let badge = if pl.is_mix { "ДЖЕМ • АВТОПЛЕЙЛИСТ" } else { "ПЛЕЙЛИСТ" };
+    dl.text(left + 28.0, 366.0, 18.0, YT_RED, true, badge);
     dl.text(left + 28.0, 398.0, 30.0, TEXT_PRIMARY, true, truncate_str(&pl.title, 28));
-    dl.text(left + 28.0, 444.0, 20.0, TEXT_SECONDARY, false, format!("{} видео", pl.items.len()));
+    let meta = format!("{} видео", pl.items.len());
+    dl.text(left + 28.0, 444.0, 20.0, TEXT_SECONDARY, false, meta);
     dl.rounded_rect(left + 28.0, 504.0, 464.0, 58.0, 29.0, FOCUS_RING, None);
     dl.icon(IconKind::Play, left + 70.0, 533.0, 24.0, TEXT_ON_LIGHT);
     dl.text(left + 98.0, 521.0, 22.0, TEXT_ON_LIGHT, true, "OK — Воспроизвести выбранное");
-    let (rx, rw, scroll) = (left + 560.0, 1140.0, selected_idx.saturating_sub(6));
+
+    let rx = left + 560.0;
+    let rw = 1140.0;
+    let scroll = selected_idx.saturating_sub(6);
     for (idx, item) in pl.items.iter().enumerate().skip(scroll).take(8) {
-        let ry = 48.0 + (idx - scroll) as f32 * 118.0;
+        let row = idx - scroll;
+        let ry = 48.0 + row as f32 * 118.0;
         let focused = idx == selected_idx;
+        let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
         let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
         let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
-        dl.rounded_rect(rx, ry, rw, 104.0, 14.0, if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }, None);
+        dl.rounded_rect(rx, ry, rw, 104.0, 14.0, bg, None);
         dl.text(rx + 20.0, ry + 38.0, 22.0, fg2, true, format!("{:02}", idx + 1));
         dl.image(&item.thumbnail_url, rx + 68.0, ry + 12.0, 142.0, 80.0, 8.0);
         dl.text(rx + 232.0, ry + 20.0, 22.0, fg1, true, truncate_str(&item.title, 54));
