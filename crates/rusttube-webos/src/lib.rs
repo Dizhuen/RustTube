@@ -147,6 +147,7 @@ pub struct Gles2Renderer {
     gl_enable: unsafe extern "C" fn(c_uint),
     gl_blend_func: unsafe extern "C" fn(c_uint, c_uint),
     gl_use_program: unsafe extern "C" fn(c_uint),
+    gl_delete_program: Option<unsafe extern "C" fn(c_uint)>,
     gl_enable_vattr: unsafe extern "C" fn(c_uint),
     gl_disable_vattr: unsafe extern "C" fn(c_uint),
     gl_vattr_ptr: unsafe extern "C" fn(c_uint, c_int, c_uint, u8, c_int, *const c_void),
@@ -183,10 +184,19 @@ impl Gles2Renderer {
                     std::mem::transmute::<*mut c_void, $t>(p)
                 }};
             }
+            macro_rules! opt_sym {
+                ($n:expr, $t:ty) => {{
+                    let cs = CString::new($n).unwrap();
+                    let p = dlsym(handle, cs.as_ptr());
+                    if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, $t>(p)) }
+                }};
+            }
             let gl_create_shader = sym!("glCreateShader", unsafe extern "C" fn(c_uint) -> c_uint);
             let gl_shader_src = sym!("glShaderSource", unsafe extern "C" fn(c_uint, c_int, *const *const c_char, *const c_int));
             let gl_compile = sym!("glCompileShader", unsafe extern "C" fn(c_uint));
             let gl_create_prog = sym!("glCreateProgram", unsafe extern "C" fn() -> c_uint);
+            let gl_delete_shader = opt_sym!("glDeleteShader", unsafe extern "C" fn(c_uint));
+            let gl_delete_program = opt_sym!("glDeleteProgram", unsafe extern "C" fn(c_uint));
             let gl_attach = sym!("glAttachShader", unsafe extern "C" fn(c_uint, c_uint));
             let gl_link = sym!("glLinkProgram", unsafe extern "C" fn(c_uint));
             let gl_get_attr = sym!("glGetAttribLocation", unsafe extern "C" fn(c_uint, *const c_char) -> c_int);
@@ -207,6 +217,10 @@ impl Gles2Renderer {
                 gl_attach(p, vs);
                 gl_attach(p, fs);
                 gl_link(p);
+                if let Some(del) = gl_delete_shader {
+                    del(vs);
+                    del(fs);
+                }
                 p
             };
 
@@ -405,7 +419,7 @@ impl Gles2Renderer {
         }
     }
 
-    pub fn render(&self, dl: &DrawList, bg: Rgba, width: i32, height: i32) {
+    pub fn render(&mut self, dl: &DrawList, bg: Rgba, width: i32, height: i32) {
         unsafe {
             (self.gl_viewport)(0, 0, width, height);
             (self.gl_enable)(0x0BE2);
@@ -438,7 +452,7 @@ impl Gles2Renderer {
                         self.draw_tex_quad(self.icon_tex, *cx - dw * 0.5, *cy - dh * 0.5, dw, dh, u0, v0, u1, v1, *tint, mode, 0.0);
                     }
                     DrawCmd::Image { key, x, y, w, h, radius } => {
-                        if let Some(&tex) = self.thumb_textures.peek(key) {
+                        if let Some(tex) = self.thumb_textures.get(key).copied() {
                             self.draw_tex_quad(tex, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, [255, 255, 255, 255], 0, *radius);
                         } else {
                             self.draw_sdf_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF], [0, 0, 0, 0], 0.0);
@@ -527,8 +541,16 @@ impl Gles2Renderer {
 impl Drop for Gles2Renderer {
     fn drop(&mut self) {
         let all = self.thumb_textures.drain_all();
-        if !all.is_empty() {
-            unsafe { (self.gl_delete_textures)(all.len() as c_int, all.as_ptr()); }
+        unsafe {
+            if !all.is_empty() {
+                (self.gl_delete_textures)(all.len() as c_int, all.as_ptr());
+            }
+            let static_tex = [self.font_tex, self.icon_tex];
+            (self.gl_delete_textures)(static_tex.len() as c_int, static_tex.as_ptr());
+            if let Some(del_prog) = self.gl_delete_program {
+                del_prog(self.rect_prog);
+                del_prog(self.tex_prog);
+            }
         }
     }
 }
@@ -595,6 +617,11 @@ gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
             let window = create_window(c_title.as_ptr(), 0x1FFF_0000, 0x1FFF_0000, width, height, 0x02 | 0x04 | if fullscreen { 0x01 } else { 0 });
             if window.is_null() { quit_fn(); return Err(Error::Platform("SDL_CreateWindow failed".into())); }
             let gl_ctx = gl_create_ctx(window);
+            if gl_ctx.is_null() {
+                destroy_window_fn(window);
+                quit_fn();
+                return Err(Error::Platform("SDL_GL_CreateContext failed".into()));
+            }
             Ok(Self { _lib: handle, window, gl_ctx, poll_event_fn, swap_window_fn, destroy_window_fn, gl_delete_ctx_fn, quit_fn, enable_screensaver_fn, disable_screensaver_fn })
         }
     }
