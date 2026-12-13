@@ -1,0 +1,9 @@
+[package]
+name = "rusttube-player"
+version = "0.1.0"
+edition = "2021"
+description = "Modular playback controller, adaptive stream selector, and LG webOS 3.5 NDL DirectMedia hardware backend"
+license = "MIT"
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
