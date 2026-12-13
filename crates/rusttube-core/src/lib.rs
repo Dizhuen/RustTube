@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod i18n;
+pub mod jpeg;
 pub mod json;
 pub mod models;
 pub mod sha256;
