@@ -510,8 +510,40 @@ fn main() {
                                 continue;
                             }
                             RemoteKey::Select => {
+                                if let FocusZone::CategoryChips { index: 0 } = nav.focus {
+                                    if let Some(ref ch) = active_channel {
+                                        let sub = store.toggle_subscribe(&ch.channel_id, &ch.title);
+                                        let it = innertube.clone();
+                                        let cid = ch.channel_id.clone();
+                                        std::thread::spawn(move || { let _ = it.toggle_subscribe(&cid, sub); });
+                                        sb_toast = Some((if sub { "Вы подписались на канал" } else { "Подписка отменена" }.into(), Instant::now()));
+                                    }
+                                    continue;
+                                }
+                                if let FocusZone::CategoryChips { index } = nav.focus {
+                                    if index >= 1 {
+                                        if let Some(ref ch) = active_channel {
+                                            let tab_idx = index - 1;
+                                            if let Some((_, params)) = ch.tabs.get(tab_idx) {
+                                                channel_tab = tab_idx;
+                                                let cid = ch.channel_id.clone();
+                                                let params = params.clone();
+                                                let it = innertube.clone();
+                                                let tx = msg_tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let p_opt = if params.is_empty() { None } else { Some(params.as_str()) };
+                                                    let res = it.browse_channel(&cid, p_opt).map_err(|e| e.to_string());
+                                                    let _ = tx.send(AsyncMsg::ChannelLoaded(res));
+                                                });
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                                 if let FocusZone::ShelfCard { shelf, card } = nav.focus {
                                     if let Some(item) = active_channel.as_ref().and_then(|c| c.shelves.get(shelf)).and_then(|sh| sh.items.get(card)).cloned() {
+                                        watch_queue.clear();
+                                        watch_queue_idx = 0;
                                         start_video_watch(
                                             &item, true, &mut nav, &mut active_video_id,
                                             &mut active_video_item, &mut active_watch, &mut player,
@@ -527,7 +559,8 @@ fn main() {
                             }
                             _ => {
                                 let counts: Vec<usize> = active_channel.as_ref().map(|c| c.shelves.iter().map(|sh| sh.items.len()).collect()).unwrap_or_default();
-                                nav.handle_key(key, 0, &counts, 7);
+                                let chip_count = active_channel.as_ref().map(|c| 1 + c.tabs.len()).unwrap_or(1);
+                                nav.handle_key(key, chip_count, &counts, 9);
                                 continue;
                             }
                         }
@@ -546,7 +579,8 @@ fn main() {
                             RemoteKey::Select => {
                                 if let Some(ref pl) = active_playlist {
                                     if let Some(item) = pl.items.get(playlist_idx).cloned() {
-                                        watch_queue = pl.items[playlist_idx + 1..].to_vec();
+                                        watch_queue = pl.items.clone();
+                                        watch_queue_idx = playlist_idx;
                                         start_video_watch(
                                             &item, true, &mut nav, &mut active_video_id,
                                             &mut active_video_item, &mut active_watch, &mut player,
@@ -565,14 +599,26 @@ fn main() {
                     }
 
                     if nav.screen == ActiveScreen::Watch {
+                        #[cfg(feature = "sponsorblock")]
+                        if let Some(seg) = sb_prompt_seg.clone() {
+                            if key == RemoteKey::Select {
+                                last_sb_skip_from = Some(player.position_secs());
+                                let _ = player.seek_absolute(seg.end_secs);
+                                sb_prompt_seg = None;
+                                sb_toast = Some((format!("SponsorBlock: пропущен {}", seg.category), Instant::now()));
+                                continue;
+                            } else if key == RemoteKey::Back {
+                                sb_prompt_seg = None;
+                                continue;
+                            }
+                        }
                         if autoplay_started.is_some() {
                             if key == RemoteKey::Back {
                                 autoplay_started = None;
                                 continue;
                             } else if key == RemoteKey::Select {
                                 autoplay_started = None;
-                                if !watch_queue.is_empty() {
-                                    let next_item = watch_queue.remove(0);
+                                if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
                                     save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                     start_video_watch(
                                         &next_item, true, &mut nav, &mut active_video_id,
@@ -618,6 +664,7 @@ fn main() {
                                 RemoteKey::Select => {
                                     if let Some(next_item) = watch_queue.get(up_next_idx).cloned() {
                                         show_up_next = false;
+                                        watch_queue_idx = up_next_idx;
                                         save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                         start_video_watch(
                                             &next_item, true, &mut nav, &mut active_video_id,
@@ -656,9 +703,24 @@ fn main() {
                                     continue;
                                 }
                             }
-                            RemoteKey::Blue => {
+                            RemoteKey::Digit(d) => {
+                                if let Some(ref info) = active_watch {
+                                    if info.length_secs > 0.0 {
+                                        let target = info.length_secs * (d as f64) / 10.0;
+                                        let _ = player.seek_absolute(target);
+                                        sb_toast = Some((format!("Перемотка: {}0%", d), Instant::now()));
+                                    }
+                                }
+                                continue;
+                            }
+                            RemoteKey::Blue | RemoteKey::Info => {
                                 active_panel = PlayerPanel::Description;
                                 panel_idx = 0;
+                                continue;
+                            }
+                            RemoteKey::Menu => {
+                                active_panel = PlayerPanel::Quality;
+                                panel_idx = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0);
                                 continue;
                             }
                             RemoteKey::Red => {
@@ -686,6 +748,11 @@ fn main() {
                                 active_video_id.clear();
                                 active_panel = PlayerPanel::None;
                                 show_up_next = false;
+                                sb_prompt_seg = None;
+                                if sb_muted_active {
+                                    let _ = player.set_muted(false);
+                                    sb_muted_active = false;
+                                }
                                 autoplay_started = None;
                                 nav.pop_screen();
                                 continue;
@@ -709,8 +776,7 @@ fn main() {
                                         }
                                         1 => { let _ = player.toggle_play_pause(); }
                                         2 => {
-                                            if !watch_queue.is_empty() {
-                                                let next_item = watch_queue.remove(0);
+                                            if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
                                                 save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                                 start_video_watch(
                                                     &next_item, true, &mut nav, &mut active_video_id,
@@ -733,11 +799,11 @@ fn main() {
                                         4 => {
                                             if let Some(item) = active_video_item.clone() {
                                                 let added = store.toggle_watch_later(item.clone());
-                                                if added {
-                                                    let it = innertube.clone();
-                                                    let vid = item.video_id.clone();
-                                                    std::thread::spawn(move || { let _ = it.add_to_watch_later(&vid); });
-                                                }
+                                                let it = innertube.clone();
+                                                let vid = item.video_id.clone();
+                                                std::thread::spawn(move || {
+                                                    if added { let _ = it.add_to_watch_later(&vid); } else { let _ = it.remove_from_watch_later(&vid); }
+                                                });
                                                 sb_toast = Some((if added { "Добавлено в «Смотреть позже»" } else { "Удалено из «Смотреть позже»" }.into(), Instant::now()));
                                             }
                                         }
@@ -835,6 +901,8 @@ fn main() {
                                         );
                                         continue;
                                     }
+                                    watch_queue.clear();
+                                    watch_queue_idx = 0;
                                     start_video_watch(
                                         &item, true, &mut nav, &mut active_video_id,
                                         &mut active_video_item, &mut active_watch, &mut player,
@@ -849,6 +917,8 @@ fn main() {
                             }
                             FocusZone::SearchResult { index } => {
                                 if let Some(item) = feed.shelves.first().and_then(|s| s.items.get(index)).cloned() {
+                                    watch_queue.clear();
+                                    watch_queue_idx = 0;
                                     start_video_watch(
                                         &item, true, &mut nav, &mut active_video_id,
                                         &mut active_video_item, &mut active_watch, &mut player,
@@ -914,7 +984,23 @@ fn main() {
                                     5 => {
                                         cfg.language = if cfg.language == Language::Ru { Language::En } else { Language::Ru };
                                         cfg.region_code = if cfg.language == Language::Ru { "RU".into() } else { "US".into() };
+                                        innertube.set_locale(cfg.language, &cfg.region_code);
                                         let _ = cfg.save(&cfg_path);
+                                    }
+                                    6 => {
+                                        cfg.autoplay_next = !cfg.autoplay_next;
+                                        let _ = cfg.save(&cfg_path);
+                                    }
+                                    7 => {
+                                        store.clear_history();
+                                        sb_toast = Some(("История просмотра очищена".into(), Instant::now()));
+                                    }
+                                    8 => {
+                                        if store.auth_tokens.is_some() {
+                                            store.sign_out();
+                                            innertube.set_access_token(None);
+                                            sb_toast = Some(("Выход из аккаунта выполнен".into(), Instant::now()));
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -926,7 +1012,7 @@ fn main() {
 
                     let counts: Vec<usize> = feed.shelves.iter().map(|s| s.items.len()).collect();
                     let prev = nav.active_section;
-                    nav.handle_key(key, feed.chips.len(), &counts, 7);
+                    nav.handle_key(key, feed.chips.len(), &counts, 9);
                     if nav.active_section != prev && nav.active_section != NavSection::Search && nav.active_section != NavSection::Settings {
                         feed_loading = true;
                         feed_error = None;
@@ -954,18 +1040,37 @@ fn main() {
                 SkipDirective::AutoSkip { target_secs, segment, .. } => {
                     last_sb_skip_from = Some(cur_pos);
                     let _ = player.seek_absolute(target_secs);
+                    sb_prompt_seg = None;
                     sb_toast = Some((
                         format!("SponsorBlock: пропущен {} (Зелёная — отмена)", segment.category),
                         Instant::now(),
                     ));
                 }
-                SkipDirective::MuteAudio(m) => { let _ = player.set_muted(m); }
-                _ => {}
+                SkipDirective::PromptSkip(seg) => { sb_prompt_seg = Some(seg); }
+                SkipDirective::MuteAudio(m) => { if m != sb_muted_active { let _ = player.set_muted(m); sb_muted_active = m; } }
+                SkipDirective::None => { sb_prompt_seg = None; if sb_muted_active { let _ = player.set_muted(false); sb_muted_active = false; } }
             }
         }
 
         let pos_secs = player.position_secs();
         let pstate = player.state();
+        let is_actively_playing = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer) && pstate == PlaybackState::Playing;
+        if is_actively_playing && !screensaver_disabled {
+            window.set_screensaver_enabled(false);
+            screensaver_disabled = true;
+        } else if !is_actively_playing && screensaver_disabled {
+            window.set_screensaver_enabled(true);
+            screensaver_disabled = false;
+        }
+        if nav.screen == ActiveScreen::ShortsPlayer {
+            if let Some(ref info) = active_watch {
+                let near_end = !info.is_live && info.length_secs > 1.0 && pos_secs >= info.length_secs - 0.5;
+                if pstate == PlaybackState::Ended || near_end {
+                    let _ = player.seek_absolute(0.0);
+                    let _ = player.play();
+                }
+            }
+        }
         if nav.screen == ActiveScreen::Watch {
             if let Some(ref info) = active_watch {
                 let near_end = !info.is_live && info.length_secs > 10.0 && pos_secs >= info.length_secs - 0.5;
@@ -973,21 +1078,22 @@ fn main() {
                     if loop_mode == LoopMode::SingleVideo {
                         let _ = player.seek_absolute(0.0);
                         let _ = player.play();
-                    } else if !watch_queue.is_empty() {
+                    } else if cfg.autoplay_next && !watch_queue.is_empty() {
                         let started = autoplay_started.get_or_insert_with(Instant::now);
                         if started.elapsed() >= Duration::from_secs(5) {
                             autoplay_started = None;
-                            let next_item = watch_queue.remove(0);
-                            save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
-                            start_video_watch(
-                                &next_item, true, &mut nav, &mut active_video_id,
-                                &mut active_video_item, &mut active_watch, &mut player,
-                                &mut subtitles_data, &mut comments, &mut live_chat,
-                                &mut live_chat_token, &innertube, &msg_tx,
-                                #[cfg(feature = "sponsorblock")] &sb_client,
-                                #[cfg(feature = "sponsorblock")] &mut sb_segments,
-                                #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
-                            );
+                            if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
+                                save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                start_video_watch(
+                                    &next_item, true, &mut nav, &mut active_video_id,
+                                    &mut active_video_item, &mut active_watch, &mut player,
+                                    &mut subtitles_data, &mut comments, &mut live_chat,
+                                    &mut live_chat_token, &innertube, &msg_tx,
+                                    #[cfg(feature = "sponsorblock")] &sb_client,
+                                    #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                    #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                );
+                            }
                         }
                     }
                 }
@@ -1020,6 +1126,10 @@ fn main() {
             format!("{}p", cfg.max_video_height)
         };
 
+        #[cfg(feature = "sponsorblock")]
+        let sb_prompt_txt = sb_prompt_seg.as_ref().map(|s| format!("Пропустить {}?", s.category));
+        #[cfg(not(feature = "sponsorblock"))]
+        let sb_prompt_txt: Option<String> = None;
         let watch_state = active_watch.as_ref().map(|info| WatchOverlayState {
             info,
             position_secs: pos_secs,
@@ -1036,6 +1146,7 @@ fn main() {
             #[cfg(not(feature = "sponsorblock"))]
             sponsor_segments: &[],
             sponsor_toast: sb_toast.as_ref().map(|(s, _)| s.as_str()),
+            sponsor_prompt: sb_prompt_txt.as_deref(),
             show_osd,
         });
 
@@ -1111,4 +1222,19 @@ fn main() {
         window.swap_buffers();
         std::thread::sleep(Duration::from_millis(16));
     }
+}
+
+fn advance_queue(queue: &[VideoItem], idx: &mut usize, loop_mode: LoopMode) -> Option<VideoItem> {
+    if queue.is_empty() {
+        return None;
+    }
+    if *idx + 1 < queue.len() {
+        *idx += 1;
+        return queue.get(*idx).cloned();
+    }
+    if loop_mode == LoopMode::Playlist {
+        *idx = 0;
+        return queue.first().cloned();
+    }
+    None
 }
