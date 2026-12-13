@@ -315,7 +315,7 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         } else {
             "Поток воспроизведения недоступен".to_string()
         };
-        return Err(Error::Api(full_reason));
+        return Err(rusttube_core::error::Error::Api(full_reason));
     }
     let mut captions = Vec::new();
     if let Some(tracks) = root.path(&["captions", "playerCaptionsTracklistRenderer", "captionTracks"]).and_then(JsonValue::as_array) {
