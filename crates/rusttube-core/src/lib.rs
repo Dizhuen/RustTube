@@ -12,3 +12,4 @@ pub mod models;
 pub mod sha256;
 
 pub use error::{Error, Result};
+pub mod storage;
