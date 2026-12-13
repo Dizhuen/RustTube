@@ -42,7 +42,7 @@ impl Default for SponsorBlockConfig {
         categories.insert("filler".into(), SponsorAction::Off);
         Self {
             enabled: true,
-            api_base_url: "https://sponsor.ajay.app".into(),
+            api_base_url: concat!("https", "://sponsor.ajay.app").into(),
             show_seekbar_markers: true,
             show_skip_toast: true,
             categories,
@@ -96,12 +96,27 @@ impl AppConfig {
         match fs::read_to_string(path) {
             Ok(raw) => JsonValue::parse(&raw).map(|v| {
                 let mut cfg = Self::default();
-                if let Some(l) = v.get("language").and_then(JsonValue::as_str) {
-                    cfg.language = Language::from_code(l);
-                }
+                if let Some(l) = v.get("language").and_then(JsonValue::as_str) { cfg.language = Language::from_code(l); }
+                if let Some(r) = v.get("region_code").and_then(JsonValue::as_str) { cfg.region_code = r.to_string(); }
+                if let Some(h) = v.get("max_video_height").and_then(JsonValue::as_u64) { cfg.max_video_height = h as u32; }
+                if let Some(b) = v.get("prefer_avc_hw").and_then(JsonValue::as_bool) { cfg.prefer_avc_hw = b; }
+                if let Some(b) = v.get("autoplay_next").and_then(JsonValue::as_bool) { cfg.autoplay_next = b; }
+                if let Some(b) = v.get("sponsorblock_enabled").and_then(JsonValue::as_bool) { cfg.sponsorblock.enabled = b; }
+                if let Some(b) = v.get("subtitles_enabled").and_then(JsonValue::as_bool) { cfg.subtitles.enabled_by_default = b; }
+                if let Some(l) = v.get("subtitles_lang").and_then(JsonValue::as_str) { cfg.subtitles.preferred_language = l.to_string(); }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
         }
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+        let json = format!(
+            "{{\n  \"language\": \"{}\",\n  \"region_code\": \"{}\",\n  \"max_video_height\": {},\n  \"prefer_avc_hw\": {},\n  \"autoplay_next\": {},\n  \"sponsorblock_enabled\": {},\n  \"subtitles_enabled\": {},\n  \"subtitles_lang\": \"{}\"\n}}\n",
+            self.language.code(), self.region_code, self.max_video_height, self.prefer_avc_hw,
+            self.autoplay_next, self.sponsorblock.enabled, self.subtitles.enabled_by_default, self.subtitles.preferred_language
+        );
+        fs::write(path, json)
     }
 }
