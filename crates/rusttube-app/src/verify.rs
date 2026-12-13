@@ -148,6 +148,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         active_subtitle_lines: &["Свет от этой галактики шёл до Земли более 13 миллиардов лет."],
         sponsor_segments: &segs,
         sponsor_toast: Some("SponsorBlock: пропущен спонсор"),
+        sponsor_prompt: None,
         show_osd: true,
     };
     build_frame(&mut dl, &nav_w, cfg, &feed, "", Some(&watch), &extra);
