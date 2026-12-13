@@ -114,3 +114,8 @@ fn run_self_test(cfg: &AppConfig) {
     assert!(dl.commands.len() > 8);
     println!("RustTube self-test PASSED ({} draw cmds)", dl.commands.len());
 }
+#[cfg(all(target_os = "linux", target_arch = "arm"))]
+#[no_mangle]
+pub unsafe extern "C" fn getauxval(_type: std::os::raw::c_ulong) -> std::os::raw::c_ulong {
+    0
+}
