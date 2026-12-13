@@ -1,1 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rusttube-core",
+    "crates/rusttube-innertube",
+    "crates/rusttube-sponsorblock",
+    "crates/rusttube-subtitles",
+    "crates/rusttube-player",
+    "crates/rusttube-ui",
+    "crates/rusttube-webos",
+    "crates/rusttube-app",
+]
 
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
