@@ -66,12 +66,22 @@ const ZIGZAG: [usize; 64] = [
     58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+const COS_TBL: [[f32; 8]; 8] = [
+    [1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000],
+    [0.9807853, 0.8314696, 0.5555702, 0.1950903, -0.1950903, -0.5555702, -0.8314696, -0.9807853],
+    [0.9238795, 0.3826834, -0.3826834, -0.9238795, -0.9238795, -0.3826834, 0.3826834, 0.9238795],
+    [0.8314696, -0.1950903, -0.9807853, -0.5555702, 0.5555702, 0.9807853, 0.1950903, -0.8314696],
+    [0.7071068, -0.7071068, -0.7071068, 0.7071068, 0.7071068, -0.7071068, -0.7071068, 0.7071068],
+    [0.5555702, -0.9807853, 0.1950903, 0.8314696, -0.8314696, -0.1950903, 0.9807853, -0.5555702],
+    [0.3826834, -0.9238795, 0.9238795, -0.3826834, -0.3826834, 0.9238795, -0.9238795, 0.3826834],
+    [0.1950903, -0.5555702, 0.8314696, -0.9807853, 0.9807853, -0.8314696, 0.5555702, -0.1950903],
+];
+
 fn idct_8x8(block: &[i32; 64], out: &mut [u8; 64]) {
     let mut tmp = [0.0f32; 64];
     const PI_16: f32 = std::f32::consts::PI / 16.0;
     const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let mut cos_tbl = [[0.0f32; 8]; 8];
-    for u in 0..8 { for x in 0..8 { cos_tbl[u][x] = (((2 * x + 1) * u) as f32 * PI_16).cos(); } }
+    let cos_tbl = &COS_TBL;
     for y in 0..8 {
         for x in 0..8 {
             let mut sum = 0.0f32;
@@ -121,7 +131,7 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     else { break; }
                 }
             }
-            0xC0 | 0xC1 => {
+            0xC0 | 0xC1 | 0xC2 => {
                 if seg.len() < 6 { return None; }
                 height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
@@ -227,4 +237,45 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
 #[inline]
 fn sample_plane(plane: &[u8], hs: usize, vs: usize, px: usize, py: usize, mh: usize, mv: usize) -> u8 {
     plane[(((py * vs) / mv) * (hs * 8) + ((px * hs) / mh)).min(plane.len() - 1)]
+}
+
+/// Fast bilinear downscale to bound GPU VRAM footprint per thumbnail on LG webOS 3.5.
+pub fn downscale_rgba(img: RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
+    if img.width <= max_w && img.height <= max_h || max_w == 0 || max_h == 0 {
+        return img;
+    }
+    let scale = (max_w as f32 / img.width as f32).min(max_h as f32 / img.height as f32);
+    let nw = ((img.width as f32 * scale).round() as u32).max(1);
+    let nh = ((img.height as f32 * scale).round() as u32).max(1);
+    let mut out = vec![255u8; (nw * nh * 4) as usize];
+    let sx_ratio = img.width as f32 / nw as f32;
+    let sy_ratio = img.height as f32 / nh as f32;
+    for y in 0..nh {
+        let sy = ((y as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, (img.height - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(img.height - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..nw {
+            let sx = ((x as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, (img.width - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(img.width - 1);
+            let fx = sx - x0 as f32;
+            let i00 = ((y0 * img.width + x0) * 4) as usize;
+            let i10 = ((y0 * img.width + x1) * 4) as usize;
+            let i01 = ((y1 * img.width + x0) * 4) as usize;
+            let i11 = ((y1 * img.width + x1) * 4) as usize;
+            let dst = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                let top = img.data[i00 + c] as f32 * (1.0 - fx) + img.data[i10 + c] as f32 * fx;
+                let bot = img.data[i01 + c] as f32 * (1.0 - fx) + img.data[i11 + c] as f32 * fx;
+                out[dst + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbaImage { width: nw, height: nh, data: out }
+}
+
+pub fn decode_image_rgba(data: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImage> {
+    let img = decode_jpeg_rgba(data)?;
+    Some(downscale_rgba(img, max_w, max_h))
 }
