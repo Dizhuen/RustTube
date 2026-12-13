@@ -1,0 +1,25 @@
+[package]
+name = "rusttube-app"
+version = "0.1.0"
+edition = "2021"
+description = "RustTube native LG webOS 3.5 YouTube TV application entrypoint"
+license = "MIT"
+
+[[bin]]
+name = "rusttube"
+path = "src/main.rs"
+
+[features]
+default = ["sponsorblock", "subtitles", "webos-ndl"]
+sponsorblock = ["dep:rusttube-sponsorblock"]
+subtitles = ["dep:rusttube-subtitles"]
+webos-ndl = []
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
+rusttube-innertube = { path = "../rusttube-innertube" }
+rusttube-sponsorblock = { path = "../rusttube-sponsorblock", optional = true }
+rusttube-subtitles = { path = "../rusttube-subtitles", optional = true }
+rusttube-player = { path = "../rusttube-player" }
+rusttube-ui = { path = "../rusttube-ui" }
+rusttube-webos = { path = "../rusttube-webos" }
