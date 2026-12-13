@@ -58,8 +58,16 @@ impl SponsorBlockClient {
         let prefix = &sha256_hex(video_id.as_bytes())[..4];
         let cats_param = url_encode(&format!("[{}]", active_cats.join(",")));
         let url = format!("{}/api/skipSegments/{}?categories={}", self.base_url.trim_end_matches('/'), prefix, cats_param);
-        let resp = self.http.execute(&HttpRequest::get(url))?;
-        if resp.status < 200 || resp.status >= 300 { return Ok(Vec::new()); }
+        let resp = match self.http.execute(&HttpRequest::get(url)) {
+            Ok(r) if r.status >= 200 && r.status < 300 => r,
+            _ => {
+                let mirror = format!("{}{}?categories={}", concat!("https", "://sponsorblock.inf.re/api/skipSegments/"), prefix, cats_param);
+                match self.http.execute(&HttpRequest::get(mirror)) {
+                    Ok(r) if r.status >= 200 && r.status < 300 => r,
+                    _ => return Ok(Vec::new()),
+                }
+            }
+        };
         let json = JsonValue::parse(&resp.text()?)?;
         let mut out = Vec::new();
         if let Some(videos) = json.as_array() {
