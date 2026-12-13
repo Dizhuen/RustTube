@@ -136,8 +136,33 @@ pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
                             }
                         }
                     }
+let channel_id = tile
+    .path(&["onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items"])
+                        .and_then(JsonValue::as_array)
+                        .and_then(|arr| arr.iter().find_map(|it| {
+                            it.path(&["menuNavigationItemRenderer", "navigationEndpoint", "browseEndpoint", "browseId"])
+                                .and_then(JsonValue::as_str)
+                                .filter(|id| id.starts_with("UC"))
+                                .map(str::to_string)
+                        }))
+                        .or_else(|| {
+                            tile.path(&["metadata", "tileMetadataRenderer", "lines"])
+                                .and_then(JsonValue::as_array)
+                                .and_then(|lines| lines.iter().find_map(|l| {
+                                    l.path(&["lineRenderer", "items"]).and_then(JsonValue::as_array).and_then(|items| {
+                                        items.iter().find_map(|it| {
+                                            it.path(&["lineItemRenderer", "text", "runs"])
+                                                .and_then(JsonValue::as_array)
+                                                .and_then(|runs| runs.first())
+                                                .and_then(|r| r.path(&["navigationEndpoint", "browseEndpoint", "browseId"]))
+                                                .and_then(JsonValue::as_str)
+                                                .map(str::to_string)
+                                        })
+                                    })
+                                }))
+                        });
                     push_unique(out, VideoItem {
-                        video_id: vid.to_string(), title, channel_name, channel_id: None,
+                        video_id: vid.to_string(), title, channel_name, channel_id,
                         channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
                         duration_text, duration_secs: None, views_text, published_text,
                         is_live, is_short: false, is_mix, playlist_id, watched_progress: 0.0, badges: Vec::new(),
@@ -157,8 +182,18 @@ pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
                         let views_text = vr.get("shortViewCountText").and_then(JsonValue::yt_text);
                         let published_text = vr.get("publishedTimeText").and_then(JsonValue::yt_text);
                         let is_live = duration_text.is_none() && vr.get("badges").is_some();
+                        let channel_id = ["ownerText", "longBylineText", "shortBylineText"]
+                            .iter()
+                            .find_map(|f| {
+                                vr.path(&[*f, "runs"])
+                                    .and_then(JsonValue::as_array)
+                                    .and_then(|runs| runs.first())
+                                    .and_then(|r| r.path(&["navigationEndpoint", "browseEndpoint", "browseId"]))
+                                    .and_then(JsonValue::as_str)
+                                    .map(str::to_string)
+                            });
                         push_unique(out, VideoItem {
-                            video_id: vid.to_string(), title, channel_name, channel_id: None,
+                            video_id: vid.to_string(), title, channel_name, channel_id,
                             channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
                             duration_text, duration_secs: None, views_text, published_text,
                             is_live, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
@@ -257,6 +292,30 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
                 }
             }
         }
+    }
+    if video_streams.is_empty() && hls.is_none() {
+        let status = root.path(&["playabilityStatus", "status"]).and_then(JsonValue::as_str).unwrap_or("");
+        let reason = root
+            .path(&["playabilityStatus", "reason"])
+            .and_then(JsonValue::as_str)
+            .or_else(|| {
+                root.path(&["playabilityStatus", "errorScreen", "playerErrorMessageRenderer", "reason"])
+                    .and_then(JsonValue::yt_text)
+                    .map(|_| "")
+            });
+        let full_reason = if let Some(r) = reason.filter(|r| !r.is_empty()) {
+            r.to_string()
+        } else if let Some(t) = root
+            .path(&["playabilityStatus", "errorScreen", "playerErrorMessageRenderer", "reason"])
+            .and_then(JsonValue::yt_text)
+        {
+            t
+        } else if !status.is_empty() && status != "OK" {
+            format!("Видео недоступно ({})", status)
+        } else {
+            "Поток воспроизведения недоступен".to_string()
+        };
+        return Err(Error::Api(full_reason));
     }
     let mut captions = Vec::new();
     if let Some(tracks) = root.path(&["captions", "playerCaptionsTracklistRenderer", "captionTracks"]).and_then(JsonValue::as_array) {

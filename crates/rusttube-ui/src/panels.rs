@@ -276,6 +276,9 @@ pub fn draw_channel_screen(
     dl.circle(left + 88.0, 124.0, 56.0, [0xC6, 0x28, 0x28, 0xFF]);
     let initial = channel.title.chars().next().unwrap_or('Y').to_uppercase().to_string();
     dl.text(left + 72.0, 100.0, 44.0, TEXT_PRIMARY, true, initial);
+    if channel.avatar_url.is_some() {
+        dl.image(format!("av:{}", channel.channel_id), left + 32.0, 68.0, 112.0, 112.0, 56.0);
+    }
     dl.text(left + 172.0, 66.0, 34.0, TEXT_PRIMARY, true, &channel.title);
     let sub_line = channel.subscriber_count.as_deref().unwrap_or("Официальный канал YouTube");
     dl.text(left + 172.0, 112.0, 21.0, TEXT_SECONDARY, false, sub_line);

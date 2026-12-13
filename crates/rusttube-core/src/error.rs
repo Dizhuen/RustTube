@@ -20,7 +20,8 @@ impl fmt::Display for Error {
         match self {
             Error::Network(msg) => write!(f, "Network error: {}", msg),
             Error::HttpStatus { status, body } => {
-                write!(f, "HTTP {}: {}", status, &body[..body.len().min(200)])
+                let preview: String = body.chars().take(200).collect();
+                write!(f, "HTTP {}: {}", status, preview)
             }
             Error::JsonParse(msg) => write!(f, "JSON parse error: {}", msg),
             Error::Api(msg) => write!(f, "API error: {}", msg),

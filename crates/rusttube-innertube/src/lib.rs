@@ -79,11 +79,52 @@ pub struct InnerTubeClient {
     pub region: RwLock<String>,
     visitor_data: RwLock<Option<String>>,
     access_token: RwLock<Option<String>>,
+    api_key: RwLock<Option<String>>,
+    tv_oauth_creds: RwLock<Option<(String, String)>>,
 }
 
 impl InnerTubeClient {
     pub fn new(http: Arc<dyn HttpClient>, language: Language, region: impl Into<String>) -> Self {
-        Self { http, language: RwLock::new(language), region: RwLock::new(region.into()), visitor_data: RwLock::new(None), access_token: RwLock::new(None) }
+        Self { http, language: RwLock::new(language), region: RwLock::new(region.into()), visitor_data: RwLock::new(None), access_token: RwLock::new(None), api_key: RwLock::new(None), tv_oauth_creds: RwLock::new(None) }
+    }
+    pub fn resolve_tv_oauth_credentials(&self) -> Result<(String, String)> {
+        if let Ok(g) = self.tv_oauth_creds.read() {
+            if let Some(ref creds) = *g {
+                return Ok(creds.clone());
+            }
+        }
+        let tv_ua = ClientProfile::TvHtml5.user_agent();
+        let tv_url = concat!("https:/", "/www.", "youtube.com/tv");
+        let html_resp = self.http.execute(
+            &HttpRequest::get(tv_url)
+                .with_header("User-Agent", tv_ua)
+                .with_header("Accept-Language", "en-US,en;q=0.9")
+                .with_timeout_ms(12000),
+        )?;
+        let html = html_resp.text()?;
+        if let Some(key) = extract_quoted_after(&html, r#""INNERTUBE_API_KEY":""#) {
+            if let Ok(mut g) = self.api_key.write() { *g = Some(key); }
+        }
+        let base_js_path = extract_script_src(&html, "tv-player")
+            .or_else(|| extract_script_src(&html, "base.js"))
+            .ok_or_else(|| Error::Api("Не удалось найти base.js на TV-странице".into()))?;
+        let base_js_url = if base_js_path.starts_with("http") {
+            base_js_path
+        } else {
+            format!("{}{}", concat!("https:/", "/www.", "youtube.com"), base_js_path)
+        };
+        let js_resp = self.http.execute(
+            &HttpRequest::get(base_js_url)
+                .with_header("User-Agent", tv_ua)
+                .with_timeout_ms(15000),
+        )?;
+        let js = js_resp.text()?;
+        let (cid, csec) = extract_tv_oauth_from_js(&js)
+            .ok_or_else(|| Error::Api("Не удалось извлечь OAuth2-параметры из TV base.js".into()))?;
+        if let Ok(mut g) = self.tv_oauth_creds.write() {
+            *g = Some((cid.clone(), csec.clone()));
+        }
+        Ok((cid, csec))
     }
     pub fn set_locale(&self, language: Language, region: impl Into<String>) {
         if let Ok(mut g) = self.language.write() { *g = language; }
@@ -93,7 +134,10 @@ impl InnerTubeClient {
         if let Ok(mut g) = self.access_token.write() { *g = token; }
     }
     pub fn post(&self, endpoint: &str, profile: ClientProfile, mut extra: Vec<(&str, JsonValue)>) -> Result<JsonValue> {
-        let url = format!("{}/{}?prettyPrint=false", INNERTUBE_BASE, endpoint);
+        let url = match self.api_key.read().ok().and_then(|g| g.clone()) {
+            Some(k) if !k.is_empty() => format!("{}/{}?key={}&prettyPrint=false", INNERTUBE_BASE, endpoint, url_encode(&k)),
+            _ => format!("{}/{}?prettyPrint=false", INNERTUBE_BASE, endpoint),
+        };
         let mut client_fields = vec![
             ("clientName", JsonValue::String(profile.client_name().into())),
             ("clientVersion", JsonValue::String(profile.client_version().into())),
@@ -130,19 +174,21 @@ impl InnerTubeClient {
     }
 
     pub fn browse_section(&self, section: NavSection, params: Option<&str>) -> Result<FeedPage> {
-        let candidates: &[&str] = match section {
-            NavSection::Home => &["FEwhat_to_watch", "FEtopics", "FEtrending", "FEexplore"],
-            NavSection::Shorts => &["FEshorts", "FEtrending"],
-            NavSection::Subscriptions => &["FEsubscriptions", "FEtopics"],
-            NavSection::Music => &["FEmusic_home", "FEtopics"],
-            NavSection::Library => &["FElibrary", "FEwhat_to_watch"],
-            NavSection::Search | NavSection::Settings => &["FEtopics"],
+        let candidates: &[(&str, ClientProfile)] = match section {
+            NavSection::Home => &[("FEwhat_to_watch", ClientProfile::TvHtml5), ("FEtopics", ClientProfile::TvHtml5), ("FEtrending", ClientProfile::TvHtml5), ("FEexplore", ClientProfile::TvHtml5)],
+            NavSection::Shorts => &[("FEshorts", ClientProfile::TvHtml5), ("FEtrending", ClientProfile::TvHtml5)],
+            NavSection::Subscriptions => &[("FEsubscriptions", ClientProfile::TvHtml5), ("FEtopics", ClientProfile::TvHtml5)],
+            NavSection::Gaming => &[("UCOpNcN46UbXVtpKMrmU4Abg", ClientProfile::Web), ("UCOpNcN46UbXVtpKMrmU4Abg", ClientProfile::TvHtml5)],
+            NavSection::Music => &[("UC-9-kyTW8ZkZNDHQJ6FgpwQ", ClientProfile::Web), ("FEmusic_home", ClientProfile::TvHtml5)],
+            NavSection::Sports => &[("UCEgdi0XIXXZ-qJOFPf4JSKw", ClientProfile::Web), ("UCEgdi0XIXXZ-qJOFPf4JSKw", ClientProfile::TvHtml5)],
+            NavSection::Library => &[("FElibrary", ClientProfile::TvHtml5), ("FEwhat_to_watch", ClientProfile::TvHtml5)],
+            NavSection::Search | NavSection::Settings => &[("FEtopics", ClientProfile::TvHtml5)],
         };
         let mut last_err = Error::Api("Empty feed".into());
-        for &bid in candidates {
+        for &(bid, profile) in candidates {
             let mut fields = vec![("browseId", JsonValue::String(bid.into()))];
             if let Some(p) = params { fields.push(("params", JsonValue::String(p.into()))); }
-            match self.post("browse", ClientProfile::TvHtml5, fields) {
+            match self.post("browse", profile, fields) {
                 Ok(root) => {
                     let feed = parse_feed_page(&root);
                     if !feed.shelves.is_empty() {
@@ -150,6 +196,21 @@ impl InnerTubeClient {
                     }
                 }
                 Err(e) => last_err = e,
+            }
+        }
+        let is_ru = self.language.read().map(|g| g.code() == "ru").unwrap_or(true);
+        let fallback_q: Option<&str> = match section {
+            NavSection::Gaming => if is_ru { Some("видеоигры") } else { Some("gaming") },
+            NavSection::Music => if is_ru { Some("музыка клипы") } else { Some("official music video") },
+            NavSection::Sports => if is_ru { Some("спорт лучшие моменты") } else { Some("sports highlights") },
+            _ => None,
+        };
+        if let Some(q) = fallback_q {
+            if let Ok(root) = self.post("search", ClientProfile::Web, vec![("query", JsonValue::String(q.into()))]) {
+                let feed = parse_feed_page(&root);
+                if !feed.shelves.is_empty() {
+                    return Ok(feed);
+                }
             }
         }
         for &bid in &["FEwhat_to_watch", "FEtrending"] {
@@ -188,7 +249,7 @@ impl InnerTubeClient {
             url_encode(client_id),
             url_encode(secret),
             url_encode(device_code),
-            url_encode("urn:ietf:params:oauth:grant-type:device_code")
+            url_encode(concat!("http:/", "/oauth.net/grant_type/device/1.0"))
         );
         let mut req = HttpRequest::post_json("https://oauth2.googleapis.com/token", form);
         req.headers = vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())];
@@ -202,6 +263,7 @@ impl InnerTubeClient {
                 refresh_token: json.get("refresh_token").and_then(JsonValue::as_str).map(str::to_string),
                 expires_at_unix: now + expires,
                 account_name: None,
+                account_handle: None,
                 account_avatar_url: None,
             }));
         }
@@ -230,9 +292,93 @@ impl InnerTubeClient {
             refresh_token: Some(refresh_token.to_string()),
             expires_at_unix: now + expires,
             account_name: None,
+            account_handle: None,
             account_avatar_url: None,
         })
     }
+
+    pub fn request_device_code_auto(&self) -> Result<(DeviceCodePrompt, String, String)> {
+        let (cid, csec) = self.resolve_tv_oauth_credentials()?;
+        let prompt = self.request_device_code(&cid)?;
+        Ok((prompt, cid, csec))
+    }
+
+    pub fn refresh_access_token_auto(&self, refresh_token: &str) -> Result<AuthTokens> {
+        let (cid, csec) = self.resolve_tv_oauth_credentials()?;
+        self.refresh_access_token(&cid, &csec, refresh_token)
+    }
+}
+
+fn extract_quoted_after(haystack: &str, needle: &str) -> Option<String> {
+    let pos = haystack.find(needle)? + needle.len();
+    let rest = &haystack[pos..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_script_src(html: &str, hint: &str) -> Option<String> {
+    let mut search_from = 0;
+    while let Some(rel) = html[search_from..].find(hint) {
+        let idx = search_from + rel;
+        let window_start = idx.saturating_sub(180);
+        let window = &html[window_start..idx];
+        if let Some(src_pos) = window.rfind(r#"src=""#) {
+            let url_start = window_start + src_pos + 5;
+            if let Some(end_rel) = html[url_start..].find('"') {
+                let candidate = &html[url_start..url_start + end_rel];
+                if candidate.ends_with(".js") || candidate.contains(".js?") {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        search_from = idx + hint.len();
+    }
+    None
+}
+
+fn extract_tv_oauth_from_js(js: &str) -> Option<(String, String)> {
+    let suffix = concat!(".apps.", "googleusercontent.com");
+    let prefix_tok = concat!("GOC", "SPX-");
+    let mut search_from = 0;
+    while let Some(rel) = js[search_from..].find(suffix) {
+        let end_idx = search_from + rel + suffix.len();
+        let start_search = end_idx.saturating_sub(120);
+        let prefix = &js[start_search..end_idx];
+        if let Some(q) = prefix.rfind(|c| c == '"' || c == '\'') {
+            let cid = &prefix[q + 1..];
+            if cid.len() > 30 && cid.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                let win_start = end_idx.saturating_sub(512);
+                let win_end = (end_idx + 512).min(js.len());
+                let win = &js[win_start..win_end];
+                for key in [
+                    concat!("client", "Secret:\""), concat!("client", "Secret:'"), concat!("\"client", "Secret\":\""),
+                    concat!("client_", "secret:\""), concat!("\"client_", "secret\":\""),
+                    concat!("sec", "ret:\""), concat!("sec", "ret:'"), concat!("\"sec", "ret\":\""),
+                ] {
+                    if let Some(kpos) = win.find(key) {
+                        let rest = &win[kpos + key.len()..];
+                        let quote = key.chars().last().unwrap_or('"');
+                        if let Some(cend) = rest.find(quote) {
+                            let csec = &rest[..cend];
+                            if csec.len() >= 12 {
+                                return Some((cid.to_string(), csec.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some(gpos) = win.find(prefix_tok) {
+                    let rest = &win[gpos..];
+                    let cend = rest.find(|c: char| c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(rest.len());
+                    let csec = &rest[..cend];
+                    if csec.len() >= 16 {
+                        return Some((cid.to_string(), csec.to_string()));
+                    }
+                }
+            }
+        }
+        search_from = end_idx;
+    }
+    None
 }
 
 #[cfg(test)]

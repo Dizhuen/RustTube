@@ -28,30 +28,120 @@ impl HuffTable {
     }
 }
 
-struct BitReader<'a> { data: &'a [u8], pos: usize, buf: u32, bits: u8 }
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    bits: u8,
+    hit_marker: bool,
+}
+
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8], pos: usize) -> Self { Self { data, pos, buf: 0, bits: 0 } }
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self { data, pos, buf: 0, bits: 0, hit_marker: false }
+    }
+
     fn fill(&mut self) {
-        while self.bits <= 24 && self.pos < self.data.len() {
-            let b = self.data[self.pos]; self.pos += 1;
-            if b == 0xFF && self.pos < self.data.len() {
-                if self.data[self.pos] == 0x00 { self.pos += 1; }
-                else { self.pos -= 1; self.buf <<= 8; self.bits += 8; return; }
+        while self.bits <= 24 && self.pos < self.data.len() && !self.hit_marker {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == 0xFF {
+                if self.pos < self.data.len() {
+                    let next = self.data[self.pos];
+                    if next == 0x00 {
+                        self.pos += 1;
+                    } else {
+                        self.pos -= 1;
+                        self.hit_marker = true;
+                        break;
+                    }
+                }
             }
-            self.buf = (self.buf << 8) | (b as u32); self.bits += 8;
+            self.buf = (self.buf << 8) | (b as u32);
+            self.bits += 8;
         }
     }
+
     fn read_bit(&mut self) -> Option<u8> {
-        if self.bits == 0 { self.fill(); }
-        if self.bits == 0 { return None; }
-        self.bits -= 1; Some(((self.buf >> self.bits) & 1) as u8)
+        if self.bits == 0 {
+            self.fill();
+        }
+        if self.bits == 0 {
+            return None;
+        }
+        self.bits -= 1;
+        Some(((self.buf >> self.bits) & 1) as u8)
     }
+
     fn read_bits(&mut self, n: u8) -> Option<u16> {
+        if n == 0 {
+            return Some(0);
+        }
         let mut v: u16 = 0;
-        for _ in 0..n { v = (v << 1) | (self.read_bit()? as u16); }
+        for _ in 0..n {
+            v = (v << 1) | (self.read_bit()? as u16);
+        }
         Some(v)
     }
-    fn align_byte(&mut self) { self.bits -= self.bits % 8; }
+
+    /// Consume DRI restart marker (0xFF 0xD0..=0xD7), rewinding any unread whole bytes first.
+    fn consume_restart_marker(&mut self) {
+        let unread_bytes = (self.bits / 8) as usize;
+        if !self.hit_marker && unread_bytes > 0 {
+            let mut rewound = 0;
+            while rewound < unread_bytes && self.pos > 0 {
+                self.pos -= 1;
+                if self.pos > 0 && self.data[self.pos] == 0x00 && self.data[self.pos - 1] == 0xFF {
+                    self.pos -= 1;
+                }
+                rewound += 1;
+            }
+        }
+        self.buf = 0;
+        self.bits = 0;
+        self.hit_marker = false;
+        while self.pos + 1 < self.data.len() {
+            if self.data[self.pos] == 0xFF {
+                let m = self.data[self.pos + 1];
+                if m == 0xFF {
+                    self.pos += 1;
+                    continue;
+                }
+                if (0xD0..=0xD7).contains(&m) {
+                    self.pos += 2;
+                }
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Advance `pos` to the next JPEG marker after a scan finishes (for multi-scan Progressive JPEGs).
+    fn finish_scan_pos(&mut self) -> usize {
+        if !self.hit_marker {
+            let unread_bytes = (self.bits / 8) as usize;
+            let mut rewound = 0;
+            while rewound < unread_bytes && self.pos > 0 {
+                self.pos -= 1;
+                if self.pos > 0 && self.data[self.pos] == 0x00 && self.data[self.pos - 1] == 0xFF {
+                    self.pos -= 1;
+                }
+                rewound += 1;
+            }
+        }
+        while self.pos + 1 < self.data.len() {
+            if self.data[self.pos] == 0xFF {
+                let next = self.data[self.pos + 1];
+                if next != 0x00 && next != 0xFF && !(0xD0..=0xD7).contains(&next) {
+                    break;
+                }
+                self.pos += 2;
+                continue;
+            }
+            self.pos += 1;
+        }
+        self.pos
+    }
 }
 
 fn extend(v: u16, n: u8) -> i32 {
@@ -278,4 +368,44 @@ pub fn downscale_rgba(img: RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
 pub fn decode_image_rgba(data: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImage> {
     let img = decode_jpeg_rgba(data)?;
     Some(downscale_rgba(img, max_w, max_h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_png_2x2_rgba() {
+        let mut raw = Vec::new();
+        for _ in 0..2 {
+            raw.push(0);
+            raw.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        }
+        let mut z = vec![0x78, 0x01, 0x01];
+        let len = raw.len() as u16;
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(&raw);
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in &raw { s1 = (s1 + b as u32) % 65521; s2 = (s2 + s1) % 65521; }
+        z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let push = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        };
+        push(&mut png, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
+        push(&mut png, b"IDAT", &z);
+        push(&mut png, b"IEND", &[]);
+
+        let img = decode_image_rgba(&png, 64, 64).expect("PNG decode failed");
+        assert_eq!(img.width, 2);
+        assert_eq!(img.height, 2);
+        assert_eq!(&img.data[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&img.data[4..8], &[0, 255, 0, 255]);
+    }
 }
