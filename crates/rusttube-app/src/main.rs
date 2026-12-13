@@ -1,4 +1,4 @@
-//! RustTube v0.6.0 — Native, ultra-fast, ad-free YouTube for TV client for LG webOS 3.5.
+//! RustTube v0.6.1 — Native, ultra-fast, ad-free YouTube for TV client for LG webOS 3.5.
 //! Full 1:1 YouTube TV parity: LG webOS SDL_WEBOS_BROKEN_ABI remote control, LRU VRAM
 //! texture cache, live InnerTube API (Home, Subscriptions, Music, Shorts, Library, Search,
 //! Channel pages, Playlists/Mixes, Watch Next, Chapters, Comments, Live Chat, Continuations),
@@ -84,6 +84,7 @@ fn main() {
     let mut startup_refresh_token: Option<(String, Option<String>, Option<String>, Option<String>)> = None;
     if let Some(ref tok) = store.auth_tokens {
         innertube.set_access_token(Some(tok.access_token.clone()));
+        innertube.set_refresh_token(tok.refresh_token.clone());
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -429,6 +430,7 @@ fn main() {
                 }
                 AsyncMsg::AuthCompleted(tokens) => {
                     innertube.set_access_token(Some(tokens.access_token.clone()));
+                    innertube.set_refresh_token(tokens.refresh_token.clone());
                     store.add_or_update_account(tokens);
                     for (i, acc) in store.accounts.iter().enumerate() {
                         if let Some(ref url) = acc.account_avatar_url {
@@ -529,6 +531,8 @@ fn main() {
                             store.select_account(Some(index));
                             if let Some(ref tok) = store.auth_tokens {
                                 innertube.set_access_token(Some(tok.access_token.clone()));
+                                innertube.set_refresh_token(tok.refresh_token.clone());
+                                innertube.set_refresh_token(tok.refresh_token.clone());
                                 // Background token refresh if refresh_token is available
                                 if let Some(ref rtok) = tok.refresh_token {
                                     let it = innertube.clone();
@@ -568,12 +572,14 @@ fn main() {
                         FocusZone::AccountPickerGear { index } => {
                             store.remove_account(index);
                             innertube.set_access_token(store.auth_tokens.as_ref().map(|t| t.access_token.clone()));
+                            innertube.set_refresh_token(store.auth_tokens.as_ref().and_then(|t| t.refresh_token.clone()));
                             nav.focus = FocusZone::AccountPickerAvatar { index: 0 };
                             sb_toast = Some(("Аккаунт удалён".into(), Instant::now()));
                         }
                         FocusZone::AccountPickerGuest => {
                             store.select_account(None);
                             innertube.set_access_token(None);
+                            innertube.set_refresh_token(None);
                             nav.active_section = NavSection::Home;
                             nav.screen = ActiveScreen::Browse(NavSection::Home);
                             nav.focus = FocusZone::ShelfCard { shelf: 0, card: 0 };
@@ -1210,6 +1216,7 @@ fn main() {
                                 if store.auth_tokens.is_some() {
                                     store.sign_out();
                                     innertube.set_access_token(None);
+                                    innertube.set_refresh_token(None);
                                     sb_toast = Some(("Выход из аккаунта выполнен".into(), Instant::now()));
                                 }
                             }
