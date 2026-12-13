@@ -82,12 +82,73 @@ pub struct SubtitleConfig {
     pub enabled_by_default: bool,
     pub preferred_language: String,
     pub font_scale: f32,
-    pub bg_opacity: f32,
+    pub text_color: u8,    // 0=White, 1=Yellow, 2=Cyan, 3=Green
+    pub text_opacity: f32, // 1.0, 0.75, 0.5
+    pub bg_color: u8,      // 0=Black, 1=DarkGray, 2=DarkBlue
+    pub bg_opacity: f32,   // 0.0, 0.25, 0.5, 0.75, 1.0
+    pub edge_style: u8,    // 0=DropShadow, 1=Outline, 2=None
 }
 
 impl Default for SubtitleConfig {
     fn default() -> Self {
-        Self { enabled_by_default: false, preferred_language: "ru".into(), font_scale: 1.0, bg_opacity: 0.75 }
+        Self {
+            enabled_by_default: false,
+            preferred_language: "ru".into(),
+            font_scale: 1.0,
+            text_color: 0,
+            text_opacity: 1.0,
+            bg_color: 0,
+            bg_opacity: 0.75,
+            edge_style: 0,
+        }
+    }
+}
+
+impl SubtitleConfig {
+    pub fn text_rgb(&self) -> [u8; 3] {
+        match self.text_color {
+            1 => [0xFF, 0xEB, 0x3B],
+            2 => [0x00, 0xE5, 0xFF],
+            3 => [0x69, 0xF0, 0xAE],
+            _ => [0xFF, 0xFF, 0xFF],
+        }
+    }
+    pub fn text_color_name(&self) -> &'static str {
+        match self.text_color { 1 => "Жёлтый", 2 => "Голубой", 3 => "Зелёный", _ => "Белый" }
+    }
+    pub fn bg_rgb(&self) -> [u8; 3] {
+        match self.bg_color {
+            1 => [0x22, 0x22, 0x26],
+            2 => [0x0D, 0x1B, 0x2A],
+            _ => [0x08, 0x08, 0x08],
+        }
+    }
+    pub fn bg_color_name(&self) -> &'static str {
+        match self.bg_color { 1 => "Тёмно-серый", 2 => "Тёмно-синий", _ => "Чёрный" }
+    }
+    pub fn edge_style_name(&self) -> &'static str {
+        match self.edge_style { 1 => "Обводка", 2 => "Нет", _ => "Тень" }
+    }
+    pub fn cycle_font_scale(&mut self) {
+        self.font_scale = match (self.font_scale * 100.0).round() as i32 {
+            i32::MIN..=85 => 1.0,
+            86..=110 => 1.25,
+            111..=135 => 1.5,
+            136..=160 => 1.75,
+            _ => 0.75,
+        };
+    }
+    pub fn cycle_text_opacity(&mut self) {
+        self.text_opacity = if self.text_opacity > 0.85 { 0.75 } else if self.text_opacity > 0.6 { 0.5 } else { 1.0 };
+    }
+    pub fn cycle_bg_opacity(&mut self) {
+        self.bg_opacity = match (self.bg_opacity * 100.0).round() as i32 {
+            i32::MIN..=10 => 0.25,
+            11..=35 => 0.50,
+            36..=60 => 0.75,
+            61..=85 => 1.0,
+            _ => 0.0,
+        };
     }
 }
 
@@ -184,6 +245,18 @@ impl AppConfig {
                 if let Some(op) = v.get("subtitles_bg_opacity").and_then(JsonValue::as_f64) {
                     cfg.subtitles.bg_opacity = (op as f32).clamp(0.0, 1.0);
                 }
+                if let Some(tc) = v.get("subtitles_text_color").and_then(JsonValue::as_u64) {
+                    cfg.subtitles.text_color = (tc as u8) % 4;
+                }
+                if let Some(to) = v.get("subtitles_text_opacity").and_then(JsonValue::as_f64) {
+                    cfg.subtitles.text_opacity = (to as f32).clamp(0.25, 1.0);
+                }
+                if let Some(bc) = v.get("subtitles_bg_color").and_then(JsonValue::as_u64) {
+                    cfg.subtitles.bg_color = (bc as u8) % 3;
+                }
+                if let Some(es) = v.get("subtitles_edge_style").and_then(JsonValue::as_u64) {
+                    cfg.subtitles.edge_style = (es as u8) % 3;
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -214,6 +287,10 @@ impl AppConfig {
             ("subtitles_lang", JsonValue::String(self.subtitles.preferred_language.clone())),
             ("subtitles_font_scale", JsonValue::Number(self.subtitles.font_scale as f64)),
             ("subtitles_bg_opacity", JsonValue::Number(self.subtitles.bg_opacity as f64)),
+            ("subtitles_text_color", JsonValue::Number(self.subtitles.text_color as f64)),
+            ("subtitles_text_opacity", JsonValue::Number(self.subtitles.text_opacity as f64)),
+            ("subtitles_bg_color", JsonValue::Number(self.subtitles.bg_color as f64)),
+            ("subtitles_edge_style", JsonValue::Number(self.subtitles.edge_style as f64)),
         ]);
         fs::write(path, root.to_json_string())
     }
