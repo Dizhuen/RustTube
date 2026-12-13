@@ -67,8 +67,8 @@ check("Search TV keyboard focused key", kb_focus > 3000, f"key_px={kb_focus}")
 
 # 6. Watch Player OSD + SponsorBlock parity
 im = Image.open(os.path.join(DIR, "05_watch_osd.png"))
-sb_green = count_color(im, (72, 875, 1848, 900), (0, 212, 0), tol=25)
-yt_red_bar = count_color(im, (72, 875, 1848, 900), (255, 0, 0), tol=25)
+sb_green = count_color(im, (80, 695, 1840, 725), (0, 212, 0), tol=25)
+yt_red_bar = count_color(im, (80, 695, 1840, 725), (255, 0, 0), tol=25)
 check("Watch seekbar YouTube red progress", yt_red_bar > 1500, f"red_px={yt_red_bar}")
 check("Watch seekbar SponsorBlock green segment", sb_green > 800, f"green_px={sb_green}")
 
