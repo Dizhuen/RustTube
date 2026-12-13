@@ -308,7 +308,7 @@ pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
                 while i + 5 <= end {
                     let stype = sec[i];
                     let epid = (((sec[i + 1] & 0x1F) as u16) << 8) | sec[i + 2] as u16;
-                    let es_len = (((sec[i + 3] & 0x0F) as usize) << 8) | sec[i + 4] as u16;
+                    let es_len = (((sec[i + 3] & 0x0F) as usize) << 8) | sec[i + 4] as usize;
                     if stype == 0x1B && video_pid.is_none() {
                         video_pid = Some(epid);
                     }
