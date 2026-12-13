@@ -25,7 +25,18 @@ pub fn parse_master_playlist(base_url: &str, m3u8: &str) -> Vec<HlsVariant> {
         let l = line.trim();
         if let Some(attrs) = l.strip_prefix("#EXT-X-STREAM-INF:") {
             let (mut bw, mut w, mut h) = (0u64, 0u32, 0u32);
-            for part in attrs.split(',') {
+            let mut parts = Vec::new();
+            let mut in_q = false;
+            let mut start = 0usize;
+            for (idx, ch) in attrs.char_indices() {
+                if ch == '"' { in_q = !in_q; }
+                else if ch == ',' && !in_q {
+                    parts.push(&attrs[start..idx]);
+                    start = idx + 1;
+                }
+            }
+            parts.push(&attrs[start..]);
+            for part in parts {
                 if let Some(v) = part.trim().strip_prefix("BANDWIDTH=") { bw = v.parse().unwrap_or(0); }
                 else if let Some(v) = part.trim().strip_prefix("RESOLUTION=") {
                     let mut wh = v.split('x');
@@ -86,10 +97,12 @@ pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
         let payload = &pkt[off..];
         if pid == 0 && pusi {
             let ptr = payload[0] as usize;
+            if 1 + ptr >= payload.len() { continue; }
             let sec = &payload[1 + ptr..];
             if sec.len() >= 12 { pmt_pid = Some((((sec[10] & 0x1F) as u16) << 8) | sec[11] as u16); }
         } else if Some(pid) == pmt_pid && pusi {
             let ptr = payload[0] as usize;
+            if 1 + ptr >= payload.len() { continue; }
             let sec = &payload[1 + ptr..];
             if sec.len() >= 12 {
                 let sec_len = ((((sec[1] & 0x0F) as usize) << 8) | sec[2] as usize).min(sec.len().saturating_sub(3));
