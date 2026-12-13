@@ -8,7 +8,8 @@ use rusttube_player::{HeadlessMediaBackend, PlayerController};
 use rusttube_ui::navigation::{ActiveScreen, NavigationState};
 use rusttube_ui::renderer::DrawList;
 use rusttube_ui::screens::{build_frame, WatchOverlayState};
-use rusttube_webos::{is_webos_runtime, PlatformEvent, WebOsWindow};
+use rusttube_ui::theme::BG_CANVAS;
+use rusttube_webos::{is_webos_runtime, Gles2Renderer, PlatformEvent, WebOsWindow};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ fn main() {
         Ok(w) => w,
         Err(e) => { eprintln!("[RustTube] SDL2 unavailable ({}). Use --self-test.", e); return; }
     };
+    let gles = Gles2Renderer::try_init().ok();
 
     'main_loop: loop {
         while let Some(ev) = window.poll_event() {
@@ -61,6 +63,9 @@ fn main() {
             }
         }
         build_frame(&mut dl, &nav, &cfg, &feed, "", None);
+        if let Some(ref gl) = gles {
+            gl.render(&dl, BG_CANVAS, 1920, 1080);
+        }
         window.swap_buffers();
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
@@ -114,6 +119,7 @@ fn run_self_test(cfg: &AppConfig) {
     assert!(dl.commands.len() > 8);
     println!("RustTube self-test PASSED ({} draw cmds)", dl.commands.len());
 }
+
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
 #[no_mangle]
 pub unsafe extern "C" fn getauxval(_type: std::os::raw::c_ulong) -> std::os::raw::c_ulong {
