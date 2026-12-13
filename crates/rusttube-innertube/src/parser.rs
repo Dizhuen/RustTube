@@ -44,7 +44,8 @@ pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
             }
         }
     }
-    FeedPage { chips, shelves, continuation_token: None }
+    let continuation_token = find_continuation_token(root);
+    FeedPage { chips, shelves, continuation_token }
 }
 
 fn collect_chips(node: &JsonValue, out: &mut Vec<CategoryChip>) {
@@ -80,7 +81,8 @@ fn collect_shelves(node: &JsonValue, out: &mut Vec<Shelf>) {
                     let mut items = Vec::new();
                     collect_videos(shelf, &mut items);
                     if !items.is_empty() {
-                        out.push(Shelf { id: format!("shelf_{}", out.len()), title, subtitle: None, items, continuation_token: None });
+                        let shelf_cont = find_continuation_token(shelf);
+                        out.push(Shelf { id: format!("shelf_{}", out.len()), title, subtitle: None, items, continuation_token: shelf_cont });
                     }
                     return;
                 }
@@ -344,21 +346,50 @@ pub(crate) fn collect_chapters(node: &JsonValue, out: &mut Vec<Chapter>) {
     }
 }
 
-pub(crate) fn find_continuation_for(node: &JsonValue, hint: &str) -> Option<String> {
+pub(crate) fn find_continuation_token(node: &JsonValue) -> Option<String> {
     match node {
         JsonValue::Object(map) => {
-            if let Some(tok) = node.path(&["continuationCommand", "token"]).and_then(JsonValue::as_str) {
-                if hint.is_empty() || tok.len() > 20 {
+            if let Some(ci) = map.get("continuationItemRenderer") {
+                if let Some(tok) = ci.path(&["continuationEndpoint", "continuationCommand", "token"]).and_then(JsonValue::as_str) {
                     return Some(tok.to_string());
                 }
             }
-            for (k, v) in map {
-                if k == "commentsEntryPointHeaderRenderer" || k == "itemSectionRenderer" || k == "continuationItemRenderer" || k == "engagementPanels" {
-                    if let Some(t) = find_continuation_for(v, "") { return Some(t); }
+            if let Some(tok) = node.path(&["continuationCommand", "token"]).and_then(JsonValue::as_str) {
+                return Some(tok.to_string());
+            }
+            for v in map.values() {
+                if let Some(t) = find_continuation_token(v) { return Some(t); }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for i in arr {
+                if let Some(t) = find_continuation_token(i) { return Some(t); }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn find_continuation_for(node: &JsonValue, hint: &str) -> Option<String> {
+    match node {
+        JsonValue::Object(map) => {
+            if hint == "comment" {
+                if let Some(panel) = map.get("engagementPanelSectionListRenderer") {
+                    if panel.get("panelIdentifier").and_then(JsonValue::as_str) == Some("engagement-panel-comments-section") {
+                        return find_continuation_token(panel);
+                    }
+                    return None;
                 }
-                if hint.is_empty() {
-                    if let Some(t) = find_continuation_for(v, "") { return Some(t); }
+                if let Some(ep) = map.get("engagementPanels") {
+                    return find_continuation_for(ep, hint);
                 }
+            } else if let Some(tok) = node.path(&["continuationCommand", "token"]).and_then(JsonValue::as_str) {
+                return Some(tok.to_string());
+            }
+            for v in map.values() {
+                if let Some(t) = find_continuation_for(v, hint) { return Some(t); }
             }
             None
         }
