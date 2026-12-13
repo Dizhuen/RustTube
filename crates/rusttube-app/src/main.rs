@@ -9,7 +9,7 @@
 use rusttube_core::config::{AppConfig, SponsorAction};
 use rusttube_core::http::{CurlHttpClient, HttpClient, HttpRequest, MockHttpClient};
 use rusttube_core::i18n::Language;
-use rusttube_core::jpeg::{decode_jpeg_rgba, RgbaImage};
+use rusttube_core::jpeg::{decode_image_rgba, RgbaImage};
 use rusttube_core::models::{
     AuthTokens, CategoryChip, ChannelPage, CommentItem, DeviceCodePrompt, FeedPage,
     LiveChatMessage, LoopMode, NavSection, PlaybackInfo, Playlist, SearchFilter, Shelf, VideoItem,
@@ -61,7 +61,8 @@ pub(crate) enum AsyncMsg {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let cfg_path = PathBuf::from("rusttube_config.json");
+    let data_dir = AppConfig::persistent_dir();
+    let cfg_path = PathBuf::from(&data_dir).join("rusttube_config.json");
     let mut cfg = AppConfig::load_or_default(&cfg_path);
     if args.iter().any(|a| a == "--self-test") {
         run_self_test(&cfg);
@@ -76,7 +77,7 @@ fn main() {
         return;
     }
 
-    let mut store = UserStore::load(".");
+    let mut store = UserStore::load(&data_dir);
     let http: Arc<dyn HttpClient> = match CurlHttpClient::try_load() {
         Ok(c) => Arc::new(c),
         Err(_) => Arc::new(MockHttpClient::new()),
@@ -102,6 +103,7 @@ fn main() {
         }
     };
     let mut gles = Gles2Renderer::try_init().ok();
+    if let Some(ref mut gl) = gles { gl.set_vram_limit_mb(cfg.texture_cache_mb); }
 
     let mut nav = NavigationState::with_splash();
     let splash_start = Instant::now();
@@ -128,6 +130,7 @@ fn main() {
     let mut active_video_item: Option<VideoItem> = None;
     let mut active_video_id = String::new();
     let mut watch_queue: Vec<VideoItem> = Vec::new();
+    let mut watch_queue_idx: usize = 0;
     let mut player = PlayerController::new(Box::new(NdlMediaBackend::new(http.clone())));
     let mut dl = DrawList::default();
 
@@ -157,12 +160,17 @@ fn main() {
     let mut sb_segments: Vec<SponsorSegment> = Vec::new();
     #[cfg(feature = "sponsorblock")]
     let mut last_sb_skip_from: Option<f64> = None;
+    #[cfg(feature = "sponsorblock")]
+    let mut sb_prompt_seg: Option<SponsorSegment> = None;
+    #[cfg(feature = "sponsorblock")]
+    let mut sb_muted_active = false;
 
     let mut sb_toast: Option<(String, Instant)> = None;
     let mut subtitles_data: Option<SubtitleTrackData> = None;
     let mut subtitles_enabled = cfg.subtitles.enabled_by_default;
     let mut last_osd_activity = Instant::now();
     let mut device_code_prompt: Option<DeviceCodePrompt> = None;
+    let mut screensaver_disabled = false;
 
     'main_loop: loop {
         while let Ok(msg) = msg_rx.try_recv() {
@@ -226,9 +234,8 @@ fn main() {
                     if vid == active_video_id {
                         match res {
                             Ok(info) => {
-                                if !info.related_videos.is_empty() {
-                                    watch_queue = info.related_videos.clone();
-                                }
+                                enqueue_video_items(&info.related_videos, &mut queued_thumbs, &http, &thumb_tx);
+                                if watch_queue.is_empty() { watch_queue = info.related_videos.clone(); watch_queue_idx = 0; }
                                 if let Some((idx, track)) =
                                     pick_subtitle_track(&info, &cfg.subtitles.preferred_language)
                                 {
@@ -286,7 +293,9 @@ fn main() {
                 }
                 AsyncMsg::PlaylistLoaded(res) => match res {
                     Ok(pl) if !pl.items.is_empty() => {
+                        enqueue_video_items(&pl.items, &mut queued_thumbs, &http, &thumb_tx);
                         watch_queue = pl.items.clone();
+                        watch_queue_idx = 0;
                         active_playlist = Some(pl);
                         playlist_idx = 0;
                         nav.push_screen(ActiveScreen::PlaylistMix);
@@ -297,6 +306,7 @@ fn main() {
                 },
                 AsyncMsg::ChannelLoaded(res) => match res {
                     Ok(ch) => {
+                        for sh in &ch.shelves { enqueue_video_items(&sh.items, &mut queued_thumbs, &http, &thumb_tx); }
                         active_channel = Some(ch);
                         channel_tab = 0;
                         nav.push_screen(ActiveScreen::Channel);
@@ -334,11 +344,12 @@ fn main() {
                         std::thread::spawn(move || {
                             for _ in 0..36 {
                                 std::thread::sleep(Duration::from_secs(interval));
-                                if let Ok(Some(tokens)) = it.poll_device_token(
+                                if let Ok(Some(mut tokens)) = it.poll_device_token(
                                     TV_OAUTH_CLIENT_ID,
                                     TV_OAUTH_CLIENT_SECRET,
                                     &code,
                                 ) {
+                                    tokens.account_name = it.fetch_account_name();
                                     let _ = tx.send(AsyncMsg::AuthCompleted(tokens));
                                     break;
                                 }
@@ -396,13 +407,22 @@ fn main() {
         }
 
         while let Some(ev) = window.poll_event() {
-            match ev {
+            let key = match ev {
                 PlatformEvent::Quit => {
                     save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                     let _ = player.stop();
                     break 'main_loop;
                 }
-                PlatformEvent::Key(key) => {
+                PlatformEvent::Background => {
+                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                    let _ = player.pause();
+                    continue;
+                }
+                PlatformEvent::Foreground => { continue; }
+                PlatformEvent::Wheel { dy } => { if dy > 0 { RemoteKey::Up } else { RemoteKey::Down } }
+                PlatformEvent::PointerClick { .. } => RemoteKey::Select,
+                PlatformEvent::Key(k) => k,
+            };
                     last_osd_activity = Instant::now();
 
                     if nav.screen == ActiveScreen::ShortsPlayer {
@@ -449,6 +469,7 @@ fn main() {
                             }
                             RemoteKey::Back | RemoteKey::Stop => {
                                 let _ = player.stop();
+                                let _ = player.set_video_area(0, 0, 1920, 1080);
                                 active_watch = None;
                                 active_video_id.clear();
                                 nav.pop_screen();
@@ -802,6 +823,7 @@ fn main() {
                                         }
                                         shorts_idx = shorts_items.iter().position(|x| x.video_id == item.video_id).unwrap_or(0);
                                         nav.push_screen(ActiveScreen::ShortsPlayer);
+                                        let _ = player.set_video_area(656, 0, 608, 1080);
                                         start_video_watch(
                                             &item, false, &mut nav, &mut active_video_id,
                                             &mut active_video_item, &mut active_watch, &mut player,
@@ -923,8 +945,6 @@ fn main() {
                             }
                         }
                     }
-                }
-            }
         }
 
         #[cfg(feature = "sponsorblock")]
