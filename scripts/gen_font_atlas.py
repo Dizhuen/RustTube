@@ -10,7 +10,7 @@ def find_font(name):
     raise FileNotFoundError(f"Font not found: {name}")
 
 REG_PATH = find_font("Roboto-Regular.ttf")
-BOLD_PATH = find_font("Roboto-Bold.ttf")
+BOLD_PATH = "assets/fonts/youtube_sans_bold.ttf" if os.path.exists("assets/fonts/youtube_sans_bold.ttf") else find_font("Roboto-Bold.ttf")
 
 CHARS = (
     [chr(c) for c in range(32, 127)]
