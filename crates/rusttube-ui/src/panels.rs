@@ -113,15 +113,22 @@ pub fn draw_player_panel(
             }
         }
         PlayerPanel::Captions => {
-            draw_panel_row(dl, px + 28.0, start_y, pw - 56.0, "Выключить субтитры", pd.active_caption_idx.is_none(), pd.selected_idx == 0);
-            for (i, track) in info.captions.iter().take(10).enumerate() {
-                let idx = i + 1;
+            let track_n = info.captions.len().min(6);
+            let mut rows: Vec<(String, bool)> = Vec::with_capacity(track_n + 7);
+            rows.push(("Выключить субтитры".into(), pd.active_caption_idx.is_none()));
+            for (i, track) in info.captions.iter().take(6).enumerate() {
                 let suffix = if track.is_auto_generated { " (авто)" } else { "" };
-                let label = format!("{} [{}]{}", track.name, track.language_code.to_uppercase(), suffix);
-                draw_panel_row(dl, px + 28.0, start_y + idx as f32 * row_h, pw - 56.0, &label, pd.active_caption_idx == Some(i), pd.selected_idx == idx);
+                rows.push((format!("{} [{}]{}", track.name, track.language_code.to_uppercase(), suffix), pd.active_caption_idx == Some(i)));
             }
-            if info.captions.is_empty() {
-                dl.text(px + 36.0, start_y + 92.0, 20.0, TEXT_SECONDARY, false, "У этого видео нет дорожек субтитров.");
+            rows.push((format!("Размер шрифта: {}%", (cfg.subtitles.font_scale * 100.0).round() as i32), false));
+            rows.push((format!("Цвет текста: {}", cfg.subtitles.text_color_name()), false));
+            rows.push((format!("Прозрачность текста: {}%", (cfg.subtitles.text_opacity * 100.0).round() as i32), false));
+            rows.push((format!("Цвет фона: {}", cfg.subtitles.bg_color_name()), false));
+            rows.push((format!("Прозрачность фона: {}%", (cfg.subtitles.bg_opacity * 100.0).round() as i32), false));
+            rows.push((format!("Стиль краёв: {}", cfg.subtitles.edge_style_name()), false));
+            let scroll = pd.selected_idx.saturating_sub(9);
+            for (vis, (idx, (label, active))) in rows.iter().enumerate().skip(scroll).take(11).enumerate() {
+                draw_panel_row(dl, px + 28.0, start_y + vis as f32 * row_h, pw - 56.0, label, *active, pd.selected_idx == idx);
             }
         }
         PlayerPanel::AudioTrack => {
