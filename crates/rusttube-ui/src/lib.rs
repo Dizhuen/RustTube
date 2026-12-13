@@ -56,7 +56,7 @@ pub mod navigation {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum RemoteKey {
         Up, Down, Left, Right, Select, Back, PlayPause, Play, Pause, Stop,
-        Rewind, FastForward, Red, Green, Yellow, Blue, ChannelUp, ChannelDown,
+        Rewind, FastForward, Red, Green, Yellow, Blue, ChannelUp, ChannelDown, Digit(u8), Info, Menu,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +92,7 @@ pub mod navigation {
         pub shelf_scroll_y: usize,
         pub card_scroll_x: usize,
         pub search_cyrillic: bool,
+        pub search_layout: u8,
         pub splash_progress: f32,
         pub history: Vec<ActiveScreen>,
     }
@@ -107,6 +108,7 @@ pub mod navigation {
                 shelf_scroll_y: 0,
                 card_scroll_x: 0,
                 search_cyrillic: true,
+                search_layout: 0,
                 splash_progress: 1.0,
                 history: Vec::new(),
             }
@@ -356,6 +358,7 @@ pub mod screens {
         pub active_subtitle_lines: &'a [&'a str],
         pub sponsor_segments: &'a [SponsorSegment],
         pub sponsor_toast: Option<&'a str>,
+        pub sponsor_prompt: Option<&'a str>,
         pub show_osd: bool,
     }
 
@@ -679,12 +682,22 @@ pub mod screens {
             &["V", "W", "X", "Y", "Z", "-", "'", "OK"],
         ];
         let rows_ru: [&[&str]; 4] = [
-            &["А", "Б", "В", "Г", "Д", "Е", "Ж", "BS"],
-            &["З", "И", "Й", "К", "Л", "М", "Н", "О"],
-            &["П", "Р", "С", "Т", "У", "Ф", "Х", "EN"],
-            &["Ц", "Ч", "Ш", "Щ", "Ы", "Э", "Ю", "Я"],
+            &["А", "Б", "В", "Г", "Д", "Е", "Ё", "BS"],
+            &["Ж", "З", "И", "Й", "К", "Л", "М", "123"],
+            &["Н", "О", "П", "Р", "С", "Т", "У", "EN"],
+            &["Ф", "Х", "Ц", "Ч", "Ш", "Щ", "Ь", "OK"],
         ];
-        let rows = if nav.search_cyrillic { rows_ru } else { rows_en };
+        let rows_num: [&[&str]; 4] = [
+            &["1", "2", "3", "4", "5", "6", "7", "BS"],
+            &["8", "9", "0", "Ъ", "Ы", "Э", "Ю", "Я"],
+            &["-", "_", ".", ",", "?", "!", ":", "RU"],
+            &["#", "@", "&", "+", "/", "(", ")", "OK"],
+        ];
+        let rows = match nav.search_layout {
+            1 => rows_en,
+            2 => rows_num,
+            _ => if nav.search_cyrillic { rows_ru } else { rows_en },
+        };
 
         let kx0 = left;
         let ky0 = 156.0;
@@ -744,12 +757,19 @@ pub mod screens {
         let rx = left + 706.0;
         dl.text(rx, 156.0, 26.0, TEXT_PRIMARY, true, "Результаты поиска");
         if let Some(shelf) = feed.shelves.first() {
-            for (i, item) in shelf.items.iter().take(4).enumerate() {
-                let col_i = i % 2;
-                let row_i = i / 2;
+            let focused_row = match nav.focus {
+                FocusZone::SearchResult { index } => index / 2,
+                _ => 0,
+            };
+            let scroll_row = focused_row.saturating_sub(1);
+            let skip_items = scroll_row * 2;
+            for (vis_i, item) in shelf.items.iter().skip(skip_items).take(4).enumerate() {
+                let abs_i = skip_items + vis_i;
+                let col_i = vis_i % 2;
+                let row_i = vis_i / 2;
                 let cx = rx + (col_i as f32) * 518.0;
                 let cy = 204.0 + (row_i as f32) * 412.0;
-                let focused = matches!(nav.focus, FocusZone::SearchResult { index } if index == i);
+                let focused = matches!(nav.focus, FocusZone::SearchResult { index } if index == abs_i);
                 draw_video_card(dl, item, cx, cy, focused, "ЭФИР", "Джем");
             }
         }
@@ -771,12 +791,20 @@ pub mod screens {
         }
 
         if w.subtitles_enabled && !w.active_subtitle_lines.is_empty() {
-            let line = w.active_subtitle_lines.join(" ");
-            let tw = measure_text(&line, 30.0, true);
-            let bw = (tw + 48.0).min(1440.0);
+            let fs = (30.0 * cfg.subtitles.font_scale).clamp(22.0, 52.0);
+            let alpha = (cfg.subtitles.bg_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let base_y = if w.show_osd { 690.0 } else { 900.0 };
+            let lines: Vec<&str> = w.active_subtitle_lines.iter().copied().take(3).collect();
+            let line_h = fs + 14.0;
+            let total_h = lines.len() as f32 * line_h + 16.0;
+            let max_tw = lines.iter().map(|l| measure_text(l, fs, true)).fold(0.0f32, f32::max);
+            let bw = (max_tw + 48.0).min(1560.0);
             let bx = (LOGICAL_WIDTH - bw) * 0.5;
-            dl.rounded_rect(bx, 728.0, bw, 58.0, 10.0, [0, 0, 0, 200], None);
-            dl.text_clipped(bx + 24.0, 742.0, 30.0, TEXT_PRIMARY, true, line, bw - 48.0);
+            let by = base_y - total_h;
+            dl.rounded_rect(bx, by, bw, total_h, 10.0, [0, 0, 0, alpha], None);
+            for (i, line) in lines.iter().enumerate() {
+                dl.text_clipped(bx + 24.0, by + 10.0 + i as f32 * line_h, fs, TEXT_PRIMARY, true, *line, bw - 48.0);
+            }
         }
 
         if let Some(toast) = w.sponsor_toast {
@@ -786,6 +814,9 @@ pub mod screens {
             dl.rounded_rect(bx, 48.0, bw, 60.0, 14.0, BG_TOAST, Some((2.0, [0x00, 0xD4, 0x00, 0xFF])));
             dl.icon(IconKind::Shield, bx + 34.0, 78.0, 26.0, [0x00, 0xD4, 0x00, 0xFF]);
             dl.text(bx + 60.0, 66.0, 20.0, TEXT_PRIMARY, true, toast);
+        }
+        if let Some(prompt) = w.sponsor_prompt {
+            crate::panels::draw_sponsor_prompt(dl, prompt);
         }
 
         if !w.show_osd { return; }
@@ -905,22 +936,32 @@ pub mod screens {
             "Выключены (нажмите OK для включения)".into()
         };
         let lang_desc = format!("{} ({})", if cfg.language.code() == "ru" { "Русский" } else { "English" }, cfg.region_code);
-        let about_desc = format!("RustTube v0.4.0 • {}", if extra.backend_name.is_empty() { "NDL DirectMedia v1" } else { extra.backend_name });
+        let about_desc = format!("RustTube v0.5.0 • {} • Кэш {} МБ", if extra.backend_name.is_empty() { "NDL DirectMedia v1" } else { extra.backend_name }, cfg.texture_cache_mb);
         let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {}", a)).unwrap_or_else(|| "Нажмите OK для входа через youtube.com/activate".into());
 
-        let items: [(&str, &str); 7] = [
+        let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
+
+        let items: [(&str, &str); 9] = [
             ("Аккаунт YouTube", &acc_desc),
             ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен (нажмите OK)" }),
             ("Блокировка рекламы", "Включена постоянно (нулевое внедрение рекламы)"),
             ("Качество видео", &qual_desc),
             ("Субтитры", &sub_desc),
             ("Язык и регион", &lang_desc),
-            ("О приложении", &about_desc),
+            ("Автовоспроизведение", autoplay_desc),
+            ("История и кэш", "Нажмите OK для очистки локальной истории просмотра"),
+            ("О приложении / Выход", &about_desc),
         ];
 
-        for (i, &(title, desc)) in items.iter().enumerate() {
-            let focused = matches!(nav.focus, FocusZone::SettingsList { index } if index == i);
-            let y = 148.0 + (i as f32) * 108.0;
+        let focused_idx = match nav.focus {
+            FocusZone::SettingsList { index } => index,
+            _ => 0,
+        };
+        let scroll_off = focused_idx.saturating_sub(6);
+        for (vis_i, &(title, desc)) in items.iter().skip(scroll_off).take(7).enumerate() {
+            let i = scroll_off + vis_i;
+            let focused = focused_idx == i && matches!(nav.focus, FocusZone::SettingsList { .. });
+            let y = 148.0 + (vis_i as f32) * 108.0;
             let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
             let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
             let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
