@@ -1,12 +1,14 @@
 //! Pluggable HTTP client abstraction + dynamic `libcurl.so.4` FFI backend with
-//! connection pooling (keep-alive) and TLS certificate verification (Mozilla CA bundle).
+//! connection pooling (keep-alive), low-speed stall detection, and TLS certificate verification (Mozilla CA bundle).
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
+
+static CURL_GLOBAL_INIT_ONCE: Once = Once::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod { Get, Post }
@@ -171,7 +173,9 @@ impl CurlHttpClient {
                 }};
             }
             let global_init = load_sym!("curl_global_init", unsafe extern "C" fn(c_long) -> c_int);
-            let _ = global_init(3); // CURL_GLOBAL_ALL
+            CURL_GLOBAL_INIT_ONCE.call_once(|| {
+                let _ = global_init(3); // CURL_GLOBAL_ALL
+            });
             let reset_sym = CString::new("curl_easy_reset").unwrap();
             let reset_ptr = dlsym(handle, reset_sym.as_ptr());
             let easy_reset = if reset_ptr.is_null() {
@@ -212,7 +216,7 @@ impl CurlHttpClient {
     fn release_handle(&self, h: *mut c_void) {
         if self.easy_reset.is_some() {
             if let Ok(mut guard) = self.pool.lock() {
-                if guard.len() < 6 {
+                if guard.len() < 12 {
                     guard.push(PooledHandle(h));
                     return;
                 }
@@ -247,10 +251,13 @@ impl HttpClient for CurlHttpClient {
                 (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void);  // CURLOPT_USERAGENT
             }
             (self.easy_setopt_long)(curl, 52, 1);                                  // CURLOPT_FOLLOWLOCATION
+            (self.easy_setopt_long)(curl, 68, 10);                                 // CURLOPT_MAXREDIRS
             let c_enc = CString::new("").unwrap();
             (self.easy_setopt_ptr)(curl, 10102, c_enc.as_ptr() as *const c_void);  // CURLOPT_ACCEPT_ENCODING
             (self.easy_setopt_long)(curl, 99, 1);                                  // CURLOPT_NOSIGNAL
             (self.easy_setopt_long)(curl, 213, 1);                                 // CURLOPT_TCP_KEEPALIVE
+            (self.easy_setopt_long)(curl, 19, 8_192);                              // CURLOPT_LOW_SPEED_LIMIT (8 KB/s)
+            (self.easy_setopt_long)(curl, 20, 6);                                  // CURLOPT_LOW_SPEED_TIME (6 s)
             if let Some(ref ca) = self.ca_bundle {
                 (self.easy_setopt_ptr)(curl, 10065, ca.as_ptr() as *const c_void); // CURLOPT_CAINFO
                 (self.easy_setopt_long)(curl, 64, 1);                              // CURLOPT_SSL_VERIFYPEER
