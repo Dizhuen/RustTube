@@ -61,7 +61,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Quality => QUALITIES.len(),
         PlayerPanel::Speed => SPEEDS.len(),
         PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(10)).unwrap_or(0),
-        PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(8).max(1)).unwrap_or(1),
+        PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(10).max(1)).unwrap_or(1),
         PlayerPanel::Chapters => info.map(|i| i.chapters.len().min(12).max(1)).unwrap_or(1),
         PlayerPanel::Comments => comments_len.min(12).max(1),
         PlayerPanel::SponsorBlock => SB_CATS.len(),
@@ -416,4 +416,30 @@ pub(crate) fn enqueue_thumbnails(
         }
     }
     enqueue_video_items(&items, queued, http, tx);
+}
+
+
+pub(crate) fn enqueue_image_url(
+    key: String,
+    url: String,
+    max_w: u32,
+    max_h: u32,
+    queued: &mut HashSet<String>,
+    http: &Arc<dyn HttpClient>,
+    tx: &mpsc::Sender<(String, RgbaImage)>,
+) {
+    if url.is_empty() || !queued.insert(key.clone()) {
+        return;
+    }
+    let http = http.clone();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        if let Ok(resp) = http.execute(&HttpRequest::get(&url)) {
+            if resp.status == 200 {
+                if let Some(img) = decode_image_rgba(&resp.body, max_w, max_h) {
+                    let _ = tx.send((key, img));
+                }
+            }
+        }
+    });
 }
