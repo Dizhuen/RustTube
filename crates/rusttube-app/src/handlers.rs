@@ -65,6 +65,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Chapters => info.map(|i| i.chapters.len().min(12).max(1)).unwrap_or(1),
         PlayerPanel::Comments => comments_len.min(12).max(1),
         PlayerPanel::SponsorBlock => SB_CATS.len(),
+        PlayerPanel::Description => 12,
         _ => 1,
     }
 }
@@ -92,7 +93,7 @@ pub(crate) fn apply_panel_selection(
                 let _ = cfg.save(cfg_path);
                 if let Some(pb) = info {
                     let pos = player.position_secs();
-                    let _ = player.open_playback(pb.clone(), h);
+                    let _ = player.open_playback_with_audio(pb.clone(), h, Some(*active_audio_idx));
                     if pos > 1.0 { let _ = player.seek_absolute(pos); }
                 }
                 let lbl = if h == 0 { "Авто".into() } else { format!("{}p", h) };
@@ -119,7 +120,16 @@ pub(crate) fn apply_panel_selection(
         }
         PlayerPanel::AudioTrack => {
             *active_audio_idx = idx;
-            *toast = Some((format!("Аудиодорожка #{}", idx + 1), Instant::now()));
+            if let Some(pb) = info {
+                let pos = player.position_secs();
+                let _ = player.open_playback_with_audio(pb.clone(), cfg.max_video_height, Some(idx));
+                if pos > 1.0 { let _ = player.seek_absolute(pos); }
+            }
+            let lang = info
+                .and_then(|i| i.audio_streams.get(idx))
+                .and_then(|a| a.language.as_deref())
+                .unwrap_or("оригинал");
+            *toast = Some((format!("Аудиодорожка #{}: {}", idx + 1, lang), Instant::now()));
         }
         PlayerPanel::Chapters => {
             if let Some(ch) = info.and_then(|i| i.chapters.get(idx)) {
@@ -130,13 +140,9 @@ pub(crate) fn apply_panel_selection(
         PlayerPanel::SponsorBlock => {
             if let Some(&(cat, label)) = SB_CATS.get(idx) {
                 let cur = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(SponsorAction::Off);
-                let next = match cur {
-                    SponsorAction::AutoSkip => SponsorAction::Off,
-                    _ => SponsorAction::AutoSkip,
-                };
+                let next = cur.next();
                 cfg.sponsorblock.categories.insert(cat.to_string(), next);
-                let status = if next == SponsorAction::AutoSkip { "автопропуск" } else { "выкл." };
-                *toast = Some((format!("SponsorBlock: {} — {}", label, status), Instant::now()));
+                *toast = Some((format!("SponsorBlock: {} — {}", label, next.label_ru()), Instant::now()));
                 let _ = cfg.save(cfg_path);
             }
         }
@@ -332,23 +338,34 @@ pub(crate) fn handle_keyboard_select(
         &["V", "W", "X", "Y", "Z", "-", "'", "OK"],
     ];
     let rows_ru: [&[&str]; 4] = [
-        &["А", "Б", "В", "Г", "Д", "Е", "Ж", "BS"],
-        &["З", "И", "Й", "К", "Л", "М", "Н", "О"],
-        &["П", "Р", "С", "Т", "У", "Ф", "Х", "EN"],
-        &["Ц", "Ч", "Ш", "Щ", "Ы", "Э", "Ю", "Я"],
+        &["А", "Б", "В", "Г", "Д", "Е", "Ё", "BS"],
+        &["Ж", "З", "И", "Й", "К", "Л", "М", "123"],
+        &["Н", "О", "П", "Р", "С", "Т", "У", "EN"],
+        &["Ф", "Х", "Ц", "Ч", "Ш", "Щ", "Ь", "OK"],
     ];
-    let key = if nav.search_cyrillic { rows_ru[row][col] } else { rows_en[row][col] };
+    let rows_num: [&[&str]; 4] = [
+        &["1", "2", "3", "4", "5", "6", "7", "BS"],
+        &["8", "9", "0", "Ъ", "Ы", "Э", "Ю", "Я"],
+        &["-", "_", ".", ",", "?", "!", ":", "RU"],
+        &["#", "@", "&", "+", "/", "(", ")", "OK"],
+    ];
+    let rows = match nav.search_layout {
+        1 => rows_en,
+        2 => rows_num,
+        _ => if nav.search_cyrillic { rows_ru } else { rows_en },
+    };
+    let key = rows[row][col];
     match key {
         "BS" => { query.pop(); }
-        "RU" => nav.search_cyrillic = true,
-        "EN" => nav.search_cyrillic = false,
+        "RU" => { nav.search_cyrillic = true; nav.search_layout = 0; }
+        "EN" => { nav.search_cyrillic = false; nav.search_layout = 1; }
+        "123" => { nav.search_layout = 2; }
         "OK" => {
             if !query.trim().is_empty() {
                 store.record_search(query);
                 spawn_search(innertube, query.trim().to_string(), filter, tx);
             }
         }
-        "123" => {}
         ch => query.push_str(&ch.to_lowercase()),
     }
     if !query.trim().is_empty() {
@@ -356,18 +373,16 @@ pub(crate) fn handle_keyboard_select(
     }
 }
 
-pub(crate) fn enqueue_thumbnails(
-    feed: &FeedPage,
+pub(crate) fn enqueue_video_items(
+    items: &[VideoItem],
     queued: &mut HashSet<String>,
     http: &Arc<dyn HttpClient>,
     tx: &mpsc::Sender<(String, RgbaImage)>,
 ) {
     let mut to_fetch = Vec::new();
-    for shelf in feed.shelves.iter().take(4) {
-        for item in shelf.items.iter().take(8) {
-            if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
-                to_fetch.push((item.video_id.clone(), item.thumbnail_url.clone()));
-            }
+    for item in items {
+        if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
+            to_fetch.push((item.video_id.clone(), item.thumbnail_url.clone()));
         }
     }
     if to_fetch.is_empty() {
@@ -379,11 +394,26 @@ pub(crate) fn enqueue_thumbnails(
         for (vid, url) in to_fetch {
             if let Ok(resp) = http.execute(&HttpRequest::get(&url)) {
                 if resp.status == 200 {
-                    if let Some(img) = decode_jpeg_rgba(&resp.body) {
+                    if let Some(img) = decode_image_rgba(&resp.body, 496, 279) {
                         let _ = tx.send((vid, img));
                     }
                 }
             }
         }
     });
+}
+
+pub(crate) fn enqueue_thumbnails(
+    feed: &FeedPage,
+    queued: &mut HashSet<String>,
+    http: &Arc<dyn HttpClient>,
+    tx: &mpsc::Sender<(String, RgbaImage)>,
+) {
+    let mut items = Vec::new();
+    for shelf in &feed.shelves {
+        for item in &shelf.items {
+            items.push(item.clone());
+        }
+    }
+    enqueue_video_items(&items, queued, http, tx);
 }
