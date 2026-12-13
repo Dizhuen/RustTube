@@ -1,20 +1,21 @@
 {
   "id": "com.rusttube.app",
-  "version": "0.3.0",
-  "vendor": "Dizhuen",
+  "version": "0.4.0",
+  "vendor": "RustTube",
   "type": "native",
   "main": "rusttube",
   "title": "RustTube",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
   "splashBackground": "splash.png",
+  "iconColor": "#0F0F0F",
   "bgColor": "#0F0F0F",
-  "iconColor": "#FF0000",
   "resolution": "1920x1080",
-  "transparent": true,
-  "nativeLifeCycleInterfaceVersion": 1,
-  "supportQuickStart": false,
-  "handlesRelaunch": true,
-  "disableBackHistoryAPI": true,
-  "requiredMemory": 128
+  "supportGIP": false,
+  "requiredPermissions": [
+    "time.query",
+    "activity.operation",
+    "media.operation",
+    "audio.operation"
+  ]
 }
