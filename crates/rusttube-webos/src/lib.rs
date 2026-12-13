@@ -141,6 +141,8 @@ pub struct Gles2Renderer {
     font_tex: c_uint,
     icon_tex: c_uint,
     thumb_textures: ByteBoundedLru<String, c_uint>,
+    text_pos_buf: Vec<f32>,
+    text_uv_buf: Vec<f32>,
 
     gl_viewport: unsafe extern "C" fn(c_int, c_int, c_int, c_int),
     gl_clear_color: unsafe extern "C" fn(c_float, c_float, c_float, c_float),
@@ -333,15 +335,6 @@ impl Gles2Renderer {
             gl_tex_param_i(0x0DE1, 0x2803, 0x812F);
             let font_alpha = decode_atlas_alpha();
             gl_tex_image_2d(0x0DE1, 0, 0x1906, ATLAS_W as c_int, ATLAS_H as c_int, 0, 0x1906, 0x1401, font_alpha.as_ptr() as *const c_void);
-        let gl_gen_mip = {
-            let cs = CString::new("glGenerateMipmap").unwrap();
-            let p = dlsym(handle, cs.as_ptr());
-            if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_uint)>(p)) }
-        };
-        if let Some(gm) = gl_gen_mip {
-            gm(0x0DE1);
-            gl_tex_param_i(0x0DE1, 0x2801, 0x2703);
-        }
 
             // Upload SVG-rasterized Icon Sprite Atlas (RGBA)
             let mut icon_tex: c_uint = 0;
@@ -377,6 +370,8 @@ impl Gles2Renderer {
                 font_tex,
                 icon_tex,
                 thumb_textures: ByteBoundedLru::new(48 * 1024 * 1024),
+                text_pos_buf: Vec::with_capacity(512),
+                text_uv_buf: Vec::with_capacity(512),
                 gl_viewport: sym!("glViewport", unsafe extern "C" fn(c_int, c_int, c_int, c_int)),
                 gl_clear_color: sym!("glClearColor", unsafe extern "C" fn(c_float, c_float, c_float, c_float)),
                 gl_clear: sym!("glClear", unsafe extern "C" fn(c_uint)),
@@ -476,9 +471,12 @@ impl Gles2Renderer {
                         }
                     }
                     DrawCmd::Text { x, y, size, color, bold, text, max_width } => {
+                        if self.tex_pos < 0 || self.tex_uv < 0 || text.is_empty() { continue; }
                         let scale = *size / BAKED_SIZE;
                         let mut pen_x = *x;
                         let limit = max_width.map(|mw| *x + mw).unwrap_or(LOGICAL_WIDTH);
+                        self.text_pos_buf.clear();
+                        self.text_uv_buf.clear();
                         for ch in text.chars() {
                             let g = match find_glyph(ch, *bold) {
                                 Some(g) => g,
@@ -491,13 +489,36 @@ impl Gles2Renderer {
                                 let gy = *y + g.yoff as f32 * scale;
                                 let gw = g.w as f32 * scale;
                                 let gh = g.h as f32 * scale;
+                                let x0 = (gx / LOGICAL_WIDTH) * 2.0 - 1.0;
+                                let x1 = ((gx + gw) / LOGICAL_WIDTH) * 2.0 - 1.0;
+                                let y0 = 1.0 - (gy / LOGICAL_HEIGHT) * 2.0;
+                                let y1 = 1.0 - ((gy + gh) / LOGICAL_HEIGHT) * 2.0;
                                 let u0 = g.x as f32 / ATLAS_W as f32;
                                 let v0 = g.y as f32 / ATLAS_H as f32;
                                 let u1 = (g.x + g.w) as f32 / ATLAS_W as f32;
                                 let v1 = (g.y + g.h) as f32 / ATLAS_H as f32;
-                                self.draw_tex_quad(self.font_tex, gx, gy, gw, gh, u0, v0, u1, v1, *color, 1, 0.0);
+                                self.text_pos_buf.extend_from_slice(&[x0, y0, x1, y0, x0, y1, x1, y0, x1, y1, x0, y1]);
+                                self.text_uv_buf.extend_from_slice(&[u0, v0, u1, v0, u0, v1, u1, v0, u1, v1, u0, v1]);
                             }
                             pen_x += adv;
+                        }
+                        if !self.text_pos_buf.is_empty() {
+                            let verts = (self.text_pos_buf.len() / 2) as c_int;
+                            (self.gl_use_program)(self.tex_prog);
+                            (self.gl_bind_texture)(0x0DE1, self.font_tex);
+                            (self.gl_uniform1i)(self.tex_u_tex, 0);
+                            (self.gl_uniform4f)(self.tex_u_tint, color[0] as f32 / 255.0, color[1] as f32 / 255.0, color[2] as f32 / 255.0, color[3] as f32 / 255.0);
+                            (self.gl_uniform1i)(self.tex_u_mode, 1);
+                            (self.gl_uniform2f)(self.tex_u_size, 0.0, 0.0);
+                            (self.gl_uniform1f)(self.tex_u_radius, 0.0);
+                            (self.gl_uniform4f)(self.tex_u_box_uv, 0.0, 0.0, 1.0, 1.0);
+                            (self.gl_enable_vattr)(self.tex_pos as c_uint);
+                            (self.gl_enable_vattr)(self.tex_uv as c_uint);
+                            (self.gl_vattr_ptr)(self.tex_pos as c_uint, 2, 0x1406, 0, 0, self.text_pos_buf.as_ptr() as *const c_void);
+                            (self.gl_vattr_ptr)(self.tex_uv as c_uint, 2, 0x1406, 0, 0, self.text_uv_buf.as_ptr() as *const c_void);
+                            (self.gl_draw_arrays)(0x0004, 0, verts);
+                            (self.gl_disable_vattr)(self.tex_pos as c_uint);
+                            (self.gl_disable_vattr)(self.tex_uv as c_uint);
                         }
                     }
                 }
