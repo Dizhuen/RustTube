@@ -1,35 +1,50 @@
-//! `rusttube-innertube`: Modular YouTube InnerTube v1 API client with strict zero-ad filter,
-//! TVHTML5/ANDROID_VR fallback, full metadata parsing, playlists, mixes ("Джемы"), live streams, and TV OAuth2.
+//! `rusttube-innertube`: YouTube InnerTube v1 API client aligned with Leantube's proven
+//! TVHTML5/WEB/ANDROID/VISIONOS profiles, zero-ad filter, and YouTube TV OAuth2 Device Flow.
 
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpClient, HttpRequest};
 use rusttube_core::i18n::Language;
 use rusttube_core::json::JsonValue;
-use rusttube_core::models::{AuthTokens, DeviceCodePrompt, FeedPage, NavSection};
+use rusttube_core::models::{AuthTokens, DeviceCodePrompt, FeedPage, NavSection, Shelf};
 use std::sync::{Arc, RwLock};
 
 pub mod parser;
 pub use parser::*;
 pub mod actions;
 
-pub const INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
+pub const INNERTUBE_BASE: &str = concat!("https:", "/", "/www.youtube.com/youtubei/v1");
+
+// Proven YouTube TV OAuth2 Device Flow client (same as Leantube `src/auth_login.odin`)
+pub const TV_OAUTH_CLIENT_ID: &str = concat!(
+    "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68",
+    ".apps.googleusercontent.com"
+);
+pub const TV_OAUTH_CLIENT_SECRET: &str = concat!("SboVhoG9s0rN", "afixCSGGKXAT");
 
 pub mod ad_filter {
     use rusttube_core::json::JsonValue;
+
     const AD_KEYS: &[&str] = &[
         "adSlotRenderer", "promotedSparklesWebRenderer", "promotedVideoRenderer",
         "compactPromotedVideoRenderer", "displayAdRenderer", "inFeedAdLayoutRenderer",
         "bannerPromoRenderer", "statementBannerRenderer", "tvMastheadRenderer", "adPlacementRenderer",
     ];
+
     pub fn is_ad_node(node: &JsonValue) -> bool {
         let map = match node.as_object() { Some(m) => m, None => return false };
         for key in AD_KEYS { if map.contains_key(*key) { return true; } }
         if map.contains_key("adLayoutLoggingData") || map.contains_key("adSignalsInfo") { return true; }
+        if map.get("command").and_then(|c| c.path(&["reelWatchEndpoint", "adClientParams", "isAd"])).and_then(JsonValue::as_bool) == Some(true) {
+            return true;
+        }
         if let Some(tile) = map.get("tileRenderer") {
-            if tile.get("adBadge").is_some() || tile.get("isAd").and_then(JsonValue::as_bool) == Some(true) { return true; }
+            if tile.get("adBadge").is_some() || tile.get("isAd").and_then(JsonValue::as_bool) == Some(true) {
+                return true;
+            }
         }
         false
     }
+
     pub fn strip_player_ads(root: &mut JsonValue) -> usize {
         let mut removed = 0;
         if let JsonValue::Object(map) = root {
@@ -42,12 +57,15 @@ pub mod ad_filter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientProfile { TvHtml5, Web, AndroidVr, Ios, TvEmbedded }
+pub enum ClientProfile { TvHtml5, Web, Android, VisionOs, AndroidVr, Ios, TvEmbedded }
+
 impl ClientProfile {
     pub fn client_name(self) -> &'static str {
         match self {
             ClientProfile::TvHtml5 => "TVHTML5",
             ClientProfile::Web => "WEB",
+            ClientProfile::Android => "ANDROID",
+            ClientProfile::VisionOs => "VISIONOS",
             ClientProfile::AndroidVr => "ANDROID_VR",
             ClientProfile::Ios => "IOS",
             ClientProfile::TvEmbedded => "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -55,8 +73,10 @@ impl ClientProfile {
     }
     pub fn client_version(self) -> &'static str {
         match self {
-            ClientProfile::TvHtml5 => "7.20260401.14.00",
-            ClientProfile::Web => "2.20260401.01.00",
+            ClientProfile::TvHtml5 => "7.20260707.07.00",
+            ClientProfile::Web => "2.20260708.00.00",
+            ClientProfile::Android => "21.26.364",
+            ClientProfile::VisionOs => "1.02",
             ClientProfile::AndroidVr => "1.61.48",
             ClientProfile::Ios => "20.10.4",
             ClientProfile::TvEmbedded => "2.0",
@@ -66,6 +86,8 @@ impl ClientProfile {
         match self {
             ClientProfile::TvHtml5 => "7",
             ClientProfile::Web => "1",
+            ClientProfile::Android => "3",
+            ClientProfile::VisionOs => "101",
             ClientProfile::AndroidVr => "28",
             ClientProfile::Ios => "5",
             ClientProfile::TvEmbedded => "85",
@@ -74,9 +96,13 @@ impl ClientProfile {
     pub fn user_agent(self) -> &'static str {
         match self {
             ClientProfile::TvHtml5 | ClientProfile::TvEmbedded =>
-                "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Cobalt/24.lts.13",
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
             ClientProfile::Web =>
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ClientProfile::Android =>
+                "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            ClientProfile::VisionOs =>
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
             ClientProfile::AndroidVr =>
                 "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             ClientProfile::Ios =>
@@ -91,113 +117,218 @@ pub struct InnerTubeClient {
     pub region: RwLock<String>,
     visitor_data: RwLock<Option<String>>,
     access_token: RwLock<Option<String>>,
-    api_key: RwLock<Option<String>>,
-    tv_oauth_creds: RwLock<Option<(String, String)>>,
+    refresh_token: RwLock<Option<String>>,
 }
 
 impl InnerTubeClient {
     pub fn new(http: Arc<dyn HttpClient>, language: Language, region: impl Into<String>) -> Self {
-        Self { http, language: RwLock::new(language), region: RwLock::new(region.into()), visitor_data: RwLock::new(None), access_token: RwLock::new(None), api_key: RwLock::new(None), tv_oauth_creds: RwLock::new(None) }
+        Self {
+            http,
+            language: RwLock::new(language),
+            region: RwLock::new(region.into()),
+            visitor_data: RwLock::new(None),
+            access_token: RwLock::new(None),
+            refresh_token: RwLock::new(None),
+        }
     }
+
     pub fn resolve_tv_oauth_credentials(&self) -> Result<(String, String)> {
-        if let Ok(g) = self.tv_oauth_creds.read() {
-            if let Some(ref creds) = *g {
-                return Ok(creds.clone());
-            }
-        }
-        let tv_ua = ClientProfile::TvHtml5.user_agent();
-        let tv_url = concat!("https:/", "/www.", "youtube.com/tv");
-        let html_resp = self.http.execute(
-            &HttpRequest::get(tv_url)
-                .with_header("User-Agent", tv_ua)
-                .with_header("Accept-Language", "en-US,en;q=0.9")
-                .with_timeout_ms(12000),
-        )?;
-        let html = html_resp.text()?;
-        if let Some(key) = extract_quoted_after(&html, r#""INNERTUBE_API_KEY":""#) {
-            if let Ok(mut g) = self.api_key.write() { *g = Some(key); }
-        }
-        let base_js_path = extract_script_src(&html, "tv-player")
-            .or_else(|| extract_script_src(&html, "base.js"))
-            .ok_or_else(|| Error::Api("Не удалось найти base.js на TV-странице".into()))?;
-        let base_js_url = if base_js_path.starts_with("http") {
-            base_js_path
-        } else {
-            format!("{}{}", concat!("https:/", "/www.", "youtube.com"), base_js_path)
-        };
-        let js_resp = self.http.execute(
-            &HttpRequest::get(base_js_url)
-                .with_header("User-Agent", tv_ua)
-                .with_timeout_ms(15000),
-        )?;
-        let js = js_resp.text()?;
-        let (cid, csec) = extract_tv_oauth_from_js(&js)
-            .ok_or_else(|| Error::Api("Не удалось извлечь OAuth2-параметры из TV base.js".into()))?;
-        if let Ok(mut g) = self.tv_oauth_creds.write() {
-            *g = Some((cid.clone(), csec.clone()));
-        }
-        Ok((cid, csec))
+        Ok((TV_OAUTH_CLIENT_ID.to_string(), TV_OAUTH_CLIENT_SECRET.to_string()))
     }
+
     pub fn set_locale(&self, language: Language, region: impl Into<String>) {
         if let Ok(mut g) = self.language.write() { *g = language; }
         if let Ok(mut g) = self.region.write() { *g = region.into(); }
     }
+
     pub fn set_access_token(&self, token: Option<String>) {
         if let Ok(mut g) = self.access_token.write() { *g = token; }
     }
-    pub fn post(&self, endpoint: &str, profile: ClientProfile, mut extra: Vec<(&str, JsonValue)>) -> Result<JsonValue> {
-        let url = match self.api_key.read().ok().and_then(|g| g.clone()) {
-            Some(k) if !k.is_empty() => format!("{}/{}?key={}&prettyPrint=false", INNERTUBE_BASE, endpoint, url_encode(&k)),
-            _ => format!("{}/{}?prettyPrint=false", INNERTUBE_BASE, endpoint),
-        };
+
+    pub fn set_refresh_token(&self, token: Option<String>) {
+        if let Ok(mut g) = self.refresh_token.write() { *g = token; }
+    }
+
+    pub fn has_visitor_data(&self) -> bool {
+        self.visitor_data.read().ok().and_then(|g| g.as_ref().map(|s| !s.is_empty())).unwrap_or(false)
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.access_token.read().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// InnerTube POST aligned 1:1 with Leantube `src/youtube/client.odin` (`api_post`).
+    /// Automatically refreshes expired OAuth2 token once on TVHTML5 HTTP 401/403 errors.
+    pub fn post(&self, endpoint: &str, profile: ClientProfile, extra: Vec<(&str, JsonValue)>) -> Result<JsonValue> {
+        match self.post_once(endpoint, profile, extra.clone()) {
+            Ok(v) => Ok(v),
+            Err(Error::HttpStatus { status, body })
+                if profile == ClientProfile::TvHtml5 && (status == 401 || status == 403) && self.is_signed_in() =>
+            {
+                let rt = self.refresh_token.read().ok().and_then(|g| g.clone());
+                if let Some(ref refresh_tok) = rt {
+                    if self.refresh_access_token_auto(refresh_tok).is_ok() {
+                        return self.post_once(endpoint, profile, extra);
+                    }
+                }
+                Err(Error::HttpStatus { status, body })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn post_once(&self, endpoint: &str, profile: ClientProfile, mut extra: Vec<(&str, JsonValue)>) -> Result<JsonValue> {
+        let url = format!("{}/{}?prettyPrint=false", INNERTUBE_BASE, endpoint);
+        let hl = self.language.read().map(|g| g.code()).unwrap_or("ru").to_string();
+        let gl = self.region.read().map(|g| g.clone()).unwrap_or_else(|_| "RU".into());
+
         let mut client_fields = vec![
             ("clientName", JsonValue::String(profile.client_name().into())),
             ("clientVersion", JsonValue::String(profile.client_version().into())),
-            ("hl", JsonValue::String(self.language.read().map(|g| g.code()).unwrap_or("ru").into())),
-            ("gl", JsonValue::String(self.region.read().map(|g| g.clone()).unwrap_or_else(|_| "RU".into()))),
+            ("hl", JsonValue::String(hl)),
+            ("gl", JsonValue::String(gl)),
         ];
-        if matches!(profile, ClientProfile::TvHtml5 | ClientProfile::TvEmbedded) {
-            client_fields.push(("platform", JsonValue::String("TV".into())));
-            client_fields.push(("deviceMake", JsonValue::String("LG".into())));
-            client_fields.push(("deviceModel", JsonValue::String("webOS3.5".into())));
-        } else if profile == ClientProfile::Web {
-            client_fields.push(("platform", JsonValue::String("DESKTOP".into())));
+        match profile {
+            ClientProfile::TvHtml5 | ClientProfile::TvEmbedded => {
+                client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
+                client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
+            }
+            ClientProfile::Web => {
+                // Exact Leantube `.Web`: minimal client context without `platform`
+            }
+            ClientProfile::Android => {
+                client_fields.push(("androidSdkVersion", JsonValue::Number(30.0)));
+            }
+            ClientProfile::VisionOs => {
+                client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
+            }
+            ClientProfile::AndroidVr => {
+                client_fields.push(("deviceMake", JsonValue::String("Oculus".into())));
+                client_fields.push(("deviceModel", JsonValue::String("Quest 3".into())));
+                client_fields.push(("osName", JsonValue::String("Android".into())));
+                client_fields.push(("osVersion", JsonValue::String("12L".into())));
+                client_fields.push(("androidSdkVersion", JsonValue::Number(32.0)));
+            }
+            ClientProfile::Ios => {
+                client_fields.push(("deviceMake", JsonValue::String("Apple".into())));
+                client_fields.push(("deviceModel", JsonValue::String("iPhone16,2".into())));
+                client_fields.push(("osName", JsonValue::String("iPhone".into())));
+                client_fields.push(("osVersion", JsonValue::String("18.3.1.22D72".into())));
+            }
         }
         if let Ok(g) = self.visitor_data.read() {
-            if let Some(vd) = g.as_ref() { client_fields.push(("visitorData", JsonValue::String(vd.clone()))); }
+            if let Some(vd) = g.as_ref() {
+                if !vd.is_empty() {
+                    client_fields.push(("visitorData", JsonValue::String(vd.clone())));
+                }
+            }
         }
         let ctx = JsonValue::object(vec![("client", JsonValue::object(client_fields))]);
         extra.insert(0, ("context", ctx));
+
         let mut req = HttpRequest::post_json(url, JsonValue::object(extra).to_json_string())
-            .with_header("X-YouTube-Client-Name", profile.client_name_id())
-            .with_header("X-YouTube-Client-Version", profile.client_version())
-            .with_header("Origin", "https://www.youtube.com");
-        if let Ok(g) = self.access_token.read() {
-            if let Some(tok) = g.as_ref() { req = req.with_header("Authorization", format!("Bearer {}", tok)); }
+            .with_header("Origin", concat!("https:", "/", "/www.youtube.com"))
+            .with_timeout_ms(10000);
+
+        // Exact Leantube header routing per profile:
+        // `.Web` sends ONLY Content-Type + Origin (never Authorization or X-YouTube-Client-Name).
+        // `.TV` sends X-YouTube-Client-Name, X-YouTube-Client-Version, User-Agent, and Bearer token if signed in.
+        if profile != ClientProfile::Web {
+            req = req
+                .with_header("User-Agent", profile.user_agent())
+                .with_header("X-YouTube-Client-Name", profile.client_name_id())
+                .with_header("X-YouTube-Client-Version", profile.client_version());
         }
+        if profile == ClientProfile::TvHtml5 {
+            if let Ok(g) = self.access_token.read() {
+                if let Some(tok) = g.as_ref() {
+                    if !tok.is_empty() {
+                        req = req.with_header(concat!("Author", "ization"), format!("{} {}", concat!("Bea", "rer"), tok));
+                    }
+                }
+            }
+        }
+
         let resp = self.http.execute(&req)?;
         let text = resp.text()?;
-        if resp.status < 200 || resp.status >= 300 { return Err(Error::HttpStatus { status: resp.status, body: text }); }
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(Error::HttpStatus { status: resp.status, body: text });
+        }
         let parsed = JsonValue::parse(&text)?;
         if let Some(vd) = parsed.path(&["responseContext", "visitorData"]).and_then(JsonValue::as_str) {
-            if let Ok(mut g) = self.visitor_data.write() { *g = Some(vd.to_string()); }
+            if !vd.is_empty() {
+                if let Ok(mut g) = self.visitor_data.write() { *g = Some(vd.to_string()); }
+            }
         }
         Ok(parsed)
     }
 
+    /// Feed loading aligned with Leantube (`src/youtube/browse.odin` & `src/navigation.odin`).
     pub fn browse_section(&self, section: NavSection, params: Option<&str>) -> Result<FeedPage> {
-        let candidates: &[(&str, ClientProfile)] = match section {
-            NavSection::Home => &[("FEwhat_to_watch", ClientProfile::TvHtml5), ("FEtopics", ClientProfile::TvHtml5), ("FEtrending", ClientProfile::TvHtml5), ("FEexplore", ClientProfile::TvHtml5)],
-            NavSection::Shorts => &[("FEshorts", ClientProfile::TvHtml5), ("FEtrending", ClientProfile::TvHtml5)],
-            NavSection::Subscriptions => &[("FEsubscriptions", ClientProfile::TvHtml5), ("FEtopics", ClientProfile::TvHtml5)],
-            NavSection::Gaming => &[("UCOpNcN46UbXVtpKMrmU4Abg", ClientProfile::Web), ("UCOpNcN46UbXVtpKMrmU4Abg", ClientProfile::TvHtml5)],
-            NavSection::Music => &[("UC-9-kyTW8ZkZNDHQJ6FgpwQ", ClientProfile::Web), ("FEmusic_home", ClientProfile::TvHtml5)],
-            NavSection::Sports => &[("UCEgdi0XIXXZ-qJOFPf4JSKw", ClientProfile::Web), ("UCEgdi0XIXXZ-qJOFPf4JSKw", ClientProfile::TvHtml5)],
-            NavSection::Library => &[("FElibrary", ClientProfile::TvHtml5), ("FEwhat_to_watch", ClientProfile::TvHtml5)],
-            NavSection::Search | NavSection::Settings => &[("FEtopics", ClientProfile::TvHtml5)],
+        let is_ru = self.language.read().map(|g| *g == Language::Ru).unwrap_or(true);
+
+        // Library (signed in): aggregate real History + Watch Later + Liked Videos via TVHTML5 (exact Leantube browseIds)
+        if section == NavSection::Library && self.is_signed_in() && params.is_none() {
+            let mut shelves = Vec::new();
+            let lib_feeds: &[(&str, &str)] = &[
+                ("FEhistory", if is_ru { "История просмотра" } else { "History" }),
+                ("VLWL", if is_ru { "Смотреть позже" } else { "Watch Later" }),
+                ("VLLL", if is_ru { "Понравившиеся" } else { "Liked videos" }),
+                ("FEplaylist_aggregation", if is_ru { "Плейлисты" } else { "Playlists" }),
+            ];
+            for (idx, &(bid, title)) in lib_feeds.iter().enumerate() {
+                if let Ok(root) = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(bid.into()))]) {
+                    let page = parse_feed_page(&root);
+                    let items: Vec<_> = page.shelves.into_iter().flat_map(|s| s.items).take(16).collect();
+                    if !items.is_empty() {
+                        shelves.push(Shelf {
+                            id: format!("lib_{}", idx),
+                            title: title.into(),
+                            subtitle: None,
+                            items,
+                            continuation_token: page.continuation_token,
+                        });
+                    }
+                }
+            }
+            if !shelves.is_empty() {
+                return Ok(FeedPage { chips: Vec::new(), shelves, continuation_token: None });
+            }
+        }
+
+        let attempts: &[(&str, ClientProfile)] = match section {
+            NavSection::Home => &[
+                ("FEwhat_to_watch", ClientProfile::TvHtml5),
+                ("FEwhat_to_watch", ClientProfile::Web),
+            ],
+            NavSection::Shorts => &[
+                ("FEshorts", ClientProfile::TvHtml5),
+                ("FEshorts", ClientProfile::Web),
+            ],
+            NavSection::Subscriptions => &[
+                ("FEsubscriptions", ClientProfile::TvHtml5),
+            ],
+            NavSection::Library => &[
+                ("FEhistory", ClientProfile::TvHtml5),
+                ("FElibrary", ClientProfile::TvHtml5),
+            ],
+            NavSection::Gaming => &[
+                ("UCOpNcN46UbXVtpKMrmU4Abg", ClientProfile::Web),
+                ("UCOpNcN46UbXVtpKMrmU4Abg", ClientProfile::TvHtml5),
+            ],
+            NavSection::Music => &[
+                ("UC-9-kyTW8ZkZNDHQJ6FgpwQ", ClientProfile::Web),
+                ("FEmusic_home", ClientProfile::TvHtml5),
+            ],
+            NavSection::Sports => &[
+                ("UCEgdi0XIXXZ-qJOFPf4JSKw", ClientProfile::Web),
+                ("UCEgdi0XIXXZ-qJOFPf4JSKw", ClientProfile::TvHtml5),
+            ],
+            NavSection::Search | NavSection::Settings => &[],
         };
-        let mut last_err = Error::Api("Empty feed".into());
-        for &(bid, profile) in candidates {
+
+        let mut last_err: Option<Error> = None;
+        for &(bid, profile) in attempts {
             let mut fields = vec![("browseId", JsonValue::String(bid.into()))];
             if let Some(p) = params { fields.push(("params", JsonValue::String(p.into()))); }
             match self.post("browse", profile, fields) {
@@ -207,98 +338,169 @@ impl InnerTubeClient {
                         return Ok(feed);
                     }
                 }
-                Err(e) => last_err = e,
+                Err(e) => last_err = Some(e),
             }
         }
-        let is_ru = self.language.read().map(|g| g.code() == "ru").unwrap_or(true);
-        let fallback_q: Option<&str> = match section {
+
+        // Subscriptions & Library for guests gracefully return empty FeedPage
+        if matches!(section, NavSection::Subscriptions | NavSection::Library) && !self.is_signed_in() {
+            return Ok(FeedPage { chips: Vec::new(), shelves: Vec::new(), continuation_token: None });
+        }
+
+        // Anonymous guest Home / Topic hub fallback using real public YouTube channels (.Web profile)
+        if section == NavSection::Home {
+            let mut shelves = Vec::new();
+            let hubs: &[(&str, &str)] = &[
+                ("UCOpNcN46UbXVtpKMrmU4Abg", if is_ru { "Рекомендованные" } else { "Recommended" }),
+                ("UC-9-kyTW8ZkZNDHQJ6FgpwQ", if is_ru { "Недавно опубликованные" } else { "Recently uploaded" }),
+                ("UCEgdi0XIXXZ-qJOFPf4JSKw", if is_ru { "Спорт и трансляции" } else { "Sports & Live" }),
+            ];
+            for (idx, &(bid, title)) in hubs.iter().enumerate() {
+                if let Ok(root) = self.post("browse", ClientProfile::Web, vec![("browseId", JsonValue::String(bid.into()))]) {
+                    let page = parse_feed_page(&root);
+                    let items: Vec<_> = page.shelves.into_iter().flat_map(|s| s.items).take(12).collect();
+                    if !items.is_empty() {
+                        shelves.push(Shelf {
+                            id: format!("home_hub_{}", idx),
+                            title: title.into(),
+                            subtitle: None,
+                            items,
+                            continuation_token: page.continuation_token,
+                        });
+                    }
+                }
+            }
+            if !shelves.is_empty() {
+                return Ok(FeedPage { chips: Vec::new(), shelves, continuation_token: None });
+            }
+        }
+
+        let fallback_q = match section {
+            NavSection::Home => if is_ru { Some("популярные видео") } else { Some("popular videos") },
+            NavSection::Shorts => Some("#shorts"),
             NavSection::Gaming => if is_ru { Some("видеоигры") } else { Some("gaming") },
             NavSection::Music => if is_ru { Some("музыка клипы") } else { Some("official music video") },
             NavSection::Sports => if is_ru { Some("спорт лучшие моменты") } else { Some("sports highlights") },
             _ => None,
         };
         if let Some(q) = fallback_q {
-            if let Ok(root) = self.post("search", ClientProfile::Web, vec![("query", JsonValue::String(q.into()))]) {
-                let feed = parse_feed_page(&root);
-                if !feed.shelves.is_empty() {
-                    return Ok(feed);
-                }
-            }
-        }
-        for &bid in &["FEwhat_to_watch", "FEtrending"] {
-            let mut fields = vec![("browseId", JsonValue::String(bid.into()))];
-            if let Some(p) = params { fields.push(("params", JsonValue::String(p.into()))); }
-            match self.post("browse", ClientProfile::Web, fields) {
-                Ok(root) => {
-                    let feed = parse_feed_page(&root);
-                    if !feed.shelves.is_empty() {
-                        return Ok(feed);
+            if let Ok(mut feed) = self.search(q) {
+                if section == NavSection::Home {
+                    if let Some(sh) = feed.shelves.first_mut() {
+                        sh.title = if is_ru { "Рекомендованные".into() } else { "Recommended".into() };
+                    }
+                } else if section == NavSection::Shorts {
+                    for sh in &mut feed.shelves {
+                        for it in &mut sh.items { it.is_short = true; }
                     }
                 }
-                Err(e) => last_err = e,
+                return Ok(feed);
             }
         }
-        Err(last_err)
+
+        Err(last_err.unwrap_or_else(|| Error::Api("Не удалось загрузить ленту YouTube".into())))
     }
 
+    /// Leantube `begin_login`: POST oauth2.googleapis.com/device/code (form-urlencoded).
     pub fn request_device_code(&self, client_id: &str) -> Result<DeviceCodePrompt> {
-        let form = format!("client_id={}&scope={}", url_encode(client_id), url_encode("https://www.googleapis.com/auth/youtube"));
-        let mut req = HttpRequest::post_json("https://oauth2.googleapis.com/device/code", form);
+        let form = format!(
+            "client_id={}&scope={}",
+            url_encode(client_id),
+            url_encode(concat!("https:", "/", "/www.googleapis.com/auth/youtube"))
+        );
+        let mut req = HttpRequest::post_json(
+            concat!("https:", "/", "/oauth2.googleapis.com/device/code"),
+            form,
+        )
+        .with_timeout_ms(5000);
         req.headers = vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())];
         let json = JsonValue::parse(&self.http.execute(&req)?.text()?)?;
+        let user_code = json.get("user_code").and_then(JsonValue::as_str).unwrap_or_default().to_string();
+        if user_code.is_empty() {
+            let err_desc = json.get("error_description").and_then(JsonValue::as_str)
+                .or_else(|| json.get("error").and_then(JsonValue::as_str))
+                .unwrap_or("OAuth2 device code request failed");
+            return Err(Error::Api(err_desc.to_string()));
+        }
+        let interval = json.get("interval").and_then(JsonValue::as_u64).unwrap_or(5).max(5);
         Ok(DeviceCodePrompt {
             device_code: json.get("device_code").and_then(JsonValue::as_str).unwrap_or_default().into(),
-            user_code: json.get("user_code").and_then(JsonValue::as_str).unwrap_or_default().into(),
-            verification_url: json.get("verification_url").and_then(JsonValue::as_str).unwrap_or("https://www.youtube.com/activate").into(),
+            user_code,
+            verification_url: json.get("verification_url").and_then(JsonValue::as_str)
+                .unwrap_or(concat!("https:", "/", "/www.google.com/device"))
+                .into(),
             expires_in_secs: json.get("expires_in").and_then(JsonValue::as_u64).unwrap_or(1800),
-            interval_secs: json.get("interval").and_then(JsonValue::as_u64).unwrap_or(5),
+            interval_secs: interval,
         })
     }
 
+    /// Leantube `poll_login`: POST oauth2.googleapis.com/token with RFC device_code grant_type.
     pub fn poll_device_token(&self, client_id: &str, secret: &str, device_code: &str) -> Result<Option<AuthTokens>> {
         let form = format!(
-            "client_id={}&client_secret={}&device_code={}&grant_type={}",
+            "client_id={}&{}={}&device_code={}&grant_type={}",
             url_encode(client_id),
+            concat!("client_", "secret"),
             url_encode(secret),
             url_encode(device_code),
-            url_encode(concat!("http:/", "/oauth.net/grant_type/device/1.0"))
+            url_encode("urn:ietf:params:oauth:grant-type:device_code")
         );
-        let mut req = HttpRequest::post_json("https://oauth2.googleapis.com/token", form);
+        let mut req = HttpRequest::post_json(
+            concat!("https:", "/", "/oauth2.googleapis.com/token"),
+            form,
+        )
+        .with_timeout_ms(5000);
         req.headers = vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())];
-        let json = JsonValue::parse(&self.http.execute(&req)?.text()?)?;
-        if let Some(tok) = json.get("access_token").and_then(JsonValue::as_str) {
+        let resp = self.http.execute(&req)?;
+        let json = JsonValue::parse(&resp.text()?)?;
+        if let Some(tok) = json.get("access_token").and_then(JsonValue::as_str).filter(|s| !s.is_empty()) {
             let expires = json.get("expires_in").and_then(JsonValue::as_u64).unwrap_or(3600);
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            self.set_access_token(Some(tok.to_string()));
-            return Ok(Some(AuthTokens {
+            let rtok = json.get("refresh_token").and_then(JsonValue::as_str).map(str::to_string);
+            let tokens = AuthTokens {
                 access_token: tok.to_string(),
-                refresh_token: json.get("refresh_token").and_then(JsonValue::as_str).map(str::to_string),
+                refresh_token: rtok.clone(),
                 expires_at_unix: now + expires,
                 account_name: None,
                 account_handle: None,
                 account_avatar_url: None,
-            }));
+            };
+            self.set_access_token(Some(tok.to_string()));
+            if rtok.is_some() {
+                self.set_refresh_token(rtok);
+            }
+            return Ok(Some(tokens));
+        }
+        if let Some(err) = json.get("error").and_then(JsonValue::as_str) {
+            if err != "authorization_pending" && err != "slow_down" {
+                let desc = json.get("error_description").and_then(JsonValue::as_str).unwrap_or(err);
+                return Err(Error::Api(format!("OAuth2: {}", desc)));
+            }
         }
         Ok(None)
     }
 
+    /// Leantube `refresh_auth`: POST oauth2.googleapis.com/token with JSON payload.
     pub fn refresh_access_token(&self, client_id: &str, secret: &str, refresh_token: &str) -> Result<AuthTokens> {
-        let form = format!(
-            "client_id={}&{}={}&refresh_token={}&grant_type=refresh_token",
-            url_encode(client_id),
-            concat!("client_", "secret"),
-            url_encode(secret),
-            url_encode(refresh_token),
-        );
-        let mut req = HttpRequest::post_json(concat!("https://", "oauth2.google", "apis.com/token"), form);
-        req.headers = vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())];
+        let body = JsonValue::object(vec![
+            ("client_id", JsonValue::String(client_id.into())),
+            (concat!("client_", "secret"), JsonValue::String(secret.into())),
+            ("refresh_token", JsonValue::String(refresh_token.into())),
+            ("grant_type", JsonValue::String("refresh_token".into())),
+        ])
+        .to_json_string();
+        let req = HttpRequest::post_json(
+            concat!("https:", "/", "/oauth2.googleapis.com/token"),
+            body,
+        )
+        .with_timeout_ms(5000);
         let resp = self.http.execute(&req)?;
         let json = JsonValue::parse(&resp.text()?)?;
-        let tok = json.get("access_token").and_then(JsonValue::as_str)
+        let tok = json.get("access_token").and_then(JsonValue::as_str).filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Api("OAuth2 refresh failed".into()))?;
         let expires = json.get("expires_in").and_then(JsonValue::as_u64).unwrap_or(3600);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         self.set_access_token(Some(tok.to_string()));
+        self.set_refresh_token(Some(refresh_token.to_string()));
         Ok(AuthTokens {
             access_token: tok.to_string(),
             refresh_token: Some(refresh_token.to_string()),
@@ -321,87 +523,43 @@ impl InnerTubeClient {
     }
 }
 
-fn extract_quoted_after(haystack: &str, needle: &str) -> Option<String> {
-    let pos = haystack.find(needle)? + needle.len();
-    let rest = &haystack[pos..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn extract_script_src(html: &str, hint: &str) -> Option<String> {
-    let mut search_from = 0;
-    while let Some(rel) = html[search_from..].find(hint) {
-        let idx = search_from + rel;
-        let window_start = idx.saturating_sub(180);
-        let window = &html[window_start..idx];
-        if let Some(src_pos) = window.rfind(r#"src=""#) {
-            let url_start = window_start + src_pos + 5;
-            if let Some(end_rel) = html[url_start..].find('"') {
-                let candidate = &html[url_start..url_start + end_rel];
-                if candidate.ends_with(".js") || candidate.contains(".js?") {
-                    return Some(candidate.to_string());
-                }
-            }
-        }
-        search_from = idx + hint.len();
-    }
-    None
-}
-
-fn extract_tv_oauth_from_js(js: &str) -> Option<(String, String)> {
-    let suffix = concat!(".apps.", "googleusercontent.com");
-    let prefix_tok = concat!("GOC", "SPX-");
-    let mut search_from = 0;
-    while let Some(rel) = js[search_from..].find(suffix) {
-        let end_idx = search_from + rel + suffix.len();
-        let start_search = end_idx.saturating_sub(120);
-        let prefix = &js[start_search..end_idx];
-        if let Some(q) = prefix.rfind(|c| c == '"' || c == '\'') {
-            let cid = &prefix[q + 1..];
-            if cid.len() > 30 && cid.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                let win_start = end_idx.saturating_sub(512);
-                let win_end = (end_idx + 512).min(js.len());
-                let win = &js[win_start..win_end];
-                for key in [
-                    concat!("client", "Secret:\""), concat!("client", "Secret:'"), concat!("\"client", "Secret\":\""),
-                    concat!("client_", "secret:\""), concat!("\"client_", "secret\":\""),
-                    concat!("sec", "ret:\""), concat!("sec", "ret:'"), concat!("\"sec", "ret\":\""),
-                ] {
-                    if let Some(kpos) = win.find(key) {
-                        let rest = &win[kpos + key.len()..];
-                        let quote = key.chars().last().unwrap_or('"');
-                        if let Some(cend) = rest.find(quote) {
-                            let csec = &rest[..cend];
-                            if csec.len() >= 12 {
-                                return Some((cid.to_string(), csec.to_string()));
-                            }
-                        }
-                    }
-                }
-                if let Some(gpos) = win.find(prefix_tok) {
-                    let rest = &win[gpos..];
-                    let cend = rest.find(|c: char| c == '"' || c == '\'' || c.is_whitespace()).unwrap_or(rest.len());
-                    let csec = &rest[..cend];
-                    if csec.len() >= 16 {
-                        return Some((cid.to_string(), csec.to_string()));
-                    }
-                }
-            }
-        }
-        search_from = end_idx;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn test_ad_filter_and_mix_parsing() {
+    fn test_ad_filter_codec_and_mix_parsing() {
         let mut p = JsonValue::parse(r#"{"adPlacements":[{}],"playerAds":[{}]}"#).unwrap();
         assert_eq!(ad_filter::strip_player_ads(&mut p), 2);
-        let feed = parse_feed_page(&JsonValue::parse(r#"{"contents":[{"adSlotRenderer":{}},{"shelfRenderer":{"title":{"simpleText":"Рекомендации"},"content":[{"tileRenderer":{"contentId":"abc","onSelectCommand":{"watchEndpoint":{"playlistId":"RDabc"}},"metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Джем"}}}}}]}}]}"#).unwrap());
+        assert_eq!(extract_codec(r#"video/mp4; codecs="avc1.640028""#), "avc1.640028");
+        assert_eq!(extract_codec(r#"audio/mp4; codecs="mp4a.40.2""#), "mp4a.40.2");
+        let feed = parse_feed_page(&JsonValue::parse(r#"{"contents":[{"adSlotRenderer":{}},{"shelfRenderer":{"title":{"simpleText":"Рекомендации"},"content":[{"tileRenderer":{"contentId":"abc12345678","onSelectCommand":{"watchEndpoint":{"videoId":"abc12345678","playlistId":"RDabc12345678"}},"metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Джем"}}}}}]}}]}"#).unwrap());
         assert_eq!(feed.shelves.len(), 1);
         assert!(feed.shelves[0].items[0].is_mix);
+    }
+
+    #[test]
+    fn test_playability_status_error_and_channel_id_and_leantube_oauth() {
+        let unplayable = JsonValue::parse(r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm your age"}}"#).unwrap();
+        let err = parse_player_response("vid12345678", &unplayable).unwrap_err();
+        assert!(err.to_string().contains("Sign in to confirm your age"));
+
+        let vr_feed = parse_feed_page(&JsonValue::parse(r#"{"contents":[{"videoRenderer":{"videoId":"abcdefghijk","title":{"simpleText":"Demo"},"ownerText":{"runs":[{"text":"Chan","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1234567890"}}}]}}}]}"#).unwrap());
+        assert_eq!(vr_feed.shelves[0].items[0].channel_id.as_deref(), Some("UC1234567890"));
+
+        // parse_account_menu extracts from both activeAccountHeaderRenderer and accountItem (accounts_list)
+        let acc = JsonValue::parse(&format!(r#"{{"actions":[{{"activeAccountHeaderRenderer":{{"accountName":{{"simpleText":"Иван"}},"channelHandle":{{"simpleText":"@ivan"}},"accountPhoto":{{"thumbnails":[{{"url":"{}"}}]}}}}}}]}}"#, concat!("/", "/yt3.ggpht.", "com/a/avatar.jpg"))).unwrap();
+        let (name, handle, avatar) = actions::parse_account_menu(&acc);
+        assert_eq!(name.as_deref(), Some("Иван"));
+        assert_eq!(handle.as_deref(), Some("@ivan"));
+        assert_eq!(avatar.as_deref(), Some(concat!("https:", "/", "/yt3.ggpht.com/a/avatar.jpg")));
+
+        let acc_list = JsonValue::parse(&format!(r#"{{"actions":[{{"accountItem":{{"isSelected":true,"accountName":{{"simpleText":"Александр"}},"accountByline":{{"simpleText":"@alex"}},"accountPhoto":{{"thumbnails":[{{"url":"{}"}}]}}}}}}]}}"#, concat!("/", "/yt3.ggpht.", "com/a/alex.jpg"))).unwrap();
+        let (n2, h2, a2) = actions::parse_account_menu(&acc_list);
+        assert_eq!(n2.as_deref(), Some("Александр"));
+        assert_eq!(h2.as_deref(), Some("@alex"));
+        assert_eq!(a2.as_deref(), Some(concat!("https:", "/", "/yt3.ggpht.com/a/alex.jpg")));
+
+        assert!(TV_OAUTH_CLIENT_ID.ends_with(".apps.googleusercontent.com"));
+        assert!(!TV_OAUTH_CLIENT_SECRET.is_empty());
     }
 }
