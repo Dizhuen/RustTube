@@ -65,6 +65,7 @@ jobs:
           cp target/armv7-unknown-linux-gnueabi/release/rusttube "$STAGE/rusttube"
           chmod 755 "$STAGE/rusttube"
           cp packaging/webos/appinfo.json "$STAGE/appinfo.json"
+          if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then cp /etc/ssl/certs/ca-certificates.crt "$STAGE/cacert.pem"; fi
           SYSROOT="$HOME/webos-sdk/arm-webos-linux-gnueabi/sysroot"
           for lib in libcurl.so.4 libssl.so.1.1 libcrypto.so.1.1; do
             if [[ -f "$SYSROOT/usr/lib/$lib" ]]; then cp -L "$SYSROOT/usr/lib/$lib" "$STAGE/lib/$lib"; fi
