@@ -2,6 +2,7 @@
 //! gradients, SVG icon sprite atlas, Roboto font atlas, dynamic JPEG thumbnail textures) & Magic Remote keymap.
 
 pub mod ndl;
+pub mod starfish;
 use rusttube_core::error::{Error, Result};
 use rusttube_core::jpeg::RgbaImage;
 use rusttube_ui::font_atlas::{decode_atlas_alpha, find_glyph, ATLAS_H, ATLAS_W, BAKED_SIZE};
@@ -146,6 +147,7 @@ pub struct Gles2Renderer {
     gl_clear: unsafe extern "C" fn(c_uint),
     gl_enable: unsafe extern "C" fn(c_uint),
     gl_blend_func: unsafe extern "C" fn(c_uint, c_uint),
+    gl_blend_func_separate: Option<unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint)>,
     gl_use_program: unsafe extern "C" fn(c_uint),
     gl_delete_program: Option<unsafe extern "C" fn(c_uint)>,
     gl_enable_vattr: unsafe extern "C" fn(c_uint),
@@ -331,6 +333,15 @@ impl Gles2Renderer {
             gl_tex_param_i(0x0DE1, 0x2803, 0x812F);
             let font_alpha = decode_atlas_alpha();
             gl_tex_image_2d(0x0DE1, 0, 0x1906, ATLAS_W as c_int, ATLAS_H as c_int, 0, 0x1906, 0x1401, font_alpha.as_ptr() as *const c_void);
+        let gl_gen_mip = {
+            let cs = CString::new("glGenerateMipmap").unwrap();
+            let p = dlsym(handle, cs.as_ptr());
+            if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_uint)>(p)) }
+        };
+        if let Some(gm) = gl_gen_mip {
+            gm(0x0DE1);
+            gl_tex_param_i(0x0DE1, 0x2801, 0x2703);
+        }
 
             // Upload SVG-rasterized Icon Sprite Atlas (RGBA)
             let mut icon_tex: c_uint = 0;
@@ -371,6 +382,11 @@ impl Gles2Renderer {
                 gl_clear: sym!("glClear", unsafe extern "C" fn(c_uint)),
                 gl_enable: sym!("glEnable", unsafe extern "C" fn(c_uint)),
                 gl_blend_func: sym!("glBlendFunc", unsafe extern "C" fn(c_uint, c_uint)),
+            gl_blend_func_separate: {
+                let cs = CString::new("glBlendFuncSeparate").unwrap();
+                let p = dlsym(handle, cs.as_ptr());
+                if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint)>(p)) }
+            },
                 gl_use_program: sym!("glUseProgram", unsafe extern "C" fn(c_uint)),
                 gl_enable_vattr: sym!("glEnableVertexAttribArray", unsafe extern "C" fn(c_uint)),
                 gl_disable_vattr: sym!("glDisableVertexAttribArray", unsafe extern "C" fn(c_uint)),
@@ -424,7 +440,7 @@ impl Gles2Renderer {
         unsafe {
             (self.gl_viewport)(0, 0, width, height);
             (self.gl_enable)(0x0BE2);
-            (self.gl_blend_func)(0x0302, 0x0303);
+            if let Some(bfs) = self.gl_blend_func_separate { bfs(0x0302, 0x0303, 0x0001, 0x0303); } else { (self.gl_blend_func)(0x0302, 0x0303); }
             (self.gl_clear_color)(bg[0] as f32 / 255.0, bg[1] as f32 / 255.0, bg[2] as f32 / 255.0, bg[3] as f32 / 255.0);
             (self.gl_clear)(0x4000);
             (self.gl_active_texture)(0x84C0);
