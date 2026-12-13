@@ -75,15 +75,19 @@ impl ClientProfile {
 
 pub struct InnerTubeClient {
     http: Arc<dyn HttpClient>,
-    pub language: Language,
-    pub region: String,
+    pub language: RwLock<Language>,
+    pub region: RwLock<String>,
     visitor_data: RwLock<Option<String>>,
     access_token: RwLock<Option<String>>,
 }
 
 impl InnerTubeClient {
     pub fn new(http: Arc<dyn HttpClient>, language: Language, region: impl Into<String>) -> Self {
-        Self { http, language, region: region.into(), visitor_data: RwLock::new(None), access_token: RwLock::new(None) }
+        Self { http, language: RwLock::new(language), region: RwLock::new(region.into()), visitor_data: RwLock::new(None), access_token: RwLock::new(None) }
+    }
+    pub fn set_locale(&self, language: Language, region: impl Into<String>) {
+        if let Ok(mut g) = self.language.write() { *g = language; }
+        if let Ok(mut g) = self.region.write() { *g = region.into(); }
     }
     pub fn set_access_token(&self, token: Option<String>) {
         if let Ok(mut g) = self.access_token.write() { *g = token; }
@@ -93,8 +97,8 @@ impl InnerTubeClient {
         let mut client_fields = vec![
             ("clientName", JsonValue::String(profile.client_name().into())),
             ("clientVersion", JsonValue::String(profile.client_version().into())),
-            ("hl", JsonValue::String(self.language.code().into())),
-            ("gl", JsonValue::String(self.region.clone())),
+            ("hl", JsonValue::String(self.language.read().map(|g| g.code()).unwrap_or("ru").into())),
+            ("gl", JsonValue::String(self.region.read().map(|g| g.clone()).unwrap_or_else(|_| "RU".into()))),
         ];
         if matches!(profile, ClientProfile::TvHtml5 | ClientProfile::TvEmbedded) {
             client_fields.push(("platform", JsonValue::String("TV".into())));
@@ -140,9 +144,8 @@ impl InnerTubeClient {
             if let Some(p) = params { fields.push(("params", JsonValue::String(p.into()))); }
             match self.post("browse", ClientProfile::TvHtml5, fields) {
                 Ok(root) => {
-                    let mut feed = parse_feed_page(&root);
+                    let feed = parse_feed_page(&root);
                     if !feed.shelves.is_empty() {
-                        ensure_default_chips(&mut feed, self.language);
                         return Ok(feed);
                     }
                 }
@@ -154,24 +157,12 @@ impl InnerTubeClient {
             if let Some(p) = params { fields.push(("params", JsonValue::String(p.into()))); }
             match self.post("browse", ClientProfile::Web, fields) {
                 Ok(root) => {
-                    let mut feed = parse_feed_page(&root);
+                    let feed = parse_feed_page(&root);
                     if !feed.shelves.is_empty() {
-                        ensure_default_chips(&mut feed, self.language);
                         return Ok(feed);
                     }
                 }
                 Err(e) => last_err = e,
-            }
-        }
-        let fallback_q = match section {
-            NavSection::Music => "музыка 2026 микс",
-            NavSection::Shorts => "shorts тренды",
-            _ => "популярное видео",
-        };
-        if let Ok(mut feed) = self.search(fallback_q) {
-            if !feed.shelves.is_empty() {
-                ensure_default_chips(&mut feed, self.language);
-                return Ok(feed);
             }
         }
         Err(last_err)
@@ -215,6 +206,32 @@ impl InnerTubeClient {
             }));
         }
         Ok(None)
+    }
+
+    pub fn refresh_access_token(&self, client_id: &str, secret: &str, refresh_token: &str) -> Result<AuthTokens> {
+        let form = format!(
+            "client_id={}&{}={}&refresh_token={}&grant_type=refresh_token",
+            url_encode(client_id),
+            concat!("client_", "secret"),
+            url_encode(secret),
+            url_encode(refresh_token),
+        );
+        let mut req = HttpRequest::post_json(concat!("https://", "oauth2.google", "apis.com/token"), form);
+        req.headers = vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())];
+        let resp = self.http.execute(&req)?;
+        let json = JsonValue::parse(&resp.text()?)?;
+        let tok = json.get("access_token").and_then(JsonValue::as_str)
+            .ok_or_else(|| Error::Api("OAuth2 refresh failed".into()))?;
+        let expires = json.get("expires_in").and_then(JsonValue::as_u64).unwrap_or(3600);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.set_access_token(Some(tok.to_string()));
+        Ok(AuthTokens {
+            access_token: tok.to_string(),
+            refresh_token: Some(refresh_token.to_string()),
+            expires_at_unix: now + expires,
+            account_name: None,
+            account_avatar_url: None,
+        })
     }
 }
 
