@@ -1,5 +1,6 @@
-//! `rusttube-ui`: Pixel-accurate 1080p YouTube for TV UI, animated splash screen,
-//! real SVG-rasterized icon atlas, Roboto font atlas, spatial D-pad focus engine,
+//! `rusttube-ui`: Pixel-accurate 1080p YouTube for TV UI (1:1 parity with official YouTube TV),
+//! Account Picker («Кто смотрит?»), collapsed & expanded 10-item sidebar, large 16:9 shelves,
+//! animated splash screen, SVG-rasterized icon atlas, Roboto font atlas, spatial D-pad focus engine,
 //! TV search keyboard + selectable results, transparent video-plane Watch OSD,
 //! OAuth2 activation modal, and Settings.
 
@@ -10,7 +11,10 @@ pub mod software;
 
 use rusttube_core::config::AppConfig;
 use rusttube_core::i18n::strings;
-use rusttube_core::models::{ChannelPage, DeviceCodePrompt, FeedPage, NavSection, PlaybackInfo, Playlist, SearchFilter, VideoItem};
+use rusttube_core::models::{
+    AuthTokens, ChannelPage, DeviceCodePrompt, FeedPage, NavSection, PlaybackInfo, Playlist,
+    SearchFilter, VideoItem,
+};
 use rusttube_sponsorblock::SponsorSegment;
 
 pub mod theme {
@@ -19,19 +23,20 @@ pub mod theme {
     pub const LOGICAL_HEIGHT: f32 = 1080.0;
 
     pub const BG_TRANSPARENT: Rgba = [0x00, 0x00, 0x00, 0x00];
-    pub const BG_SPLASH: Rgba = [0x18, 0x18, 0x18, 0xFF];
+    pub const BG_SPLASH: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
     pub const BG_CANVAS: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
     pub const BG_RAIL_COLLAPSED: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
-    pub const BG_RAIL_EXPANDED: Rgba = [0x12, 0x12, 0x12, 0xFA];
-    pub const BG_SURFACE: Rgba = [0x27, 0x27, 0x27, 0xFF];
-    pub const BG_SURFACE_ELEVATED: Rgba = [0x38, 0x38, 0x38, 0xFF];
+    pub const BG_RAIL_EXPANDED: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
+    pub const BG_SURFACE: Rgba = [0x22, 0x26, 0x2E, 0xFF];
+    pub const BG_SURFACE_ELEVATED: Rgba = [0x32, 0x36, 0x40, 0xFF];
     pub const BG_CHIP_ACTIVE: Rgba = [0xF1, 0xF1, 0xF1, 0xFF];
-    pub const BG_BADGE_DURATION: Rgba = [0x00, 0x00, 0x00, 0xD8];
-    pub const BG_TOAST: Rgba = [0x1C, 0x1C, 0x1C, 0xF0];
-    pub const DIVIDER: Rgba = [0x2A, 0x2A, 0x2A, 0xFF];
+    pub const BG_BADGE_DURATION: Rgba = [0x00, 0x00, 0x00, 0xDC];
+    pub const BG_TOAST: Rgba = [0x1C, 0x1C, 0x1C, 0xF2];
+    pub const DIVIDER: Rgba = [0x28, 0x28, 0x28, 0xFF];
 
     pub const TEXT_PRIMARY: Rgba = [0xF1, 0xF1, 0xF1, 0xFF];
     pub const TEXT_SECONDARY: Rgba = [0xAA, 0xAA, 0xAA, 0xFF];
+    pub const TEXT_MUTED: Rgba = [0x8E, 0x8E, 0x8E, 0xFF];
     pub const TEXT_ON_LIGHT: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
 
     pub const YT_RED: Rgba = [0xFF, 0x00, 0x00, 0xFF];
@@ -41,13 +46,13 @@ pub mod theme {
     pub const SEEKBAR_TRACK: Rgba = [0xFF, 0xFF, 0xFF, 0x4D];
     pub const SEEKBAR_BUFFERED: Rgba = [0xFF, 0xFF, 0xFF, 0x80];
 
-    pub const RAIL_COLLAPSED_W: f32 = 104.0;
-    pub const RAIL_EXPANDED_W: f32 = 324.0;
-    pub const CONTENT_LEFT: f32 = 136.0;
-    pub const CARD_W: f32 = 496.0;
-    pub const CARD_H: f32 = 279.0;
+    pub const RAIL_COLLAPSED_W: f32 = 96.0;
+    pub const RAIL_EXPANDED_W: f32 = 340.0;
+    pub const CONTENT_LEFT: f32 = 124.0;
+    pub const CARD_W: f32 = 540.0;
+    pub const CARD_H: f32 = 304.0;
     pub const CARD_GAP: f32 = 32.0;
-    pub const SHELF_STEP_Y: f32 = 456.0;
+    pub const SHELF_STEP_Y: f32 = 510.0;
 }
 
 pub mod navigation {
@@ -61,20 +66,27 @@ pub mod navigation {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FocusZone {
+        /// index 0 = Account Profile; index 1..=9 = NavSection::ALL[index - 1]
         SidebarRail { index: usize },
         SearchBar,
         CategoryChips { index: usize },
         ShelfCard { shelf: usize, card: usize },
         SearchKeyboard { row: usize, col: usize },
+        SearchFilter { index: usize },
+        SearchSuggestion { index: usize },
         SearchResult { index: usize },
         PlayerSeekbar,
         PlayerControls { button: usize },
         SettingsList { index: usize },
+        AccountPickerAvatar { index: usize },
+        AccountPickerGear { index: usize },
+        AccountPickerGuest,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ActiveScreen {
         Splash,
+        AccountPicker,
         Browse(NavSection),
         Watch,
         PlaylistMix,
@@ -115,9 +127,21 @@ pub mod navigation {
         }
     }
 
+    pub fn sidebar_index_for(sec: NavSection) -> usize {
+        1 + NavSection::ALL.iter().position(|&s| s == sec).unwrap_or(1)
+    }
+
     impl NavigationState {
         pub fn with_splash() -> Self {
             Self { screen: ActiveScreen::Splash, splash_progress: 0.0, ..Self::default() }
+        }
+
+        pub fn open_account_picker(&mut self, account_count: usize) {
+            self.screen = ActiveScreen::AccountPicker;
+            self.rail_expanded = false;
+            self.focus = FocusZone::AccountPickerAvatar {
+                index: if account_count > 0 { 0 } else { 0 },
+            };
         }
 
         pub fn push_screen(&mut self, next: ActiveScreen) {
@@ -128,6 +152,7 @@ pub mod navigation {
             self.card_scroll_x = 0;
             self.focus = match next {
                 ActiveScreen::Splash => FocusZone::ShelfCard { shelf: 0, card: 0 },
+                ActiveScreen::AccountPicker => FocusZone::AccountPickerAvatar { index: 0 },
                 ActiveScreen::Watch => FocusZone::PlayerControls { button: 1 },
                 ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
                 ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
@@ -139,6 +164,7 @@ pub mod navigation {
             if let Some(prev) = self.history.pop() {
                 self.screen = prev;
                 self.focus = match prev {
+                    ActiveScreen::AccountPicker => FocusZone::AccountPickerAvatar { index: 0 },
                     ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
                     ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
                     _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
@@ -149,51 +175,123 @@ pub mod navigation {
             }
         }
 
+        pub fn handle_account_picker_key(&mut self, key: RemoteKey, account_count: usize) {
+            // Row items: 0..account_count are saved accounts, account_count is "Добавить аккаунт"
+            let max_row_idx = account_count;
+            match self.focus {
+                FocusZone::AccountPickerAvatar { index } => match key {
+                    RemoteKey::Left if index > 0 => {
+                        self.focus = FocusZone::AccountPickerAvatar { index: index - 1 };
+                    }
+                    RemoteKey::Right if index < max_row_idx => {
+                        self.focus = FocusZone::AccountPickerAvatar { index: index + 1 };
+                    }
+                    RemoteKey::Down => {
+                        if index < account_count {
+                            self.focus = FocusZone::AccountPickerGear { index };
+                        } else {
+                            self.focus = FocusZone::AccountPickerGuest;
+                        }
+                    }
+                    _ => {}
+                },
+                FocusZone::AccountPickerGear { index } => match key {
+                    RemoteKey::Up => {
+                        self.focus = FocusZone::AccountPickerAvatar { index };
+                    }
+                    RemoteKey::Down => {
+                        self.focus = FocusZone::AccountPickerGuest;
+                    }
+                    RemoteKey::Left if index > 0 => {
+                        self.focus = FocusZone::AccountPickerAvatar { index: index - 1 };
+                    }
+                    RemoteKey::Right if index < max_row_idx => {
+                        self.focus = FocusZone::AccountPickerAvatar { index: index + 1 };
+                    }
+                    _ => {}
+                },
+                FocusZone::AccountPickerGuest => match key {
+                    RemoteKey::Up => {
+                        self.focus = FocusZone::AccountPickerAvatar { index: 0 };
+                    }
+                    _ => {}
+                },
+                _ => {
+                    self.focus = FocusZone::AccountPickerAvatar { index: 0 };
+                }
+            }
+        }
+
         pub fn handle_key(&mut self, key: RemoteKey, chip_count: usize, shelf_counts: &[usize], settings_count: usize) {
             if self.screen == ActiveScreen::Splash {
                 self.splash_progress = 1.0;
                 self.screen = ActiveScreen::Browse(NavSection::Home);
                 return;
             }
-            let search_results = shelf_counts.first().copied().unwrap_or(0).min(4);
+            let sidebar_total = 1 + NavSection::ALL.len(); // 0 = Account, 1..=9 = NavSection
+            let search_results = shelf_counts.first().copied().unwrap_or(0);
             match self.focus {
                 FocusZone::SidebarRail { index } => match key {
-                    RemoteKey::Up if index > 0 => self.focus = FocusZone::SidebarRail { index: index - 1 },
-                    RemoteKey::Down if index + 1 < NavSection::ALL.len() => self.focus = FocusZone::SidebarRail { index: index + 1 },
-                    RemoteKey::Right | RemoteKey::Select => {
-                        let sec = NavSection::ALL[index];
-                        self.active_section = sec;
-                        self.screen = ActiveScreen::Browse(sec);
+                    RemoteKey::Up if index > 0 => {
+                        self.focus = FocusZone::SidebarRail { index: index - 1 };
+                    }
+                    RemoteKey::Down if index + 1 < sidebar_total => {
+                        self.focus = FocusZone::SidebarRail { index: index + 1 };
+                    }
+                    RemoteKey::Select => {
+                        if index == 0 {
+                            self.rail_expanded = false;
+                            self.screen = ActiveScreen::AccountPicker;
+                            self.focus = FocusZone::AccountPickerAvatar { index: 0 };
+                        } else if let Some(&sec) = NavSection::ALL.get(index - 1) {
+                            self.active_section = sec;
+                            self.screen = ActiveScreen::Browse(sec);
+                            self.rail_expanded = false;
+                            self.shelf_scroll_y = 0;
+                            self.card_scroll_x = 0;
+                            self.focus = match sec {
+                                NavSection::Search => FocusZone::SearchKeyboard { row: 0, col: 0 },
+                                NavSection::Settings => FocusZone::SettingsList { index: 0 },
+                                _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
+                            };
+                        }
+                    }
+                    RemoteKey::Right | RemoteKey::Back => {
                         self.rail_expanded = false;
-                        self.shelf_scroll_y = 0;
-                        self.card_scroll_x = 0;
-                        self.focus = match sec {
-                            NavSection::Search => FocusZone::SearchKeyboard { row: 0, col: 0 },
-                            NavSection::Settings => FocusZone::SettingsList { index: 0 },
+                        self.focus = match self.screen {
+                            ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
+                            ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
                             _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
                         };
                     }
-                    RemoteKey::Back => { self.rail_expanded = false; self.focus = FocusZone::ShelfCard { shelf: 0, card: 0 }; }
                     _ => {}
                 },
                 FocusZone::SearchBar => match key {
-                    RemoteKey::Left | RemoteKey::Back => { self.rail_expanded = true; self.focus = FocusZone::SidebarRail { index: 0 }; }
-                    RemoteKey::Down => {
-                        if chip_count > 0 { self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) }; }
-                        else if !shelf_counts.is_empty() { self.focus = FocusZone::ShelfCard { shelf: 0, card: 0 }; }
+                    RemoteKey::Left | RemoteKey::Back => {
+                        self.rail_expanded = true;
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
                     }
-                    RemoteKey::Select => { self.active_section = NavSection::Search; self.push_screen(ActiveScreen::Browse(NavSection::Search)); }
+                    RemoteKey::Down => {
+                        if chip_count > 0 {
+                            self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
+                        } else {
+                            self.focus = FocusZone::ShelfCard { shelf: 0, card: 0 };
+                        }
+                    }
+                    RemoteKey::Select => {
+                        self.active_section = NavSection::Search;
+                        self.push_screen(ActiveScreen::Browse(NavSection::Search));
+                    }
                     _ => {}
                 },
                 FocusZone::CategoryChips { index } => match key {
                     RemoteKey::Left if index > 0 => self.focus = FocusZone::CategoryChips { index: index - 1 },
                     RemoteKey::Left | RemoteKey::Back => {
                         self.rail_expanded = true;
-                        let sec_idx = NavSection::ALL.iter().position(|&s| s == self.active_section).unwrap_or(1);
-                        self.focus = FocusZone::SidebarRail { index: sec_idx };
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
                     }
                     RemoteKey::Right if index + 1 < chip_count => self.focus = FocusZone::CategoryChips { index: index + 1 },
-                    RemoteKey::Up => self.focus = FocusZone::SearchBar,
+                    RemoteKey::Up if self.screen != ActiveScreen::Channel => self.focus = FocusZone::SearchBar,
                     RemoteKey::Down if !shelf_counts.is_empty() => self.focus = FocusZone::ShelfCard { shelf: 0, card: 0 },
                     RemoteKey::Select => self.selected_chip = index,
                     _ => {}
@@ -206,8 +304,7 @@ pub mod navigation {
                     }
                     RemoteKey::Left | RemoteKey::Back => {
                         self.rail_expanded = true;
-                        let sec_idx = NavSection::ALL.iter().position(|&s| s == self.active_section).unwrap_or(1);
-                        self.focus = FocusZone::SidebarRail { index: sec_idx };
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
                     }
                     RemoteKey::Right if card + 1 < shelf_counts.get(shelf).copied().unwrap_or(0) => {
                         let next_c = card + 1;
@@ -223,6 +320,9 @@ pub mod navigation {
                     RemoteKey::Up if chip_count > 0 => {
                         self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
                     }
+                    RemoteKey::Up => {
+                        self.focus = FocusZone::SearchBar;
+                    }
                     RemoteKey::Down if shelf + 1 < shelf_counts.len() => {
                         let next_s = shelf + 1;
                         if next_s >= self.shelf_scroll_y + 2 { self.shelf_scroll_y = next_s - 1; }
@@ -233,9 +333,20 @@ pub mod navigation {
                 },
                 FocusZone::SearchKeyboard { row, col } => match key {
                     RemoteKey::Up if row > 0 => self.focus = FocusZone::SearchKeyboard { row: row - 1, col },
-                    RemoteKey::Down if row < 4 => self.focus = FocusZone::SearchKeyboard { row: row + 1, col: col.min(if row + 1 == 4 { 2 } else { 7 }) },
+                    RemoteKey::Down if row < 4 => {
+                        self.focus = FocusZone::SearchKeyboard {
+                            row: row + 1,
+                            col: col.min(if row + 1 == 4 { 2 } else { 7 }),
+                        };
+                    }
+                    RemoteKey::Down => {
+                        self.focus = FocusZone::SearchFilter { index: col.min(rusttube_core::models::SearchFilter::ALL.len() - 1) };
+                    }
                     RemoteKey::Left if col > 0 => self.focus = FocusZone::SearchKeyboard { row, col: col - 1 },
-                    RemoteKey::Left | RemoteKey::Back => { self.rail_expanded = true; self.focus = FocusZone::SidebarRail { index: 0 }; }
+                    RemoteKey::Left | RemoteKey::Back => {
+                        self.rail_expanded = true;
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Search) };
+                    }
                     RemoteKey::Right => {
                         let max_c = if row == 4 { 2 } else { 7 };
                         if col < max_c {
@@ -243,6 +354,47 @@ pub mod navigation {
                         } else if search_results > 0 {
                             self.focus = FocusZone::SearchResult { index: 0 };
                         }
+                    }
+                    _ => {}
+                },
+                FocusZone::SearchFilter { index } => match key {
+                    RemoteKey::Left if index > 0 => self.focus = FocusZone::SearchFilter { index: index - 1 },
+                    RemoteKey::Left => {
+                        self.rail_expanded = true;
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Search) };
+                    }
+                    RemoteKey::Right if index + 1 < rusttube_core::models::SearchFilter::ALL.len() => {
+                        self.focus = FocusZone::SearchFilter { index: index + 1 };
+                    }
+                    RemoteKey::Right if search_results > 0 => {
+                        self.focus = FocusZone::SearchResult { index: 0 };
+                    }
+                    RemoteKey::Up => {
+                        self.focus = FocusZone::SearchKeyboard { row: 4, col: index.min(2) };
+                    }
+                    RemoteKey::Down if chip_count > 0 => {
+                        self.focus = FocusZone::SearchSuggestion { index: 0 };
+                    }
+                    RemoteKey::Back => {
+                        self.focus = FocusZone::SearchKeyboard { row: 0, col: 0 };
+                    }
+                    _ => {}
+                },
+                FocusZone::SearchSuggestion { index } => match key {
+                    RemoteKey::Up if index > 0 => self.focus = FocusZone::SearchSuggestion { index: index - 1 },
+                    RemoteKey::Up => self.focus = FocusZone::SearchFilter { index: 0 },
+                    RemoteKey::Down if index + 1 < chip_count => {
+                        self.focus = FocusZone::SearchSuggestion { index: index + 1 };
+                    }
+                    RemoteKey::Left => {
+                        self.rail_expanded = true;
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Search) };
+                    }
+                    RemoteKey::Right if search_results > 0 => {
+                        self.focus = FocusZone::SearchResult { index: 0 };
+                    }
+                    RemoteKey::Back => {
+                        self.focus = FocusZone::SearchKeyboard { row: 0, col: 0 };
                     }
                     _ => {}
                 },
@@ -285,10 +437,13 @@ pub mod navigation {
                     RemoteKey::Down if index + 1 < settings_count => self.focus = FocusZone::SettingsList { index: index + 1 },
                     RemoteKey::Left | RemoteKey::Back => {
                         self.rail_expanded = true;
-                        self.focus = FocusZone::SidebarRail { index: NavSection::ALL.len() - 1 };
+                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Settings) };
                     }
                     _ => {}
                 },
+                FocusZone::AccountPickerAvatar { .. }
+                | FocusZone::AccountPickerGear { .. }
+                | FocusZone::AccountPickerGuest => {}
             }
         }
     }
@@ -367,6 +522,9 @@ pub mod screens {
         pub feed_error: Option<&'a str>,
         pub device_code: Option<&'a DeviceCodePrompt>,
         pub account_name: Option<&'a str>,
+        pub active_account_idx: Option<usize>,
+        pub accounts: &'a [AuthTokens],
+        pub toast_message: Option<&'a str>,
         pub backend_name: &'a str,
         pub panel_data: Option<crate::panels::PanelData<'a>>,
         pub channel: Option<&'a ChannelPage>,
@@ -388,6 +546,9 @@ pub mod screens {
                 feed_error: None,
                 device_code: None,
                 account_name: None,
+                active_account_idx: None,
+                accounts: &[],
+                toast_message: None,
                 backend_name: "",
                 panel_data: None,
                 channel: None,
@@ -416,6 +577,7 @@ pub mod screens {
         dl.clear();
         match nav.screen {
             ActiveScreen::Splash => draw_splash(dl, nav.splash_progress),
+            ActiveScreen::AccountPicker => draw_account_picker(dl, nav, cfg, extra),
             ActiveScreen::Watch => draw_watch(dl, nav, cfg, watch, extra),
             ActiveScreen::ShortsPlayer => {
                 if let Some(item) = extra.shorts_items.get(extra.shorts_idx) {
@@ -445,6 +607,17 @@ pub mod screens {
             _ => {
                 draw_home_screen(dl, nav, cfg, feed, extra);
                 draw_sidebar(dl, nav, cfg, extra);
+            }
+        }
+
+        // Global non-watch toast notification (OAuth errors, account switch, etc.)
+        if !matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::Splash) {
+            if let Some(msg) = extra.toast_message {
+                let tw = measure_text(msg, 20.0, true);
+                let bw = (tw + 64.0).clamp(280.0, 1100.0);
+                let bx = (LOGICAL_WIDTH - bw) * 0.5;
+                dl.rounded_rect(bx, 984.0, bw, 56.0, 28.0, BG_TOAST, Some((1.5, BG_SURFACE_ELEVATED)));
+                dl.text_clipped(bx + 32.0, 1002.0, 20.0, TEXT_PRIMARY, true, msg, bw - 64.0);
             }
         }
     }
@@ -479,55 +652,202 @@ pub mod screens {
         dl.rounded_rect(lx, ly, load_w * p, 4.0, 2.0, [0xFF, 0x00, 0x00, alpha], None);
     }
 
+    /// 1:1 Official YouTube TV Account Picker («Кто смотрит?»).
+    fn draw_account_picker(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
+        let is_ru = cfg.language.code() == "ru";
+        dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, BG_CANVAS, None);
+
+        // Soft layered magenta/pink ambient wave glow in bottom-left corner (official YouTube TV art)
+        dl.circle(140.0, 1080.0, 520.0, [0x4A, 0x10, 0x38, 0x45]);
+        dl.circle(90.0, 1060.0, 390.0, [0x7E, 0x1A, 0x58, 0x62]);
+        dl.circle(320.0, 1040.0, 260.0, [0xB4, 0x34, 0x82, 0x7A]);
+        dl.circle(180.0, 960.0, 240.0, [0xD9, 0x5B, 0xA8, 0x88]);
+        dl.circle(60.0, 920.0, 210.0, [0xEC, 0x82, 0xC0, 0x92]);
+        dl.circle(260.0, 1070.0, 190.0, [0xF2, 0x9B, 0xCC, 0x78]);
+
+        // Top center YouTube logo
+        let logo_h = 40.0;
+        let logo_w = logo_h * 1.4285;
+        let word_w = measure_text("YouTube", 36.0, true);
+        let total_logo_w = logo_w + 10.0 + word_w;
+        let logo_x = (LOGICAL_WIDTH - total_logo_w) * 0.5;
+        dl.icon(IconKind::YoutubeBadge, logo_x + logo_w * 0.5, 92.0, logo_h, [0xFF, 0xFF, 0xFF, 0xFF]);
+        dl.text(logo_x + logo_w + 10.0, 74.0, 36.0, TEXT_PRIMARY, true, "YouTube");
+
+        // Center horizontal row of circular profile avatars + "Добавить аккаунт"
+        let acc_count = extra.accounts.len();
+        let total_items = acc_count + 1;
+        let radius = 108.0;
+        let step = 286.0;
+        let row_w = (total_items.saturating_sub(1) as f32) * step;
+        let start_cx = (LOGICAL_WIDTH - row_w) * 0.5;
+        let cy = 468.0;
+
+        for i in 0..total_items {
+            let cx = start_cx + (i as f32) * step;
+            let focused = matches!(nav.focus, FocusZone::AccountPickerAvatar { index } if index == i);
+            let gear_focused = matches!(nav.focus, FocusZone::AccountPickerGear { index } if index == i);
+
+            if focused {
+                // Crisp pure-white outer focus ring with subtle 4px dark gap
+                dl.circle(cx, cy, radius + 9.0, FOCUS_RING);
+                dl.circle(cx, cy, radius + 4.0, BG_CANVAS);
+            }
+
+            if i < acc_count {
+                let acc = &extra.accounts[i];
+                let name = acc.account_name.as_deref().unwrap_or("Аккаунт Google");
+                let col = account_avatar_color(i, name);
+                dl.circle(cx, cy, radius, col);
+
+                let initial = name.chars().next().unwrap_or('G').to_uppercase().to_string();
+                let iw = measure_text(&initial, 92.0, false);
+                dl.text(cx - iw * 0.5, cy - 48.0, 92.0, TEXT_PRIMARY, false, initial);
+                if acc.account_avatar_url.is_some() {
+                    dl.image(format!("acc:{}", i), cx - radius, cy - radius, radius * 2.0, radius * 2.0, radius);
+                }
+
+                // Name below avatar
+                let nw = measure_text(name, 24.0, true).min(248.0);
+                dl.text_clipped(cx - nw * 0.5, cy + radius + 28.0, 24.0, TEXT_PRIMARY, true, name, 248.0);
+
+                // @handle below name
+                if let Some(ref handle) = acc.account_handle {
+                    let hw = measure_text(handle, 17.0, false).min(248.0);
+                    dl.text_clipped(cx - hw * 0.5, cy + radius + 62.0, 17.0, TEXT_SECONDARY, false, handle, 248.0);
+                }
+
+                // Small circular settings gear button under focused account (or when gear itself is focused)
+                if focused || gear_focused {
+                    let gy = cy + radius + 126.0;
+                    let g_bg = if gear_focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                    let g_fg = if gear_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                    if gear_focused {
+                        dl.circle(cx, gy, 30.0, FOCUS_RING);
+                    }
+                    dl.circle(cx, gy, 26.0, g_bg);
+                    dl.icon(IconKind::Settings, cx, gy, 24.0, g_fg);
+                    if gear_focused {
+                        let hint = if is_ru { "Нажмите OK, чтобы удалить аккаунт" } else { "Press OK to remove account" };
+                        let hw = measure_text(hint, 17.0, false);
+                        dl.text(cx - hw * 0.5, gy + 38.0, 17.0, TEXT_SECONDARY, false, hint);
+                    }
+                }
+            } else {
+                // "Добавить аккаунт" circle with centered '+' SVG icon
+                dl.circle(cx, cy, radius, BG_SURFACE);
+                dl.icon(IconKind::Plus, cx, cy, 78.0, TEXT_PRIMARY);
+
+                let add_lbl = if is_ru { "Добавить аккаунт" } else { "Add account" };
+                let aw = measure_text(add_lbl, 23.0, true).min(256.0);
+                dl.text_clipped(cx - aw * 0.5, cy + radius + 28.0, 23.0, TEXT_PRIMARY, true, add_lbl, 256.0);
+            }
+        }
+
+        // Bottom center pill: "Войти как гость"
+        let guest_lbl = if is_ru { "Войти как гость" } else { "Use signed out" };
+        let guest_focused = matches!(nav.focus, FocusZone::AccountPickerGuest);
+        let gw = 276.0;
+        let gh = 56.0;
+        let gx = (LOGICAL_WIDTH - gw) * 0.5;
+        let gy = 856.0;
+        let g_bg = if guest_focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+        let g_fg = if guest_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+        let g_stroke = if guest_focused { Some((3.0, FOCUS_RING)) } else { None };
+        dl.rounded_rect(gx, gy, gw, gh, 28.0, g_bg, g_stroke);
+        let tw = measure_text(guest_lbl, 21.0, true);
+        dl.text(gx + (gw - tw) * 0.5, gy + 17.0, 21.0, g_fg, true, guest_lbl);
+
+        // OAuth2 TV Device Code activation modal overlay
+        if let Some(dc) = extra.device_code {
+            draw_device_code_modal(dl, dc, is_ru);
+        }
+    }
+
+    fn draw_device_code_modal(dl: &mut DrawList, dc: &DeviceCodePrompt, is_ru: bool) {
+        dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0, 0, 0, 185], None);
+        let mw = 740.0;
+        let mh = 430.0;
+        let mx = (LOGICAL_WIDTH - mw) * 0.5;
+        let my = (LOGICAL_HEIGHT - mh) * 0.5;
+        dl.rounded_rect(mx, my, mw, mh, 24.0, [0x18, 0x1A, 0x20, 0xFF], Some((3.0, FOCUS_RING)));
+
+        let title = if is_ru { "Вход в аккаунт YouTube" } else { "Sign in to YouTube" };
+        let step1 = if is_ru { "1. Откройте на телефоне или компьютере:" } else { "1. Visit on your phone or computer:" };
+        let step2 = if is_ru { "2. Введите код активации:" } else { "2. Enter activation code:" };
+        let wait = if is_ru { "Ожидание подтверждения... (Назад — отмена)" } else { "Waiting for confirmation... (Back to cancel)" };
+
+        dl.text(mx + 44.0, my + 38.0, 30.0, TEXT_PRIMARY, true, title);
+        dl.text(mx + 44.0, my + 104.0, 22.0, TEXT_SECONDARY, false, step1);
+        dl.text(mx + 44.0, my + 140.0, 28.0, TEXT_PRIMARY, true, &dc.verification_url);
+        dl.text(mx + 44.0, my + 202.0, 22.0, TEXT_SECONDARY, false, step2);
+        dl.rounded_rect(mx + 44.0, my + 242.0, mw - 88.0, 92.0, 16.0, BG_CANVAS, Some((1.5, DIVIDER)));
+        let cw = measure_text(&dc.user_code, 52.0, true);
+        dl.text(mx + (mw - cw) * 0.5, my + 262.0, 52.0, TEXT_PRIMARY, true, &dc.user_code);
+        dl.text(mx + 44.0, my + 368.0, 19.0, TEXT_SECONDARY, false, wait);
+    }
+
     fn draw_top_brand(dl: &mut DrawList) {
-        dl.icon(IconKind::YoutubeBadge, 1710.0, 56.0, 32.0, [0xFF, 0xFF, 0xFF, 0xFF]);
-        dl.text(1742.0, 39.0, 31.0, TEXT_PRIMARY, true, "YouTube");
+        dl.icon(IconKind::YoutubeBadge, 1712.0, 68.0, 34.0, [0xFF, 0xFF, 0xFF, 0xFF]);
+        dl.text(1746.0, 50.0, 32.0, TEXT_PRIMARY, true, "YouTube");
     }
 
     fn draw_home_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, feed: &FeedPage, extra: &FrameExtra<'_>) {
         let s = strings(cfg.language);
         let left = if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT };
 
+        // Top Search pill (matches official YouTube TV: clean dark slate pill with "Поиск" / "Search")
         let sb_focused = matches!(nav.focus, FocusZone::SearchBar);
         let sb_bg = if sb_focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
         let sb_fg = if sb_focused { TEXT_ON_LIGHT } else { TEXT_SECONDARY };
-        dl.rounded_rect(left, 30.0, 620.0, 52.0, 26.0, sb_bg, if sb_focused { Some((3.0, FOCUS_RING)) } else { None });
-        dl.icon(IconKind::Search, left + 30.0, 56.0, 24.0, sb_fg);
-        dl.text(left + 58.0, 44.0, 22.0, sb_fg, false, s.nav_search);
+        dl.rounded_rect(left, 40.0, 560.0, 56.0, 28.0, sb_bg, if sb_focused { Some((3.0, FOCUS_RING)) } else { None });
+        dl.text(left + 28.0, 56.0, 22.0, sb_fg, sb_focused, s.search_placeholder);
 
         draw_top_brand(dl);
 
-        let mut cx = left;
-        for (i, chip) in feed.chips.iter().enumerate() {
-            let focused = matches!(nav.focus, FocusZone::CategoryChips { index } if index == i);
-            let active = i == nav.selected_chip || chip.selected;
-            let tw = measure_text(&chip.title, 20.0, focused || active);
-            let w = (tw + 44.0).max(86.0);
-            if cx + w > LOGICAL_WIDTH - 40.0 { break; }
-            let bg = if focused || active { BG_CHIP_ACTIVE } else { BG_SURFACE };
-            let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            let stroke = if focused { Some((3.0, FOCUS_RING)) } else { None };
-            dl.rounded_rect(cx, 102.0, w, 44.0, 22.0, bg, stroke);
-            dl.text(cx + 22.0, 113.0, 20.0, fg, focused || active, &chip.title);
-            cx += w + 14.0;
+        let has_chips = !feed.chips.is_empty();
+        if has_chips {
+            let mut cx = left;
+            for (i, chip) in feed.chips.iter().enumerate() {
+                let focused = matches!(nav.focus, FocusZone::CategoryChips { index } if index == i);
+                let active = i == nav.selected_chip || chip.selected;
+                let tw = measure_text(&chip.title, 19.0, focused || active);
+                let w = (tw + 40.0).max(80.0);
+                if cx + w > LOGICAL_WIDTH - 40.0 { break; }
+                let bg = if focused || active { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let stroke = if focused { Some((3.0, FOCUS_RING)) } else { None };
+                dl.rounded_rect(cx, 112.0, w, 42.0, 21.0, bg, stroke);
+                dl.text(cx + 20.0, 122.0, 19.0, fg, focused || active, &chip.title);
+                cx += w + 12.0;
+            }
         }
+
+        let shelf_base_y = if has_chips { 174.0 } else { 128.0 };
 
         if feed.shelves.is_empty() {
             if let Some(err) = extra.feed_error {
-                dl.rounded_rect(left, 220.0, 960.0, 180.0, 20.0, BG_SURFACE, Some((2.0, YT_RED)));
+                dl.rounded_rect(left, 220.0, 980.0, 186.0, 20.0, BG_SURFACE, Some((2.0, YT_RED)));
                 dl.text(left + 36.0, 256.0, 28.0, TEXT_PRIMARY, true, "Нет подключения к YouTube");
-                dl.text_clipped(left + 36.0, 304.0, 20.0, TEXT_SECONDARY, false, err, 888.0);
-                dl.text(left + 36.0, 348.0, 20.0, TEXT_PRIMARY, true, "Нажмите OK для повторной загрузки");
+                dl.text_clipped(left + 36.0, 304.0, 20.0, TEXT_SECONDARY, false, err, 908.0);
+                dl.text(left + 36.0, 352.0, 20.0, TEXT_PRIMARY, true, "Нажмите OK для повторной загрузки или Влево для меню");
+            } else if !extra.feed_loading && matches!(nav.active_section, NavSection::Subscriptions | NavSection::Library) && extra.account_name.is_none() {
+                dl.rounded_rect(left, 220.0, 920.0, 190.0, 20.0, BG_SURFACE, None);
+                dl.icon(IconKind::User, left + 68.0, 288.0, 52.0, TEXT_PRIMARY);
+                dl.text(left + 120.0, 260.0, 28.0, TEXT_PRIMARY, true, "Войдите в аккаунт Google");
+                dl.text(left + 120.0, 304.0, 20.0, TEXT_SECONDARY, false, "Чтобы видеть ваши подписки, историю и плейлисты YouTube.");
+                dl.text(left + 120.0, 348.0, 20.0, TEXT_PRIMARY, true, "Нажмите Влево → профиль вверху для входа через youtube.com/activate");
             } else {
-                dl.text(left, 178.0, 28.0, TEXT_SECONDARY, true, "Загрузка ленты YouTube...");
+                // Dark YouTube TV skeleton cards while real feed loads
+                dl.text(left, shelf_base_y, 26.0, TEXT_SECONDARY, true, "Загрузка ленты YouTube...");
                 for row in 0..2 {
-                    let sy = 222.0 + (row as f32) * SHELF_STEP_Y;
+                    let sy = shelf_base_y + 44.0 + (row as f32) * SHELF_STEP_Y;
+                    if sy > LOGICAL_HEIGHT { break; }
                     for col in 0..3 {
                         let x = left + (col as f32) * (CARD_W + CARD_GAP);
-                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 16.0, [0x1E, 0x1E, 0x1E, 0xFF], None);
-                        dl.circle(x + 20.0, sy + CARD_H + 34.0, 20.0, [0x22, 0x22, 0x22, 0xFF]);
-                        dl.rounded_rect(x + 52.0, sy + CARD_H + 18.0, 340.0, 18.0, 6.0, [0x22, 0x22, 0x22, 0xFF], None);
-                        dl.rounded_rect(x + 52.0, sy + CARD_H + 46.0, 210.0, 14.0, 6.0, [0x1C, 0x1C, 0x1C, 0xFF], None);
+                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 16.0, [0x1C, 0x1E, 0x24, 0xFF], None);
+                        dl.rounded_rect(x, sy + CARD_H + 18.0, 420.0, 20.0, 6.0, [0x20, 0x22, 0x28, 0xFF], None);
+                        dl.rounded_rect(x, sy + CARD_H + 50.0, 240.0, 15.0, 6.0, [0x1A, 0x1C, 0x22, 0xFF], None);
                     }
                 }
             }
@@ -535,74 +855,95 @@ pub mod screens {
         }
 
         for (vis_idx, (si, shelf)) in feed.shelves.iter().enumerate().skip(nav.shelf_scroll_y).take(3).enumerate() {
-            let sy = 178.0 + (vis_idx as f32) * SHELF_STEP_Y;
+            let sy = shelf_base_y + (vis_idx as f32) * SHELF_STEP_Y;
             if sy > LOGICAL_HEIGHT { break; }
-            dl.text(left, sy, 28.0, TEXT_PRIMARY, true, &shelf.title);
-            let scroll_c = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) { nav.card_scroll_x } else { 0 };
+            dl.text(left, sy, 26.0, TEXT_PRIMARY, true, &shelf.title);
+            let scroll_c = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) {
+                nav.card_scroll_x
+            } else {
+                0
+            };
             for (vis_c, (ci, item)) in shelf.items.iter().enumerate().skip(scroll_c).take(4).enumerate() {
                 let card_x = left + (vis_c as f32) * (CARD_W + CARD_GAP);
                 if card_x > LOGICAL_WIDTH { break; }
                 let focused = matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, card: fc } if fs == si && fc == ci);
-                draw_video_card(dl, item, card_x, sy + 44.0, focused, s.badge_live, s.badge_mix);
+                draw_video_card(dl, item, card_x, sy + 44.0, CARD_W, CARD_H, focused, s.badge_live, s.badge_mix);
             }
         }
     }
 
-    fn draw_video_card(dl: &mut DrawList, item: &VideoItem, x: f32, y: f32, focused: bool, live_lbl: &str, mix_lbl: &str) {
-        let stroke = if focused { Some((4.0, FOCUS_RING)) } else { None };
-        dl.rounded_rect(x, y, CARD_W, CARD_H, 16.0, BG_SURFACE, stroke);
+    fn draw_video_card(
+        dl: &mut DrawList,
+        item: &VideoItem,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        focused: bool,
+        live_lbl: &str,
+        mix_lbl: &str,
+    ) {
+        let pad = if focused { 3.0 } else { 0.0 };
+        let rx = x - pad;
+        let ry = y - pad;
+        let rw = w + pad * 2.0;
+        let rh = h + pad * 2.0;
+
+        dl.rounded_rect(rx, ry, rw, rh, 16.0, [0x1E, 0x20, 0x26, 0xFF], None);
         if !item.thumbnail_url.is_empty() {
-            dl.image(&item.video_id, x, y, CARD_W, CARD_H, 16.0);
+            dl.image(&item.video_id, rx, ry, rw, rh, 16.0);
         } else {
-            dl.gradient_rect(x, y, CARD_W, CARD_H, 16.0, [0x2C, 0x2C, 0x34, 0xFF], [0x18, 0x18, 0x1D, 0xFF]);
+            // Subtle dark placeholder gradient for offline verification cards
+            dl.gradient_rect(rx, ry, rw, rh, 16.0, [0x2A, 0x2D, 0x36, 0xFF], [0x17, 0x19, 0x1F, 0xFF]);
         }
-        if focused {
-            dl.rounded_rect(x, y, CARD_W, CARD_H, 16.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
-        }
-        dl.gradient_rect(x, y + CARD_H - 64.0, CARD_W, 64.0, 16.0, [0, 0, 0, 0], [0, 0, 0, 140]);
+        dl.gradient_rect(rx, ry + rh - 60.0, rw, 60.0, 16.0, [0, 0, 0, 0], [0, 0, 0, 130]);
 
         if item.watched_progress > 0.01 {
-            dl.rounded_rect(x + 8.0, y + CARD_H - 7.0, (CARD_W - 16.0) * item.watched_progress.clamp(0.0, 1.0), 4.0, 2.0, YT_RED, None);
+            dl.rounded_rect(
+                rx + 8.0,
+                ry + rh - 7.0,
+                (rw - 16.0) * item.watched_progress.clamp(0.0, 1.0),
+                4.0,
+                2.0,
+                YT_RED,
+                None,
+            );
         }
 
         if item.is_live {
             let bw = measure_text(live_lbl, 16.0, true) + 28.0;
-            dl.rounded_rect(x + CARD_W - bw - 12.0, y + CARD_H - 38.0, bw, 26.0, 6.0, YT_LIVE_RED, None);
-            dl.circle(x + CARD_W - bw - 1.0, y + CARD_H - 25.0, 4.0, TEXT_PRIMARY);
-            dl.text(x + CARD_W - bw + 8.0, y + CARD_H - 33.0, 16.0, TEXT_PRIMARY, true, live_lbl);
+            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 38.0, bw, 26.0, 6.0, YT_LIVE_RED, None);
+            dl.circle(rx + rw - bw - 1.0, ry + rh - 25.0, 4.0, TEXT_PRIMARY);
+            dl.text(rx + rw - bw + 8.0, ry + rh - 33.0, 16.0, TEXT_PRIMARY, true, live_lbl);
         } else if item.is_mix {
             let bw = measure_text(mix_lbl, 16.0, true) + 20.0;
-            dl.rounded_rect(x + CARD_W - bw - 12.0, y + CARD_H - 38.0, bw, 26.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(x + CARD_W - bw - 2.0, y + CARD_H - 33.0, 16.0, TEXT_PRIMARY, true, mix_lbl);
+            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 38.0, bw, 26.0, 6.0, BG_BADGE_DURATION, None);
+            dl.text(rx + rw - bw - 2.0, ry + rh - 33.0, 16.0, TEXT_PRIMARY, true, mix_lbl);
         } else if let Some(ref dur) = item.duration_text {
             let bw = measure_text(dur, 16.0, true) + 18.0;
-            dl.rounded_rect(x + CARD_W - bw - 12.0, y + CARD_H - 38.0, bw, 26.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(x + CARD_W - bw - 3.0, y + CARD_H - 33.0, 16.0, TEXT_PRIMARY, true, dur);
+            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 38.0, bw, 26.0, 6.0, BG_BADGE_DURATION, None);
+            dl.text(rx + rw - bw - 3.0, ry + rh - 33.0, 16.0, TEXT_PRIMARY, true, dur);
         }
 
-        let meta_y = y + CARD_H + 14.0;
-        let av_cx = x + 20.0;
-        let av_cy = meta_y + 22.0;
-        dl.circle(av_cx, av_cy, 20.0, avatar_color(&item.channel_name));
-        if let Some(ch) = item.channel_name.chars().next() {
-            let s_ch = ch.to_uppercase().to_string();
-            let cw = measure_text(&s_ch, 19.0, true);
-            dl.text(av_cx - cw * 0.5, av_cy - 10.0, 19.0, TEXT_PRIMARY, true, s_ch);
+        // Crisp 4.5px pure white focus border (official YouTube TV style)
+        if focused {
+            dl.rounded_rect(rx, ry, rw, rh, 16.0, [0, 0, 0, 0], Some((4.5, FOCUS_RING)));
         }
 
-        let text_x = x + 52.0;
-        let text_w = CARD_W - 54.0;
-        let (line1, line2) = wrap_two_lines(&item.title, 21.0, true, text_w);
-        dl.text_clipped(text_x, meta_y, 21.0, TEXT_PRIMARY, true, line1, text_w);
+        // Clean left-aligned metadata under thumbnail (matches official YouTube TV 1:1)
+        let meta_y = y + h + 16.0;
+        let text_w = w - 8.0;
+        let (line1, line2) = wrap_two_lines(&item.title, 23.0, true, text_w);
+        dl.text_clipped(x, meta_y, 23.0, TEXT_PRIMARY, true, line1, text_w);
         let sub_y = if !line2.is_empty() {
-            dl.text_clipped(text_x, meta_y + 27.0, 21.0, TEXT_PRIMARY, true, line2, text_w);
-            meta_y + 56.0
+            dl.text_clipped(x, meta_y + 29.0, 23.0, TEXT_PRIMARY, true, line2, text_w);
+            meta_y + 62.0
         } else {
-            meta_y + 30.0
+            meta_y + 34.0
         };
 
         if !item.channel_name.is_empty() {
-            dl.text_clipped(text_x, sub_y, 17.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
+            dl.text_clipped(x, sub_y, 18.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
         }
         let mut stats = String::new();
         if let Some(ref v) = item.views_text { stats.push_str(v); }
@@ -611,69 +952,98 @@ pub mod screens {
             stats.push_str(p);
         }
         if !stats.is_empty() {
-            dl.text_clipped(text_x, sub_y + 22.0, 16.0, TEXT_SECONDARY, false, stats, text_w);
+            dl.text_clipped(x, sub_y + 24.0, 18.0, TEXT_SECONDARY, false, stats, text_w);
         }
     }
 
+    /// 1:1 Official YouTube TV Sidebar (collapsed 96px icon rail & expanded 340px 10-item menu).
     fn draw_sidebar(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
         let s = strings(cfg.language);
-        let rw = if nav.rail_expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W };
-        let bg = if nav.rail_expanded { BG_RAIL_EXPANDED } else { BG_RAIL_COLLAPSED };
-        dl.rounded_rect(0.0, 0.0, rw, LOGICAL_HEIGHT, 0.0, bg, None);
-        if nav.rail_expanded {
-            dl.gradient_rect(rw, 0.0, 36.0, LOGICAL_HEIGHT, 0.0, [0, 0, 0, 130], [0, 0, 0, 130]);
+        let expanded = nav.rail_expanded;
+        let rw = if expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W };
+        dl.rounded_rect(0.0, 0.0, rw, LOGICAL_HEIGHT, 0.0, BG_CANVAS, None);
+        if expanded {
+            // Subtle 1px vertical separator on right edge of expanded sidebar
+            dl.rounded_rect(rw - 1.0, 0.0, 1.0, LOGICAL_HEIGHT, 0.0, DIVIDER, None);
         }
 
-        dl.icon(IconKind::User, 52.0, 56.0, 42.0, [0x4E, 0x8F, 0xDF, 0xFF]);
-        if nav.rail_expanded {
-            dl.text(92.0, 44.0, 22.0, TEXT_PRIMARY, true, extra.account_name.unwrap_or("Войти"));
+        // Index 0: Account Profile row
+        let acc_focused = matches!(nav.focus, FocusZone::SidebarRail { index: 0 });
+        let acc_cy = 68.0;
+        let icon_cx = if expanded { 56.0 } else { 48.0 };
+        if expanded && acc_focused {
+            dl.rounded_rect(20.0, 40.0, rw - 40.0, 56.0, 16.0, BG_CHIP_ACTIVE, None);
+        }
+        if let Some(name) = extra.account_name {
+            let color_idx = extra.active_account_idx.unwrap_or(0);
+            dl.circle(icon_cx, acc_cy, 20.0, account_avatar_color(color_idx, name));
+            let ch = name.chars().next().unwrap_or('G').to_uppercase().to_string();
+            let cw = measure_text(&ch, 19.0, true);
+            dl.text(icon_cx - cw * 0.5, acc_cy - 10.0, 19.0, TEXT_PRIMARY, true, ch);
+            if let Some(idx) = extra.active_account_idx {
+                if extra.accounts.get(idx).and_then(|a| a.account_avatar_url.as_ref()).is_some() {
+                    dl.image(format!("acc:{}", idx), icon_cx - 20.0, acc_cy - 20.0, 40.0, 40.0, 20.0);
+                }
+            }
+        } else {
+            let u_bg = if acc_focused { [0x22, 0x26, 0x2E, 0xFF] } else { BG_SURFACE };
+            dl.circle(icon_cx, acc_cy, 20.0, u_bg);
+            dl.icon(IconKind::User, icon_cx, acc_cy, 24.0, TEXT_PRIMARY);
+        }
+        if expanded {
+            let acc_fg = if acc_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+            dl.text_clipped(96.0, 56.0, 21.0, acc_fg, true, extra.account_name.unwrap_or("Войти"), rw - 124.0);
         }
 
-        let entries: [(NavSection, IconKind, &str, f32); 7] = [
-            (NavSection::Search, IconKind::Search, s.nav_search, 146.0),
-            (NavSection::Home, IconKind::Home, s.nav_home, 214.0),
-            (NavSection::Shorts, IconKind::Shorts, s.nav_shorts, 304.0),
-            (NavSection::Subscriptions, IconKind::Subscriptions, s.nav_subscriptions, 372.0),
-            (NavSection::Music, IconKind::Music, s.nav_music, 462.0),
-            (NavSection::Library, IconKind::Library, s.nav_library, 530.0),
-            (NavSection::Settings, IconKind::Settings, s.nav_settings, 976.0),
+        // Indices 1..=9: Official 9 YouTube TV sections in exact order
+        let entries: [(NavSection, IconKind, &str, f32); 9] = [
+            (NavSection::Search, IconKind::Search, s.nav_search, 128.0),
+            (NavSection::Home, IconKind::Home, s.nav_home, 192.0),
+            (NavSection::Shorts, IconKind::Shorts, s.nav_shorts, 256.0),
+            (NavSection::Subscriptions, IconKind::Subscriptions, s.nav_subscriptions, 320.0),
+            (NavSection::Library, IconKind::Library, s.nav_library, 384.0),
+            (NavSection::Gaming, IconKind::Gaming, s.nav_gaming, 476.0),
+            (NavSection::Music, IconKind::Music, s.nav_music, 540.0),
+            (NavSection::Sports, IconKind::Sports, s.nav_sports, 604.0),
+            (NavSection::Settings, IconKind::Settings, s.nav_settings, 956.0),
         ];
 
-        if nav.rail_expanded {
-            dl.rounded_rect(24.0, 276.0, rw - 48.0, 1.5, 0.0, DIVIDER, None);
-            dl.rounded_rect(24.0, 434.0, rw - 48.0, 1.5, 0.0, DIVIDER, None);
-        } else {
-            dl.rounded_rect(30.0, 276.0, 44.0, 1.5, 0.0, DIVIDER, None);
-            dl.rounded_rect(30.0, 434.0, 44.0, 1.5, 0.0, DIVIDER, None);
+        // Single thin horizontal divider between Библиотека and Видеоигры (exact match to reference)
+        if expanded {
+            dl.rounded_rect(24.0, 456.0, rw - 48.0, 1.0, 0.0, DIVIDER, None);
         }
 
         for (i, &(sec, icon, label, y)) in entries.iter().enumerate() {
-            let focused = matches!(nav.focus, FocusZone::SidebarRail { index } if index == i);
+            let rail_idx = i + 1;
+            let focused = matches!(nav.focus, FocusZone::SidebarRail { index } if index == rail_idx);
             let active = nav.active_section == sec;
-            let pill_x = 18.0;
-            let pill_w = if nav.rail_expanded { rw - 36.0 } else { 68.0 };
-            if focused {
-                dl.rounded_rect(pill_x, y, pill_w, 56.0, 28.0, BG_CHIP_ACTIVE, None);
-            } else if active {
-                dl.rounded_rect(pill_x, y, pill_w, 56.0, 28.0, BG_SURFACE, None);
+
+            if expanded && focused {
+                dl.rounded_rect(20.0, y, rw - 40.0, 54.0, 16.0, BG_CHIP_ACTIVE, None);
             }
-            let fg = if focused { TEXT_ON_LIGHT } else if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-            dl.icon(icon, 52.0, y + 28.0, 28.0, fg);
-            if nav.rail_expanded {
-                dl.text(92.0, y + 16.0, 22.0, fg, focused || active, label);
+            let fg = if expanded && focused {
+                TEXT_ON_LIGHT
+            } else if active {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            dl.icon(icon, icon_cx, y + 27.0, 27.0, fg);
+            if expanded {
+                dl.text_clipped(96.0, y + 15.0, 21.0, fg, focused || active, label, rw - 124.0);
             }
         }
     }
 
     fn draw_search_screen(dl: &mut DrawList, nav: &NavigationState, feed: &FeedPage, query: &str, extra: &FrameExtra<'_>) {
-        let left = CONTENT_LEFT + 16.0;
+        let left = if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT + 12.0 };
         draw_top_brand(dl);
 
-        dl.rounded_rect(left, 44.0, 1100.0, 62.0, 31.0, BG_SURFACE, None);
-        dl.icon(IconKind::Search, left + 34.0, 75.0, 26.0, TEXT_SECONDARY);
+        dl.rounded_rect(left, 40.0, 1080.0, 58.0, 29.0, BG_SURFACE, None);
+        dl.icon(IconKind::Search, left + 32.0, 69.0, 25.0, TEXT_SECONDARY);
         let disp = if query.is_empty() { "Поиск на YouTube..." } else { query };
         let col = if query.is_empty() { TEXT_SECONDARY } else { TEXT_PRIMARY };
-        dl.text(left + 68.0, 61.0, 26.0, col, !query.is_empty(), disp);
+        dl.text(left + 64.0, 55.0, 25.0, col, !query.is_empty(), disp);
 
         let rows_en: [&[&str]; 4] = [
             &["A", "B", "C", "D", "E", "F", "G", "BS"],
@@ -700,8 +1070,8 @@ pub mod screens {
         };
 
         let kx0 = left;
-        let ky0 = 156.0;
-        let cell = 74.0;
+        let ky0 = 148.0;
+        let cell = 72.0;
         let gap = 10.0;
 
         for (r, row) in rows.iter().enumerate() {
@@ -716,46 +1086,53 @@ pub mod screens {
                     dl.icon(IconKind::Backspace, x + cell * 0.5, y + cell * 0.5, 28.0, fg);
                 } else {
                     let tw = measure_text(lbl, 24.0, true);
-                    dl.text(x + (cell - tw) * 0.5, y + 24.0, 24.0, fg, true, lbl);
+                    dl.text(x + (cell - tw) * 0.5, y + 23.0, 24.0, fg, true, lbl);
                 }
             }
         }
 
         let actions = ["ПРОБЕЛ", "ОЧИСТИТЬ", "ПОИСК"];
-        let aw = 212.0;
+        let aw = 206.0;
         let ay = ky0 + 4.0 * (cell + gap) + 8.0;
         for (c, &lbl) in actions.iter().enumerate() {
             let focused = matches!(nav.focus, FocusZone::SearchKeyboard { row: 4, col: fc } if fc == c);
             let x = kx0 + (c as f32) * (aw + 14.0);
             let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE_ELEVATED };
             let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            dl.rounded_rect(x, ay, aw, 64.0, 12.0, bg, None);
+            dl.rounded_rect(x, ay, aw, 62.0, 12.0, bg, None);
             let tw = measure_text(lbl, 20.0, true);
-            dl.text(x + (aw - tw) * 0.5, ay + 20.0, 20.0, fg, true, lbl);
+            dl.text(x + (aw - tw) * 0.5, ay + 19.0, 20.0, fg, true, lbl);
         }
 
+        // Search filter chips & live autocomplete suggestions under keyboard
         let mut fx = left;
-        let fy = ay + 84.0;
-        for f in SearchFilter::ALL {
+        let fy = ay + 82.0;
+        for (fi, f) in SearchFilter::ALL.iter().copied().enumerate() {
+            let focused = matches!(nav.focus, FocusZone::SearchFilter { index } if index == fi);
             let active = extra.search_filter == f;
-            let bg = if active { BG_CHIP_ACTIVE } else { BG_SURFACE };
-            let fg = if active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            let w = (measure_text(f.label_ru(), 18.0, true) + 34.0).max(96.0);
-            dl.rounded_rect(fx, fy, w, 40.0, 20.0, bg, None);
-            dl.text(fx + 17.0, fy + 10.0, 18.0, fg, active, f.label_ru());
+            let bg = if focused || active { BG_CHIP_ACTIVE } else { BG_SURFACE };
+            let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+            let stroke = if focused { Some((3.0, FOCUS_RING)) } else { None };
+            let w = (measure_text(f.label_ru(), 18.0, true) + 32.0).max(90.0);
+            dl.rounded_rect(fx, fy, w, 38.0, 19.0, bg, stroke);
+            dl.text(fx + 16.0, fy + 9.0, 18.0, fg, focused || active, f.label_ru());
             fx += w + 10.0;
         }
         if !extra.search_suggestions.is_empty() {
-            dl.text(left, fy + 58.0, 19.0, TEXT_SECONDARY, true, "Подсказки:");
+            dl.text(left, fy + 56.0, 19.0, TEXT_SECONDARY, true, "Подсказки:");
             for (si, sug) in extra.search_suggestions.iter().take(5).enumerate() {
-                let sy = fy + 90.0 + si as f32 * 44.0;
-                dl.rounded_rect(left, sy, 660.0, 38.0, 10.0, BG_SURFACE, None);
-                dl.text_clipped(left + 16.0, sy + 9.0, 19.0, TEXT_PRIMARY, false, sug, 628.0);
+                let focused = matches!(nav.focus, FocusZone::SearchSuggestion { index } if index == si);
+                let sy = fy + 88.0 + si as f32 * 44.0;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let stroke = if focused { Some((2.5, FOCUS_RING)) } else { None };
+                dl.rounded_rect(left, sy, 646.0, 38.0, 10.0, bg, stroke);
+                dl.text_clipped(left + 16.0, sy + 9.0, 19.0, fg, focused, sug, 614.0);
             }
         }
 
-        let rx = left + 706.0;
-        dl.text(rx, 156.0, 26.0, TEXT_PRIMARY, true, "Результаты поиска");
+        let rx = left + 688.0;
+        dl.text(rx, 148.0, 26.0, TEXT_PRIMARY, true, "Результаты поиска");
         if let Some(shelf) = feed.shelves.first() {
             let focused_row = match nav.focus {
                 FocusZone::SearchResult { index } => index / 2,
@@ -763,20 +1140,23 @@ pub mod screens {
             };
             let scroll_row = focused_row.saturating_sub(1);
             let skip_items = scroll_row * 2;
+            let sr_w = 508.0;
+            let sr_h = 286.0;
             for (vis_i, item) in shelf.items.iter().skip(skip_items).take(4).enumerate() {
                 let abs_i = skip_items + vis_i;
                 let col_i = vis_i % 2;
                 let row_i = vis_i / 2;
-                let cx = rx + (col_i as f32) * 518.0;
-                let cy = 204.0 + (row_i as f32) * 412.0;
+                let cx = rx + (col_i as f32) * (sr_w + 26.0);
+                let cy = 196.0 + (row_i as f32) * 424.0;
                 let focused = matches!(nav.focus, FocusZone::SearchResult { index } if index == abs_i);
-                draw_video_card(dl, item, cx, cy, focused, "ЭФИР", "Джем");
+                draw_video_card(dl, item, cx, cy, sr_w, sr_h, focused, "ЭФИР", "Джем");
             }
         }
     }
 
     fn draw_watch(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, watch: Option<&WatchOverlayState<'_>>, extra: &FrameExtra<'_>) {
         let w = match watch { Some(w) => w, None => return };
+        // Transparent center so LG webOS hardware video plane shines through behind the OSD
         if w.show_osd {
             dl.gradient_rect(0.0, 0.0, LOGICAL_WIDTH, 220.0, 0.0, [0, 0, 0, 215], [0, 0, 0, 0]);
             dl.gradient_rect(0.0, 740.0, LOGICAL_WIDTH, 340.0, 0.0, [0, 0, 0, 0], [0, 0, 0, 235]);
@@ -815,6 +1195,7 @@ pub mod screens {
             dl.icon(IconKind::Shield, bx + 34.0, 78.0, 26.0, [0x00, 0xD4, 0x00, 0xFF]);
             dl.text(bx + 60.0, 66.0, 20.0, TEXT_PRIMARY, true, toast);
         }
+
         if let Some(prompt) = w.sponsor_prompt {
             crate::panels::draw_sponsor_prompt(dl, prompt);
         }
@@ -822,7 +1203,7 @@ pub mod screens {
         if !w.show_osd { return; }
 
         dl.text_clipped(72.0, 48.0, 34.0, TEXT_PRIMARY, true, &w.info.title, 1280.0);
-        dl.circle(92.0, 118.0, 20.0, avatar_color(&w.info.channel_name));
+        dl.circle(92.0, 118.0, 20.0, account_avatar_color(0, &w.info.channel_name));
         dl.text(124.0, 106.0, 22.0, TEXT_SECONDARY, false, &w.info.channel_name);
 
         let dur = w.info.length_secs.max(1.0);
@@ -925,7 +1306,8 @@ pub mod screens {
     }
 
     fn draw_settings_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
-        let left = CONTENT_LEFT + 32.0;
+        let left = if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT + 32.0 };
+        let is_ru = cfg.language.code() == "ru";
         draw_top_brand(dl);
         dl.text(left, 56.0, 36.0, TEXT_PRIMARY, true, "Настройки");
 
@@ -935,10 +1317,9 @@ pub mod screens {
         } else {
             "Выключены (нажмите OK для включения)".into()
         };
-        let lang_desc = format!("{} ({})", if cfg.language.code() == "ru" { "Русский" } else { "English" }, cfg.region_code);
-        let about_desc = format!("RustTube v0.5.0 • {} • Кэш {} МБ", if extra.backend_name.is_empty() { "NDL DirectMedia v1" } else { extra.backend_name }, cfg.texture_cache_mb);
-        let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {}", a)).unwrap_or_else(|| "Нажмите OK для входа через youtube.com/activate".into());
-
+        let lang_desc = format!("{} ({})", if is_ru { "Русский" } else { "English" }, cfg.region_code);
+        let about_desc = format!("RustTube v0.6.0 • {} • Кэш {} МБ", if extra.backend_name.is_empty() { "NDL DirectMedia v1" } else { extra.backend_name }, cfg.texture_cache_mb);
+        let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
         let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
 
         let items: [(&str, &str); 9] = [
@@ -971,15 +1352,7 @@ pub mod screens {
         }
 
         if let Some(dc) = extra.device_code {
-            let mx = 1280.0;
-            let my = 200.0;
-            dl.rounded_rect(mx, my, 540.0, 320.0, 20.0, BG_SURFACE, Some((3.0, FOCUS_RING)));
-            dl.text(mx + 32.0, my + 32.0, 26.0, TEXT_PRIMARY, true, "Вход в аккаунт YouTube");
-            dl.text(mx + 32.0, my + 84.0, 20.0, TEXT_SECONDARY, false, "1. Откройте на телефоне или ПК:");
-            dl.text(mx + 32.0, my + 118.0, 24.0, TEXT_PRIMARY, true, &dc.verification_url);
-            dl.text(mx + 32.0, my + 170.0, 20.0, TEXT_SECONDARY, false, "2. Введите код активации:");
-            dl.rounded_rect(mx + 32.0, my + 208.0, 476.0, 74.0, 14.0, BG_CANVAS, None);
-            dl.text(mx + 64.0, my + 226.0, 42.0, YT_RED, true, &dc.user_code);
+            draw_device_code_modal(dl, dc, is_ru);
         }
     }
 
@@ -991,12 +1364,19 @@ pub mod screens {
         if h > 0 { format!("{}:{:02}:{:02}", h, m, sec) } else { format!("{}:{:02}", m, sec) }
     }
 
-    fn avatar_color(name: &str) -> Rgba {
+    fn account_avatar_color(idx: usize, name: &str) -> Rgba {
         let palette: [Rgba; 6] = [
-            [0xC6, 0x28, 0x28, 0xFF], [0x15, 0x65, 0xC0, 0xFF], [0x2E, 0x7D, 0x32, 0xFF],
-            [0x6A, 0x1B, 0x9A, 0xFF], [0xEF, 0x6C, 0x00, 0xFF], [0x00, 0x83, 0x8F, 0xFF],
+            [0x7E, 0x3A, 0xF2, 0xFF], // Official YouTube TV purple
+            [0x15, 0x65, 0xC0, 0xFF],
+            [0xC6, 0x28, 0x28, 0xFF],
+            [0x2E, 0x7D, 0x32, 0xFF],
+            [0xEF, 0x6C, 0x00, 0xFF],
+            [0x00, 0x83, 0x8F, 0xFF],
         ];
-        let hash: usize = name.bytes().fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        if idx == 0 {
+            return palette[0];
+        }
+        let hash: usize = name.bytes().fold(idx, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
         palette[hash % palette.len()]
     }
 
@@ -1032,5 +1412,47 @@ mod tests {
         assert_eq!(nav.screen, navigation::ActiveScreen::Browse(NavSection::Home));
         nav.handle_key(navigation::RemoteKey::Left, 3, &[4], 5);
         assert!(nav.rail_expanded);
+        assert_eq!(nav.focus, navigation::FocusZone::SidebarRail { index: 2 }); // Home is index 2 (0=Account, 1=Search, 2=Home)
+        // Navigate up to Account (index 0) and open AccountPicker
+        nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 5);
+        nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 5);
+        assert_eq!(nav.focus, navigation::FocusZone::SidebarRail { index: 0 });
+        nav.handle_key(navigation::RemoteKey::Select, 3, &[4], 5);
+        assert_eq!(nav.screen, navigation::ActiveScreen::AccountPicker);
+    }
+
+    #[test]
+    fn test_sidebar_tab_switching() {
+        let mut nav = navigation::NavigationState::default();
+        nav.rail_expanded = true;
+        nav.focus = navigation::FocusZone::SidebarRail { index: 6 }; // Gaming
+        nav.handle_key(navigation::RemoteKey::Select, 0, &[], 9);
+        assert_eq!(nav.screen, navigation::ActiveScreen::Browse(NavSection::Gaming));
+        assert_eq!(nav.active_section, NavSection::Gaming);
+        assert!(!nav.rail_expanded);
+    }
+
+    #[test]
+    fn test_search_filter_suggestion_and_channel_up_guard() {
+        let mut nav = navigation::NavigationState::default();
+        nav.screen = navigation::ActiveScreen::Browse(NavSection::Search);
+        nav.focus = navigation::FocusZone::SearchKeyboard { row: 4, col: 1 };
+        nav.handle_key(navigation::RemoteKey::Down, 3, &[4], 9);
+        assert_eq!(nav.focus, navigation::FocusZone::SearchFilter { index: 1 });
+        nav.handle_key(navigation::RemoteKey::Right, 3, &[4], 9);
+        assert_eq!(nav.focus, navigation::FocusZone::SearchFilter { index: 2 });
+        nav.handle_key(navigation::RemoteKey::Down, 3, &[4], 9);
+        assert_eq!(nav.focus, navigation::FocusZone::SearchSuggestion { index: 0 });
+        nav.handle_key(navigation::RemoteKey::Down, 3, &[4], 9);
+        assert_eq!(nav.focus, navigation::FocusZone::SearchSuggestion { index: 1 });
+        nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 9);
+        nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 9);
+        assert_eq!(nav.focus, navigation::FocusZone::SearchFilter { index: 0 });
+
+        // Channel screen: Up from CategoryChips must stay on CategoryChips (no SearchBar)
+        nav.screen = navigation::ActiveScreen::Channel;
+        nav.focus = navigation::FocusZone::CategoryChips { index: 0 };
+        nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 9);
+        assert_eq!(nav.focus, navigation::FocusZone::CategoryChips { index: 0 });
     }
 }
