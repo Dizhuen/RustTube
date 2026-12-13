@@ -1,0 +1,10 @@
+[package]
+name = "rusttube-webos"
+version = "0.1.0"
+edition = "2021"
+description = "LG webOS 3.5 platform integration: SDL2+GLES2 shell, LG Magic Remote keymap, and Luna Service hooks"
+license = "MIT"
+
+[dependencies]
+rusttube-core = { path = "../rusttube-core" }
+rusttube-ui = { path = "../rusttube-ui" }
