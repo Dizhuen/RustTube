@@ -9,7 +9,7 @@ use rusttube_ui::icon_atlas::{decode_icon_atlas_rgba, icon_rect, ICON_ATLAS_H, I
 use rusttube_ui::navigation::RemoteKey;
 use rusttube_ui::renderer::{DrawCmd, DrawList};
 use rusttube_ui::theme::{LOGICAL_HEIGHT, LOGICAL_WIDTH, Rgba};
-use std::collections::HashMap;
+use rusttube_core::cache::ByteBoundedLru;
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_float, c_int, c_uint};
 
@@ -25,22 +25,74 @@ pub mod keymap {
             0x4000_0051 => Some(RemoteKey::Down),
             0x4000_0050 => Some(RemoteKey::Left),
             0x4000_004F => Some(RemoteKey::Right),
-            13 | 0x4000_0058 => Some(RemoteKey::Select),
-            27 | 0x4000_010E | WEBOS_KEY_BACK => Some(RemoteKey::Back),
-            32 => Some(RemoteKey::PlayPause),
+            13 | 0x4000_0058 | 0x4000_0077 => Some(RemoteKey::Select),
+            27 | 8 | 0x4000_010E | 0x4000_01E2 | 0x4000_01CD | WEBOS_KEY_BACK => Some(RemoteKey::Back),
+            32 | 0x4000_0105 => Some(RemoteKey::PlayPause),
             WEBOS_KEY_PLAY => Some(RemoteKey::Play),
-            19 => Some(RemoteKey::Pause),
-            413 => Some(RemoteKey::Stop),
-            412 => Some(RemoteKey::Rewind),
-            417 => Some(RemoteKey::FastForward),
-            WEBOS_KEY_RED => Some(RemoteKey::Red),
-            404 => Some(RemoteKey::Green),
-            405 => Some(RemoteKey::Yellow),
-            406 => Some(RemoteKey::Blue),
+            19 | 0x4000_0048 => Some(RemoteKey::Pause),
+            413 | 0x4000_0104 => Some(RemoteKey::Stop),
+            412 | 0x4000_0103 | 0x4000_011E => Some(RemoteKey::Rewind),
+            417 | 0x4000_0102 | 0x4000_011F => Some(RemoteKey::FastForward),
+            WEBOS_KEY_RED | 0x4000_01E6 => Some(RemoteKey::Red),
+            404 | 0x4000_01E7 => Some(RemoteKey::Green),
+            405 | 0x4000_01E8 => Some(RemoteKey::Yellow),
+            406 | 0x4000_01E9 => Some(RemoteKey::Blue),
+            427 | 0x4000_01E0 | 0x4000_004B => Some(RemoteKey::ChannelUp),
+            428 | 0x4000_01E1 | 0x4000_004E => Some(RemoteKey::ChannelDown),
+            48..=57 => Some(RemoteKey::Digit((sym - 48) as u8)),
+            0x4000_0062 => Some(RemoteKey::Digit(0)),
+            0x4000_0059..=0x4000_0061 => Some(RemoteKey::Digit((sym - 0x4000_0059 + 1) as u8)),
+            457 | 0x4000_0075 | 105 => Some(RemoteKey::Info),
+            409 | 0x4000_0076 | 109 => Some(RemoteKey::Menu),
             _ => None,
         }
     }
-    pub fn map_sdl_scancode(scancode: i32) -> Option<RemoteKey> { match scancode { 82 => Some(RemoteKey::Up), 81 => Some(RemoteKey::Down), 80 => Some(RemoteKey::Left), 79 => Some(RemoteKey::Right), 40 | 88 => Some(RemoteKey::Select), 41 | 270 | 374 | 461 => Some(RemoteKey::Back), 44 => Some(RemoteKey::PlayPause), _ => None } }
+
+    pub fn map_sdl_scancode(scancode: i32) -> Option<RemoteKey> {
+        match scancode {
+            82 => Some(RemoteKey::Up),
+            81 => Some(RemoteKey::Down),
+            80 => Some(RemoteKey::Left),
+            79 => Some(RemoteKey::Right),
+            40 | 88 | 119 => Some(RemoteKey::Select),
+            41 | 42 | 270 | 374 | 461 | 482 | 505 => Some(RemoteKey::Back),
+            44 | 261 => Some(RemoteKey::PlayPause),
+            72 => Some(RemoteKey::Pause),
+            260 => Some(RemoteKey::Stop),
+            259 | 286 => Some(RemoteKey::Rewind),
+            258 | 287 => Some(RemoteKey::FastForward),
+            486 => Some(RemoteKey::Red),
+            487 => Some(RemoteKey::Green),
+            488 => Some(RemoteKey::Yellow),
+            489 => Some(RemoteKey::Blue),
+            480 | 75 => Some(RemoteKey::ChannelUp),
+            481 | 78 => Some(RemoteKey::ChannelDown),
+            30..=38 => Some(RemoteKey::Digit((scancode - 29) as u8)),
+            39 | 98 => Some(RemoteKey::Digit(0)),
+            89..=97 => Some(RemoteKey::Digit((scancode - 88) as u8)),
+            117 | 457 => Some(RemoteKey::Info),
+            118 | 409 => Some(RemoteKey::Menu),
+            _ => None,
+        }
+    }
+
+    /// Decode SDL_KEYDOWN raw bytes handling both LG webOS SDL_WEBOS_BROKEN_ABI
+    /// (which inserts `Uint32 inputSource` at offset 12, shifting `keysym` to offset 20)
+    /// and standard desktop SDL2 (where `keysym` starts at offset 16).
+    pub fn decode_sdl_keydown(raw: &[u8; 64], webos_abi: bool) -> Option<RemoteKey> {
+        let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+
+        let looks_like_webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0;
+        if webos_abi || looks_like_webos_abi {
+            if let Some(k) = map_sdl_keycode(sym_webos).or_else(|| map_sdl_scancode(sc_webos)) {
+                return Some(k);
+            }
+        }
+        map_sdl_keycode(sym_std).or_else(|| map_sdl_scancode(sc_std))
+    }
 }
 
 #[cfg(unix)]
@@ -54,7 +106,14 @@ extern "C" {
 union SdlEventRaw { event_type: u32, raw: [u8; 64] }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlatformEvent { Quit, Key(RemoteKey) }
+pub enum PlatformEvent {
+    Quit,
+    Key(RemoteKey),
+    Background,
+    Foreground,
+    PointerClick { x: i32, y: i32 },
+    Wheel { dy: i32 },
+}
 
 pub struct Gles2Renderer {
     _lib: *mut c_void,
@@ -80,7 +139,7 @@ pub struct Gles2Renderer {
 
     font_tex: c_uint,
     icon_tex: c_uint,
-    thumb_textures: HashMap<String, c_uint>,
+    thumb_textures: ByteBoundedLru<String, c_uint>,
 
     gl_viewport: unsafe extern "C" fn(c_int, c_int, c_int, c_int),
     gl_clear_color: unsafe extern "C" fn(c_float, c_float, c_float, c_float),
@@ -97,6 +156,7 @@ pub struct Gles2Renderer {
     gl_uniform4f: unsafe extern "C" fn(c_int, c_float, c_float, c_float, c_float),
     gl_draw_arrays: unsafe extern "C" fn(c_uint, c_int, c_int),
     gl_gen_textures: unsafe extern "C" fn(c_int, *mut c_uint),
+    gl_delete_textures: unsafe extern "C" fn(c_int, *const c_uint),
     gl_bind_texture: unsafe extern "C" fn(c_uint, c_uint),
     gl_active_texture: unsafe extern "C" fn(c_uint),
     gl_tex_param_i: unsafe extern "C" fn(c_uint, c_uint, c_int),
@@ -239,6 +299,7 @@ impl Gles2Renderer {
             macro_rules! uni { ($p:expr, $n:expr) => { gl_get_uni($p, CString::new($n).unwrap().as_ptr()) }; }
 
             let gl_gen_textures = sym!("glGenTextures", unsafe extern "C" fn(c_int, *mut c_uint));
+            let gl_delete_textures = sym!("glDeleteTextures", unsafe extern "C" fn(c_int, *const c_uint));
             let gl_bind_texture = sym!("glBindTexture", unsafe extern "C" fn(c_uint, c_uint));
             let gl_tex_param_i = sym!("glTexParameteri", unsafe extern "C" fn(c_uint, c_uint, c_int));
             let gl_tex_image_2d = sym!("glTexImage2D", unsafe extern "C" fn(c_uint, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint, *const c_void));
@@ -290,7 +351,7 @@ impl Gles2Renderer {
                 tex_u_box_uv: uni!(tex_prog, "u_box_uv"),
                 font_tex,
                 icon_tex,
-                thumb_textures: HashMap::new(),
+                thumb_textures: ByteBoundedLru::new(48 * 1024 * 1024),
                 gl_viewport: sym!("glViewport", unsafe extern "C" fn(c_int, c_int, c_int, c_int)),
                 gl_clear_color: sym!("glClearColor", unsafe extern "C" fn(c_float, c_float, c_float, c_float)),
                 gl_clear: sym!("glClear", unsafe extern "C" fn(c_uint)),
@@ -306,6 +367,7 @@ impl Gles2Renderer {
                 gl_uniform4f: sym!("glUniform4f", unsafe extern "C" fn(c_int, c_float, c_float, c_float, c_float)),
                 gl_draw_arrays: sym!("glDrawArrays", unsafe extern "C" fn(c_uint, c_int, c_int)),
                 gl_gen_textures,
+                gl_delete_textures,
                 gl_bind_texture,
                 gl_active_texture: sym!("glActiveTexture", unsafe extern "C" fn(c_uint)),
                 gl_tex_param_i,
@@ -315,8 +377,17 @@ impl Gles2Renderer {
         }
     }
 
+    pub fn set_vram_limit_mb(&mut self, mb: usize) {
+        let bytes = mb.clamp(8, 256) * 1024 * 1024;
+        let evicted = self.thumb_textures.set_max_bytes(bytes);
+        if !evicted.is_empty() {
+            unsafe { (self.gl_delete_textures)(evicted.len() as c_int, evicted.as_ptr()); }
+        }
+    }
+
     pub fn upload_image(&mut self, key: &str, img: &RgbaImage) {
-        if self.thumb_textures.contains_key(key) || img.width == 0 || img.height == 0 { return; }
+        if self.thumb_textures.contains_key(&key.to_string()) || img.width == 0 || img.height == 0 { return; }
+        let size_bytes = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
         unsafe {
             let mut tex: c_uint = 0;
             (self.gl_gen_textures)(1, &mut tex);
@@ -327,7 +398,10 @@ impl Gles2Renderer {
             (self.gl_tex_param_i)(0x0DE1, 0x2802, 0x812F);
             (self.gl_tex_param_i)(0x0DE1, 0x2803, 0x812F);
             (self.gl_tex_image_2d)(0x0DE1, 0, 0x1908, img.width as c_int, img.height as c_int, 0, 0x1908, 0x1401, img.data.as_ptr() as *const c_void);
-            self.thumb_textures.insert(key.to_string(), tex);
+            let evicted = self.thumb_textures.insert(key.to_string(), tex, size_bytes);
+            if !evicted.is_empty() {
+                (self.gl_delete_textures)(evicted.len() as c_int, evicted.as_ptr());
+            }
         }
     }
 
@@ -364,7 +438,7 @@ impl Gles2Renderer {
                         self.draw_tex_quad(self.icon_tex, *cx - dw * 0.5, *cy - dh * 0.5, dw, dh, u0, v0, u1, v1, *tint, mode, 0.0);
                     }
                     DrawCmd::Image { key, x, y, w, h, radius } => {
-                        if let Some(&tex) = self.thumb_textures.get(key) {
+                        if let Some(&tex) = self.thumb_textures.peek(key) {
                             self.draw_tex_quad(tex, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, [255, 255, 255, 255], 0, *radius);
                         } else {
                             self.draw_sdf_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF], [0, 0, 0, 0], 0.0);
@@ -450,6 +524,15 @@ impl Gles2Renderer {
     }
 }
 
+impl Drop for Gles2Renderer {
+    fn drop(&mut self) {
+        let all = self.thumb_textures.drain_all();
+        if !all.is_empty() {
+            unsafe { (self.gl_delete_textures)(all.len() as c_int, all.as_ptr()); }
+        }
+    }
+}
+
 pub struct WebOsWindow {
     _lib: *mut c_void,
     window: *mut c_void,
@@ -459,13 +542,15 @@ pub struct WebOsWindow {
     destroy_window_fn: unsafe extern "C" fn(*mut c_void),
     gl_delete_ctx_fn: unsafe extern "C" fn(*mut c_void),
     quit_fn: unsafe extern "C" fn(),
+    enable_screensaver_fn: Option<unsafe extern "C" fn()>,
+    disable_screensaver_fn: Option<unsafe extern "C" fn()>,
 }
 
 impl WebOsWindow {
     #[cfg(unix)]
     pub fn open(title: &str, width: i32, height: i32, fullscreen: bool) -> Result<Self> {
         unsafe {
-if fullscreen { for (k, v) in [("EGL_PLATFORM", "wayland"), ("XDG_RUNTIME_DIR", "/tmp/xdg")] { let ck = CString::new(k).unwrap(); let cv = CString::new(v).unwrap(); setenv(ck.as_ptr(), cv.as_ptr(), 0); } }
+if fullscreen { for (k, v) in [("EGL_PLATFORM", "wayland"), ("XDG_RUNTIME_DIR", "/tmp/xdg"), ("XKB_CONFIG_ROOT", "/usr/share/X11/xkb"), ("WAYLAND_DISPLAY", "wayland-0")] { let ck = CString::new(k).unwrap(); let cv = CString::new(v).unwrap(); setenv(ck.as_ptr(), cv.as_ptr(), 0); } }
             let mut handle = std::ptr::null_mut();
             for lib in ["libSDL2-2.0.so.0", "libSDL2.so"] {
                 let c_lib = CString::new(lib).unwrap();
@@ -490,6 +575,16 @@ if fullscreen { for (k, v) in [("EGL_PLATFORM", "wayland"), ("XDG_RUNTIME_DIR", 
             let destroy_window_fn = sym!("SDL_DestroyWindow", unsafe extern "C" fn(*mut c_void));
             let gl_delete_ctx_fn = sym!("SDL_GL_DeleteContext", unsafe extern "C" fn(*mut c_void));
             let quit_fn = sym!("SDL_Quit", unsafe extern "C" fn());
+            let enable_screensaver_fn = {
+                let cs = CString::new("SDL_EnableScreenSaver").unwrap();
+                let p = dlsym(handle, cs.as_ptr());
+                if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(p)) }
+            };
+            let disable_screensaver_fn = {
+                let cs = CString::new("SDL_DisableScreenSaver").unwrap();
+                let p = dlsym(handle, cs.as_ptr());
+                if p.is_null() { None } else { Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn()>(p)) }
+            };
 let set_hint = sym!("SDL_SetHint", unsafe extern "C" fn(*const c_char, *const c_char) -> c_int); for (k, v) in [("SDL_WEBOS_ACCESS_POLICY_KEYS_BACK", "true"), ("SDL_WEBOS_ACCESS_POLICY_KEYS_EXIT", "true")] { let ck = CString::new(k).unwrap(); let cv = CString::new(v).unwrap(); set_hint(ck.as_ptr(), cv.as_ptr()); }
             if sdl_init(0x20) != 0 { return Err(Error::Platform("SDL_Init failed".into())); }
 gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
@@ -497,10 +592,20 @@ gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
             gl_set_attr(17, 2); // GLES 2.0
             gl_set_attr(18, 0);
             let c_title = CString::new(title).unwrap();
-            let window = create_window(c_title.as_ptr(), 0x1FFF_0000, 0x1FFF_0000, width, height, 0x02 | if fullscreen { 0x01 } else { 0 });
+            let window = create_window(c_title.as_ptr(), 0x1FFF_0000, 0x1FFF_0000, width, height, 0x02 | 0x04 | if fullscreen { 0x01 } else { 0 });
             if window.is_null() { quit_fn(); return Err(Error::Platform("SDL_CreateWindow failed".into())); }
             let gl_ctx = gl_create_ctx(window);
-            Ok(Self { _lib: handle, window, gl_ctx, poll_event_fn, swap_window_fn, destroy_window_fn, gl_delete_ctx_fn, quit_fn })
+            Ok(Self { _lib: handle, window, gl_ctx, poll_event_fn, swap_window_fn, destroy_window_fn, gl_delete_ctx_fn, quit_fn, enable_screensaver_fn, disable_screensaver_fn })
+        }
+    }
+
+    pub fn set_screensaver_enabled(&self, enabled: bool) {
+        unsafe {
+            if enabled {
+                if let Some(f) = self.enable_screensaver_fn { f(); }
+            } else if let Some(f) = self.disable_screensaver_fn {
+                f();
+            }
         }
     }
 
@@ -510,10 +615,25 @@ gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
             while (self.poll_event_fn)(&mut ev) != 0 {
                 match ev.event_type {
                     0x100 => return Some(PlatformEvent::Quit),
+                    0x103 => return Some(PlatformEvent::Background), // SDL_APP_WILLENTERBACKGROUND
+                    0x106 => return Some(PlatformEvent::Foreground), // SDL_APP_DIDENTERFOREGROUND
                     0x300 => {
-                        let sym = i32::from_ne_bytes([ev.raw[20], ev.raw[21], ev.raw[22], ev.raw[23]]);
-let scancode = i32::from_ne_bytes([ev.raw[16], ev.raw[17], ev.raw[18], ev.raw[19]]);
-                        if let Some(key) = keymap::map_sdl_keycode(sym) .or_else(|| keymap::map_sdl_scancode(scancode)){ return Some(PlatformEvent::Key(key)); }
+                        if let Some(key) = keymap::decode_sdl_keydown(&ev.raw, is_webos_runtime()) {
+                            return Some(PlatformEvent::Key(key));
+                        }
+                    }
+                    0x401 => {
+                        let off = if is_webos_runtime() { 24 } else { 20 };
+                        let x = i32::from_ne_bytes([ev.raw[off], ev.raw[off + 1], ev.raw[off + 2], ev.raw[off + 3]]);
+                        let y = i32::from_ne_bytes([ev.raw[off + 4], ev.raw[off + 5], ev.raw[off + 6], ev.raw[off + 7]]);
+                        return Some(PlatformEvent::PointerClick { x, y });
+                    }
+                    0x403 => {
+                        let off = if is_webos_runtime() { 24 } else { 20 };
+                        let dy = i32::from_ne_bytes([ev.raw[off], ev.raw[off + 1], ev.raw[off + 2], ev.raw[off + 3]]);
+                        if dy != 0 {
+                            return Some(PlatformEvent::Wheel { dy });
+                        }
                     }
                     _ => {}
                 }
@@ -547,5 +667,22 @@ mod tests {
     fn test_webos_remote_keys() {
         assert_eq!(map_sdl_keycode(WEBOS_KEY_BACK), Some(RemoteKey::Back));
         assert_eq!(map_sdl_keycode(WEBOS_KEY_PLAY), Some(RemoteKey::Play));
+        assert_eq!(map_sdl_scancode(374), Some(RemoteKey::Back));
+        assert_eq!(map_sdl_scancode(482), Some(RemoteKey::Back));
+        assert_eq!(map_sdl_scancode(486), Some(RemoteKey::Red));
+        assert_eq!(map_sdl_keycode(53), Some(RemoteKey::Digit(5)));
+        assert_eq!(map_sdl_scancode(30), Some(RemoteKey::Digit(1)));
+
+        let mut raw_webos = [0u8; 64];
+        raw_webos[16] = 1;
+        raw_webos[20..24].copy_from_slice(&82i32.to_ne_bytes());
+        raw_webos[24..28].copy_from_slice(&0x4000_0052i32.to_ne_bytes());
+        assert_eq!(decode_sdl_keydown(&raw_webos, true), Some(RemoteKey::Up));
+
+        let mut raw_std = [0u8; 64];
+        raw_std[12] = 1;
+        raw_std[16..20].copy_from_slice(&79i32.to_ne_bytes());
+        raw_std[20..24].copy_from_slice(&0x4000_004Fi32.to_ne_bytes());
+        assert_eq!(decode_sdl_keydown(&raw_std, false), Some(RemoteKey::Right));
     }
 }
