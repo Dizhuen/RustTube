@@ -28,8 +28,7 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
-const RTLD_NOW_GLOBAL: c_int = 0x102;
-const RTLD_NOW_LOCAL: c_int = 2;
+const RTLD_LAZY_LOCAL: c_int = 1;
 
 const SF_EVENT_FRAME_READY: c_int = 0x00;
 const SF_EVENT_ERROR: c_int = 0x12;
@@ -113,7 +112,7 @@ impl StarfishFfi {
         let mut handle: *mut c_void = std::ptr::null_mut();
         for name in libs {
             if let Ok(c) = CString::new(name) {
-                let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW_GLOBAL) };
+                let h = unsafe { dlopen(c.as_ptr(), RTLD_LAZY_LOCAL) };
                 if !h.is_null() {
                     handle = h;
                     break;
@@ -252,7 +251,7 @@ impl AcbFfi {
     #[cfg(unix)]
     fn try_load() -> Option<Self> {
         let c = CString::new("libAcbAPI.so.1").ok()?;
-        let handle = unsafe { dlopen(c.as_ptr(), RTLD_NOW_LOCAL) };
+        let handle = unsafe { dlopen(c.as_ptr(), RTLD_LAZY_LOCAL) };
         if handle.is_null() {
             return None;
         }
@@ -482,6 +481,7 @@ impl StarfishSession {
             }
         };
         if !loaded_ok {
+            LEGACY_STATUS_PTR.store(0, Ordering::Release);
             if let Some(ref a) = acb {
                 if acb_id >= 0 {
                     unsafe { let _ = (a.finalize)(acb_id); (a.destroy)(acb_id); }
@@ -670,10 +670,27 @@ impl SharedState {
     }
 }
 
+static STARFISH_FFI_CACHE: Mutex<Option<Option<Arc<StarfishFfi>>>> = Mutex::new(None);
+static ACB_FFI_CACHE: Mutex<Option<Option<Arc<AcbFfi>>>> = Mutex::new(None);
+
+fn lazy_starfish_ffi() -> Option<Arc<StarfishFfi>> {
+    let mut g = STARFISH_FFI_CACHE.lock().ok()?;
+    if g.is_none() {
+        *g = Some(StarfishFfi::try_load().map(Arc::new));
+    }
+    g.as_ref().and_then(|o| o.clone())
+}
+
+fn lazy_acb_ffi() -> Option<Arc<AcbFfi>> {
+    let mut g = ACB_FFI_CACHE.lock().ok()?;
+    if g.is_none() {
+        *g = Some(AcbFfi::try_load().map(Arc::new));
+    }
+    g.as_ref().and_then(|o| o.clone())
+}
+
 pub struct StarfishMediaBackend {
     http: Arc<dyn HttpClient>,
-    sf: Option<Arc<StarfishFfi>>,
-    acb: Option<Arc<AcbFfi>>,
     app_id: String,
     desired_area: (i32, i32, i32, i32),
     shared: Arc<SharedState>,
@@ -685,22 +702,28 @@ impl StarfishMediaBackend {
         let app_id = std::env::var("APPID")
             .or_else(|_| std::env::var("WEBOS_APP_ID"))
             .unwrap_or_else(|_| "com.rusttube.app".into());
-        let sf = StarfishFfi::try_load().map(Arc::new);
-        let acb = AcbFfi::try_load().map(Arc::new);
         let desired_area = (0, 0, 1920, 1080);
         Self {
-            http, sf, acb, app_id, desired_area,
+            http, app_id, desired_area,
             shared: Arc::new(SharedState::new(desired_area)),
             worker: None,
         }
     }
 
-    pub fn has_hardware_starfish(&self) -> bool { self.sf.is_some() }
+    pub fn has_hardware_starfish(&self) -> bool {
+        STARFISH_FFI_CACHE.lock().ok().and_then(|g| g.as_ref().map(|o| o.is_some())).unwrap_or(false)
+    }
 }
 
 impl MediaBackend for StarfishMediaBackend {
     fn name(&self) -> &'static str {
-        if self.sf.is_some() { "Starfish HW (libplayerAPIs + AcbAPI)" } else { "Starfish Stream Demuxer (Host)" }
+        if self.has_hardware_starfish() {
+            "Starfish HW (libplayerAPIs + AcbAPI)"
+        } else if crate::is_webos_runtime() {
+            "Starfish HW (lazy)"
+        } else {
+            "Starfish Stream Demuxer (Host)"
+        }
     }
 
     fn open_playback(&mut self, info: &PlaybackInfo, max_height: u32) -> Result<()> {
@@ -717,11 +740,11 @@ impl MediaBackend for StarfishMediaBackend {
         self.shared.set_state(PlaybackState::Buffering);
         let shared = self.shared.clone();
         let http = self.http.clone();
-        let sf = self.sf.clone();
-        let acb = self.acb.clone();
         let app_id = self.app_id.clone();
 
         let handle = std::thread::spawn(move || {
+            let sf = lazy_starfish_ffi();
+            let acb = lazy_acb_ffi();
             if let Some(hls_url) = selected.hls_live_url {
                 run_hls_loop(&http, sf, acb, &app_id, &hls_url, max_height, &shared);
             } else if let Some(vstream) = selected.video {
