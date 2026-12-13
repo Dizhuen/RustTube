@@ -1,6 +1,6 @@
 //! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings.
 
-use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_live_chat_token, parse_feed_page};
+use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, parse_feed_page};
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -19,7 +19,7 @@ impl InnerTubeClient {
             playlist_id: playlist_id.to_string(),
             title: root.path(&["header", "playlistHeaderRenderer", "title"]).and_then(JsonValue::yt_text).unwrap_or_else(|| playlist_id.to_string()),
             author: None, video_count_text: Some(format!("{}", items.len())),
-            is_mix: playlist_id.starts_with("RD"), items, current_index: 0, continuation_token: None,
+            is_mix: playlist_id.starts_with("RD"), items, current_index: 0, continuation_token: find_continuation_token(&root),
         })
     }
 
@@ -115,7 +115,7 @@ impl InnerTubeClient {
         let host = concat!("suggestqueries", "-clients6.youtube.com");
         let url = format!(
             "https://{}/complete/search?client=youtube&ds=yt&hl={}&gl={}&q={}",
-            host, self.language.code(), self.region, url_encode(q)
+            host, self.language.read().map(|g| g.code()).unwrap_or("ru"), self.region.read().map(|g| g.clone()).unwrap_or_else(|_| "RU".into()), url_encode(q)
         );
         let resp = match self.http.execute(&HttpRequest::get(url).with_timeout_ms(4000)) {
             Ok(r) if r.status >= 200 && r.status < 300 => r,
@@ -186,12 +186,31 @@ impl InnerTubeClient {
         let avatar_url = root.path(&["metadata", "channelMetadataRenderer", "avatar", "thumbnails"])
             .and_then(JsonValue::as_array).and_then(|a| a.last())
             .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
-        let tabs = vec![
-            ("Видео".into(), "EgZ2aWRlb3PyBgQKAjoA".into()),
-            ("Shorts".into(), "EgZzaG9ydHPyBgUKA5oBAA%3D%3D".into()),
-            ("Эфиры".into(), "EgdzdHJlYW1z8gYECgJ6AA%3D%3D".into()),
-            ("Плейлисты".into(), "EglwbGF5bGlzdHPyBgQKAkIA".into()),
-        ];
+        let banner_url = root.path(&["header", "c4TabbedHeaderRenderer", "banner", "thumbnails"])
+            .or_else(|| root.path(&["header", "pageHeaderRenderer", "content", "pageHeaderViewModel", "banner", "imageBannerViewModel", "image", "sources"]))
+            .and_then(JsonValue::as_array).and_then(|a| a.last())
+            .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
+        let mut tabs: Vec<(String, String)> = Vec::new();
+        if let Some(arr) = root.path(&["contents", "twoColumnBrowseResultsRenderer", "tabs"]).and_then(JsonValue::as_array) {
+            for t in arr {
+                if let Some(tr) = t.get("tabRenderer") {
+                    if let (Some(title), Some(params)) = (
+                        tr.get("title").and_then(JsonValue::as_str),
+                        tr.path(&["endpoint", "browseEndpoint", "params"]).and_then(JsonValue::as_str),
+                    ) {
+                        tabs.push((title.to_string(), params.to_string()));
+                    }
+                }
+            }
+        }
+        if tabs.is_empty() {
+            tabs = vec![
+                ("Видео".into(), "EgZ2aWRlb3PyBgQKAjoA".into()),
+                ("Shorts".into(), "EgZzaG9ydHPyBgUKA5oBAA==".into()),
+                ("Эфиры".into(), "EgdzdHJlYW1z8gYECgJ6AA==".into()),
+                ("Плейлисты".into(), "EglwbGF5bGlzdHPyBgQKAkIA".into()),
+            ];
+        }
         let mut shelves = feed.shelves;
         if shelves.is_empty() {
             let mut loose = Vec::new();
@@ -207,7 +226,7 @@ impl InnerTubeClient {
             subscriber_count,
             description,
             avatar_url,
-            banner_url: None,
+            banner_url,
             is_subscribed: false,
             shelves,
             tabs,
@@ -259,5 +278,40 @@ impl InnerTubeClient {
             ("actions", JsonValue::Array(vec![action])),
         ])?;
         Ok(())
+    }
+
+    pub fn remove_from_watch_later(&self, video_id: &str) -> Result<()> {
+        let action = JsonValue::object(vec![
+            ("action", JsonValue::String("ACTION_REMOVE_VIDEO_BY_VIDEO_ID".into())),
+            ("removedVideoId", JsonValue::String(video_id.into())),
+        ]);
+        let _ = self.post("browse/edit_playlist", ClientProfile::Web, vec![
+            ("playlistId", JsonValue::String("WL".into())),
+            ("actions", JsonValue::Array(vec![action])),
+        ])?;
+        Ok(())
+    }
+
+    pub fn fetch_account_name(&self) -> Option<String> {
+        let root = self.post("account/account_menu", ClientProfile::Web, Vec::new()).ok()?;
+        let mut out = None;
+        fn find_name(n: &JsonValue, out: &mut Option<String>) {
+            if out.is_some() { return; }
+            match n {
+                JsonValue::Object(m) => {
+                    if let Some(h) = m.get("activeAccountHeaderRenderer") {
+                        if let Some(name) = h.get("accountName").and_then(JsonValue::yt_text) {
+                            *out = Some(name);
+                            return;
+                        }
+                    }
+                    for v in m.values() { find_name(v, out); }
+                }
+                JsonValue::Array(a) => for i in a { find_name(i, out); },
+                _ => {}
+            }
+        }
+        find_name(&root, &mut out);
+        out
     }
 }
