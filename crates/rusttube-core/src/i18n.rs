@@ -15,7 +15,8 @@ impl Language {
 #[derive(Debug, Clone, Copy)]
 pub struct Strings {
     pub nav_search: &'static str, pub nav_home: &'static str, pub nav_shorts: &'static str,
-    pub nav_subscriptions: &'static str, pub nav_music: &'static str, pub nav_library: &'static str,
+    pub nav_subscriptions: &'static str, pub nav_library: &'static str,
+    pub nav_gaming: &'static str, pub nav_music: &'static str, pub nav_sports: &'static str,
     pub nav_settings: &'static str, pub chip_all: &'static str, pub chip_music: &'static str,
     pub chip_gaming: &'static str, pub chip_live: &'static str, pub chip_mixes: &'static str,
     pub chip_recent: &'static str, pub badge_live: &'static str, pub badge_mix: &'static str,
