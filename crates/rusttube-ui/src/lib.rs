@@ -46,9 +46,9 @@ pub mod theme {
     pub const SEEKBAR_TRACK: Rgba = [0xFF, 0xFF, 0xFF, 0x4D];
     pub const SEEKBAR_BUFFERED: Rgba = [0xFF, 0xFF, 0xFF, 0x80];
 
-    pub const RAIL_COLLAPSED_W: f32 = 96.0;
-    pub const RAIL_EXPANDED_W: f32 = 340.0;
-    pub const CONTENT_LEFT: f32 = 124.0;
+    pub const RAIL_COLLAPSED_W: f32 = 108.0;
+    pub const RAIL_EXPANDED_W: f32 = 368.0;
+    pub const CONTENT_LEFT: f32 = 140.0;
     pub const CARD_W: f32 = 540.0;
     pub const CARD_H: f32 = 304.0;
     pub const CARD_GAP: f32 = 32.0;
@@ -526,6 +526,18 @@ pub mod animation {
             self.up_next_lift = exp_damp(self.up_next_lift, if show_up_next { 1.0 } else { 0.0 }, 14.0, dt);
             self.panel_slide = exp_damp(self.panel_slide, if has_panel { 1.0 } else { 0.0 }, 16.0, dt);
         }
+
+        pub fn is_settled(&self, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) -> bool {
+            let target_rail = if nav.rail_expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W };
+            (self.sidebar_w - target_rail).abs() < 0.35
+                && (self.shelf_scroll_y - nav.shelf_scroll_y as f32).abs() < 0.004
+                && (self.card_scroll_x - nav.card_scroll_x as f32).abs() < 0.004
+                && (self.focus_pop - 1.0).abs() < 0.01
+                && (self.watch_osd_alpha - if show_osd { 1.0 } else { 0.0 }).abs() < 0.01
+                && (self.seekbar_focus - if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }).abs() < 0.01
+                && (self.up_next_lift - if show_up_next { 1.0 } else { 0.0 }).abs() < 0.01
+                && (self.panel_slide - if has_panel { 1.0 } else { 0.0 }).abs() < 0.01
+        }
     }
 }
 
@@ -707,7 +719,6 @@ pub mod screens {
     fn draw_splash(dl: &mut DrawList, progress: f32) {
         use crate::animation::{ease_out_back, ease_out_cubic};
         let p = progress.clamp(0.0, 1.0);
-        dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, BG_SPLASH, None);
         let cx = LOGICAL_WIDTH * 0.5;
         let cy = LOGICAL_HEIGHT * 0.5;
 
@@ -747,7 +758,6 @@ pub mod screens {
     /// 1:1 Official YouTube TV Account Picker («Кто смотрит?»).
     fn draw_account_picker(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
         let is_ru = cfg.language.code() == "ru";
-        dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, BG_CANVAS, None);
 
         // Soft layered magenta/pink ambient wave glow in bottom-left corner (official YouTube TV art)
         dl.circle(140.0, 1080.0, 520.0, [0x4A, 0x10, 0x38, 0x45]);
@@ -880,8 +890,8 @@ pub mod screens {
     }
 
     fn draw_top_brand(dl: &mut DrawList) {
-        dl.icon(IconKind::YoutubeBadge, 1690.0, 68.0, 38.0, [0xFF, 0xFF, 0xFF, 0xFF]);
-        dl.text(1728.0, 48.0, 38.0, TEXT_PRIMARY, true, "YouTube");
+        dl.icon(IconKind::YoutubeBadge, 1672.0, 68.0, 44.0, [0xFF, 0xFF, 0xFF, 0xFF]);
+        dl.text(1716.0, 46.0, 42.0, TEXT_PRIMARY, true, "YouTube");
     }
 
     fn draw_home_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, feed: &FeedPage, extra: &FrameExtra<'_>) {
@@ -892,8 +902,9 @@ pub mod screens {
         let sb_focused = matches!(nav.focus, FocusZone::SearchBar);
         let sb_bg = if sb_focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
         let sb_fg = if sb_focused { TEXT_ON_LIGHT } else { TEXT_SECONDARY };
-        dl.rounded_rect(left, 40.0, 560.0, 56.0, 28.0, sb_bg, if sb_focused { Some((3.0, FOCUS_RING)) } else { None });
-        dl.text(left + 28.0, 54.0, 26.0, sb_fg, sb_focused, s.search_placeholder);
+        dl.rounded_rect(left, 38.0, 580.0, 60.0, 30.0, sb_bg, if sb_focused { Some((3.5, FOCUS_RING)) } else { None });
+        dl.icon(IconKind::Search, left + 34.0, 68.0, 30.0, sb_fg);
+        dl.text(left + 64.0, 53.0, 29.0, sb_fg, sb_focused, s.search_placeholder);
 
         draw_top_brand(dl);
 
@@ -951,7 +962,7 @@ pub mod screens {
         let focus_pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
         let sy = shelf_base_y + ((vis_idx as f32) - anim_y_frac) * SHELF_STEP_Y;
             if sy > LOGICAL_HEIGHT { break; }
-            dl.text(left, sy, 32.0, TEXT_PRIMARY, true, &shelf.title);
+            dl.text(left, sy, 36.0, TEXT_PRIMARY, true, &shelf.title);
             let scroll_c = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) {
                 nav.card_scroll_x
             } else {
@@ -1016,9 +1027,9 @@ pub mod screens {
             dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 42.0, bw, 30.0, 6.0, BG_BADGE_DURATION, None);
             dl.text(rx + rw - bw - 2.0, ry + rh - 37.0, 20.0, TEXT_PRIMARY, true, mix_lbl);
         } else if let Some(ref dur) = item.duration_text {
-            let bw = measure_text(dur, 20.0, true) + 18.0;
-            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 42.0, bw, 30.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(rx + rw - bw - 3.0, ry + rh - 37.0, 20.0, TEXT_PRIMARY, true, dur);
+            let bw = measure_text(dur, 22.0, true) + 20.0;
+            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 44.0, bw, 32.0, 6.0, BG_BADGE_DURATION, None);
+            dl.text(rx + rw - bw - 2.0, ry + rh - 39.0, 22.0, TEXT_PRIMARY, true, dur);
         }
 
         // Crisp 4.5px pure white focus border (official YouTube TV style)
@@ -1029,17 +1040,17 @@ pub mod screens {
         // Clean left-aligned metadata under thumbnail (matches official YouTube TV 1:1)
         let meta_y = y + h + 16.0;
         let text_w = w - 8.0;
-        let (line1, line2) = wrap_two_lines(&item.title, 28.0, true, text_w);
-        dl.text_clipped(x, meta_y, 28.0, TEXT_PRIMARY, true, line1, text_w);
+        let (line1, line2) = wrap_two_lines(&item.title, 31.0, true, text_w);
+        dl.text_clipped(x, meta_y, 31.0, TEXT_PRIMARY, true, line1, text_w);
         let sub_y = if !line2.is_empty() {
-            dl.text_clipped(x, meta_y + 34.0, 28.0, TEXT_PRIMARY, true, line2, text_w);
-            meta_y + 72.0
+            dl.text_clipped(x, meta_y + 37.0, 31.0, TEXT_PRIMARY, true, line2, text_w);
+            meta_y + 78.0
         } else {
-            meta_y + 38.0
+            meta_y + 42.0
         };
 
         if !item.channel_name.is_empty() {
-            dl.text_clipped(x, sub_y, 22.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
+            dl.text_clipped(x, sub_y, 25.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
         }
         let mut stats = String::new();
         if let Some(ref v) = item.views_text { stats.push_str(v); }
@@ -1048,7 +1059,7 @@ pub mod screens {
             stats.push_str(p);
         }
         if !stats.is_empty() {
-            dl.text_clipped(x, sub_y + 28.0, 22.0, TEXT_SECONDARY, false, stats, text_w);
+            dl.text_clipped(x, sub_y + 30.0, 24.0, TEXT_SECONDARY, false, stats, text_w);
         }
     }
 
@@ -1084,11 +1095,11 @@ pub mod screens {
         } else {
             let u_bg = if acc_focused { [0x22, 0x26, 0x2E, 0xFF] } else { BG_SURFACE };
             dl.circle(icon_cx, acc_cy, 20.0, u_bg);
-            dl.icon(IconKind::User, icon_cx, acc_cy, 24.0, TEXT_PRIMARY);
+            dl.icon(IconKind::User, icon_cx, acc_cy, 30.0, TEXT_PRIMARY);
         }
         if expanded {
             let acc_fg = if acc_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            dl.text_clipped(96.0, 56.0, 26.0, acc_fg, true, extra.account_name.unwrap_or("Войти"), (rw - 120.0).max(20.0));
+            dl.text_clipped(104.0, 54.0, 29.0, acc_fg, true, extra.account_name.unwrap_or("Войти"), (rw - 128.0).max(20.0));
         }
 
         // Indices 1..=9: Official 9 YouTube TV sections in exact order
@@ -1124,9 +1135,9 @@ pub mod screens {
             } else {
                 TEXT_MUTED
             };
-            dl.icon(icon, icon_cx, y + 27.0, 27.0, fg);
+            dl.icon(icon, icon_cx, y + 27.0, 34.0, fg);
             if expanded {
-                dl.text_clipped(96.0, y + 15.0, 26.0, fg, focused || active, label, (rw - 120.0).max(20.0));
+                dl.text_clipped(104.0, y + 13.0, 29.0, fg, focused || active, label, (rw - 128.0).max(20.0));
             }
         }
     }
@@ -1274,19 +1285,44 @@ pub mod screens {
         }
 
         if w.subtitles_enabled && !w.active_subtitle_lines.is_empty() {
-            let fs = (34.0 * cfg.subtitles.font_scale).clamp(24.0, 56.0);
-            let alpha = (cfg.subtitles.bg_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-            let base_y = if osd_t > 0.2 { 640.0 } else { 930.0 };
+            let fs = (40.0 * cfg.subtitles.font_scale).clamp(26.0, 68.0);
+            let bg_rgb = cfg.subtitles.bg_rgb();
+            let bg_a = (cfg.subtitles.bg_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let txt_rgb = cfg.subtitles.text_rgb();
+            let txt_a = (cfg.subtitles.text_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let txt_col: Rgba = [txt_rgb[0], txt_rgb[1], txt_rgb[2], txt_a];
+            let sh_col: Rgba = [0, 0, 0, ((txt_a as f32) * 0.85) as u8];
+            let base_y = if osd_t > 0.2 { 648.0 } else { 972.0 };
             let lines: Vec<&str> = w.active_subtitle_lines.iter().copied().take(3).collect();
-            let line_h = fs + 14.0;
-            let total_h = lines.len() as f32 * line_h + 18.0;
-            let max_tw = lines.iter().map(|l| measure_text(l, fs, true)).fold(0.0f32, f32::max);
-            let bw = (max_tw + 52.0).min(1600.0);
-            let bx = (LOGICAL_WIDTH - bw) * 0.5;
-            let by = base_y - total_h;
-            dl.rounded_rect(bx, by, bw, total_h, 12.0, [0, 0, 0, alpha], None);
+            let pad_x = 22.0;
+            let pad_y = 8.0;
+            let row_h = fs + pad_y * 2.0;
+            let row_gap = 6.0;
+            let total_h = lines.len() as f32 * row_h + (lines.len().saturating_sub(1)) as f32 * row_gap;
+            let start_y = base_y - total_h;
             for (i, line) in lines.iter().enumerate() {
-                dl.text_clipped(bx + 26.0, by + 10.0 + i as f32 * line_h, fs, TEXT_PRIMARY, true, *line, bw - 52.0);
+                let tw = measure_text(line, fs, false).min(1620.0);
+                let bw = (tw + pad_x * 2.0).min(1680.0);
+                let bx = (LOGICAL_WIDTH - bw) * 0.5;
+                let by = start_y + i as f32 * (row_h + row_gap);
+                if bg_a > 4 {
+                    dl.rounded_rect(bx, by, bw, row_h, 8.0, [bg_rgb[0], bg_rgb[1], bg_rgb[2], bg_a], None);
+                }
+                let tx = bx + pad_x;
+                let ty = by + pad_y;
+                let max_w = bw - pad_x * 2.0;
+                match cfg.subtitles.edge_style {
+                    0 => {
+                        dl.text_clipped(tx + 2.5, ty + 2.5, fs, sh_col, false, *line, max_w);
+                    }
+                    1 => {
+                        for &(ox, oy) in &[(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                            dl.text_clipped(tx + ox, ty + oy, fs, sh_col, false, *line, max_w);
+                        }
+                    }
+                    _ => {}
+                }
+                dl.text_clipped(tx, ty, fs, txt_col, false, *line, max_w);
             }
         }
 
@@ -1308,11 +1344,11 @@ pub mod screens {
         let slide_y = (1.0 - osd_t) * 28.0;
         let top_slide = -(1.0 - osd_t) * 20.0;
 
-        let (title_l1, title_l2) = wrap_two_lines(&w.info.title, 40.0, true, 1440.0);
-        dl.text_clipped(84.0, 52.0 + top_slide, 40.0, mul_a(TEXT_PRIMARY, osd_t), true, title_l1, 1440.0);
+        let (title_l1, title_l2) = wrap_two_lines(&w.info.title, 44.0, true, 1480.0);
+        dl.text_clipped(84.0, 50.0 + top_slide, 44.0, mul_a(TEXT_PRIMARY, osd_t), true, title_l1, 1480.0);
         let meta_y = if !title_l2.is_empty() {
-            dl.text_clipped(84.0, 102.0 + top_slide, 40.0, mul_a(TEXT_PRIMARY, osd_t), true, title_l2, 1440.0);
-            158.0 + top_slide
+            dl.text_clipped(84.0, 104.0 + top_slide, 44.0, mul_a(TEXT_PRIMARY, osd_t), true, title_l2, 1480.0);
+            162.0 + top_slide
         } else {
             108.0 + top_slide
         };
@@ -1494,13 +1530,16 @@ pub mod screens {
         dl.text(left, 56.0, 42.0, TEXT_PRIMARY, true, "Настройки");
 
         let qual_desc = format!("Макс. разрешение: {}p (Hardware Starfish H.264/VP9)", cfg.max_video_height);
-        let sub_desc = if cfg.subtitles.enabled_by_default {
-            format!("Включены • Язык: {}", cfg.subtitles.preferred_language.to_uppercase())
-        } else {
-            "Выключены (нажмите OK для включения)".into()
-        };
+        let sub_desc = format!(
+            "{} • {}% • {} / фон {} ({}%)",
+            if cfg.subtitles.enabled_by_default { "Включены" } else { "Выключены" },
+            (cfg.subtitles.font_scale * 100.0).round() as i32,
+            cfg.subtitles.text_color_name(),
+            cfg.subtitles.bg_color_name(),
+            (cfg.subtitles.bg_opacity * 100.0).round() as i32,
+        );
         let lang_desc = format!("{} ({})", if is_ru { "Русский" } else { "English" }, cfg.region_code);
-        let about_desc = format!("RustTube v0.7.0 • {} • Кэш {} МБ", if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name }, cfg.texture_cache_mb);
+        let about_desc = format!("RustTube v0.8.0 • {} • Кэш {} МБ", if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name }, cfg.texture_cache_mb);
         let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
         let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
 
