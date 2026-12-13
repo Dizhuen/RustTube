@@ -1,0 +1,112 @@
+//! `rusttube-subtitles`: TimedText (`json3` & `WebVTT`) parser, track switcher, and cue engine.
+
+use rusttube_core::error::Result;
+use rusttube_core::json::JsonValue;
+use rusttube_core::models::CaptionTrack;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleCue { pub start_ms: u64, pub end_ms: u64, pub text: String }
+
+#[derive(Debug, Default, Clone)]
+pub struct SubtitleTrackData { pub language_code: String, pub cues: Vec<SubtitleCue> }
+
+impl SubtitleTrackData {
+    pub fn parse_json3(language_code: impl Into<String>, raw: &str) -> Result<Self> {
+        let root = JsonValue::parse(raw)?;
+        let mut cues = Vec::new();
+        if let Some(events) = root.get("events").and_then(JsonValue::as_array) {
+            for ev in events {
+                let start_ms = match ev.get("tStartMs").and_then(JsonValue::as_u64) { Some(ms) => ms, None => continue };
+                let dur_ms = ev.get("dDurationMs").and_then(JsonValue::as_u64).unwrap_or(2500);
+                let segs = match ev.get("segs").and_then(JsonValue::as_array) { Some(s) => s, None => continue };
+                let mut text = String::new();
+                for s in segs { if let Some(t) = s.get("utf8").and_then(JsonValue::as_str) { text.push_str(t); } }
+                let trimmed = text.trim().to_string();
+                if !trimmed.is_empty() {
+                    cues.push(SubtitleCue { start_ms, end_ms: start_ms.saturating_add(dur_ms), text: trimmed });
+                }
+            }
+        }
+        cues.sort_by_key(|c| c.start_ms);
+        Ok(Self { language_code: language_code.into(), cues })
+    }
+
+    pub fn parse_vtt(language_code: impl Into<String>, raw: &str) -> Self {
+        let mut cues = Vec::new();
+        let mut lines = raw.lines().peekable();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if trimmed.contains("-->") {
+                let parts: Vec<&str> = trimmed.split("-->").collect();
+                if parts.len() == 2 {
+                    if let (Some(start), Some(end)) = (
+                        parse_vtt_ts(parts[0].trim()),
+                        parse_vtt_ts(parts[1].split_whitespace().next().unwrap_or("")),
+                    ) {
+                        let mut text_lines = Vec::new();
+                        while let Some(next_line) = lines.peek() {
+                            if next_line.trim().is_empty() { lines.next(); break; }
+                            text_lines.push(strip_vtt_tags(next_line.trim()));
+                            lines.next();
+                        }
+                        let joined = text_lines.join("\n").trim().to_string();
+                        if !joined.is_empty() { cues.push(SubtitleCue { start_ms: start, end_ms: end, text: joined }); }
+                    }
+                }
+            }
+        }
+        cues.sort_by_key(|c| c.start_ms);
+        Self { language_code: language_code.into(), cues }
+    }
+
+    pub fn active_lines(&self, position_ms: u64) -> Vec<&str> {
+        self.cues.iter().filter(|c| position_ms >= c.start_ms && position_ms <= c.end_ms).map(|c| c.text.as_str()).collect()
+    }
+}
+
+pub fn timedtext_json3_url(track: &CaptionTrack, translate_to: Option<&str>) -> String {
+    let sep = if track.base_url.contains('?') { '&' } else { '?' };
+    let mut url = format!("{}{}fmt=json3", track.base_url, sep);
+    if let Some(target) = translate_to {
+        if track.is_translatable && !track.language_code.eq_ignore_ascii_case(target) {
+            url.push_str("&tlang=");
+            url.push_str(target);
+        }
+    }
+    url
+}
+
+fn parse_vtt_ts(ts: &str) -> Option<u64> {
+    let clean = ts.replace(',', ".");
+    let parts: Vec<&str> = clean.split(':').collect();
+    let (h, m, s_part) = match parts.len() {
+        3 => (parts[0].parse::<u64>().ok()?, parts[1].parse::<u64>().ok()?, parts[2]),
+        2 => (0, parts[0].parse::<u64>().ok()?, parts[1]),
+        _ => return None,
+    };
+    let sec_parts: Vec<&str> = s_part.split('.').collect();
+    let s = sec_parts[0].parse::<u64>().ok()?;
+    let ms = sec_parts.get(1).and_then(|f| f.parse::<u64>().ok()).unwrap_or(0);
+    Some(((h * 3600 + m * 60 + s) * 1000) + ms)
+}
+
+fn strip_vtt_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch { '<' => in_tag = true, '>' => in_tag = false, _ if !in_tag => out.push(ch), _ => {} }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_json3_and_vtt_parsing() {
+        let json3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Привет, "},{"utf8":"мир!"}]}]}"#;
+        assert_eq!(SubtitleTrackData::parse_json3("ru", json3).unwrap().active_lines(1500), vec!["Привет, мир!"]);
+        let vtt = "WEBVTT\n\n00:00:05.000 --> 00:00:08.500\n<c>Тест субтитров</c>\n";
+        assert_eq!(SubtitleTrackData::parse_vtt("ru", vtt).active_lines(6000), vec!["Тест субтитров"]);
+    }
+}
