@@ -31,11 +31,12 @@ pub struct Strings {
 
 pub const RU: Strings = Strings {
     nav_search: "Поиск", nav_home: "Главная", nav_shorts: "Shorts",
-    nav_subscriptions: "Подписки", nav_music: "Музыка", nav_library: "Библиотека",
+    nav_subscriptions: "Подписки", nav_library: "Библиотека",
+    nav_gaming: "Видеоигры", nav_music: "Музыка", nav_sports: "Спорт",
     nav_settings: "Настройки", chip_all: "Все", chip_music: "Музыка",
     chip_gaming: "Видеоигры", chip_live: "Сейчас в эфире", chip_mixes: "Джемы",
     chip_recent: "Недавно опубликованные", badge_live: "В ЭФИРЕ", badge_mix: "Джем",
-    search_placeholder: "Введите запрос", player_subtitles: "Субтитры",
+    search_placeholder: "Поиск", player_subtitles: "Субтитры",
     player_quality: "Качество", player_speed: "Скорость", player_chapters: "Эпизоды",
     player_save_playlist: "Сохранить", player_subscribe: "Подписаться",
     player_up_next: "Далее", settings_title: "Настройки",
@@ -47,7 +48,8 @@ pub const RU: Strings = Strings {
 
 pub const EN: Strings = Strings {
     nav_search: "Search", nav_home: "Home", nav_shorts: "Shorts",
-    nav_subscriptions: "Subscriptions", nav_music: "Music", nav_library: "Library",
+    nav_subscriptions: "Subscriptions", nav_library: "Library",
+    nav_gaming: "Gaming", nav_music: "Music", nav_sports: "Sports",
     nav_settings: "Settings", chip_all: "All", chip_music: "Music",
     chip_gaming: "Gaming", chip_live: "Live", chip_mixes: "Mixes",
     chip_recent: "Recently uploaded", badge_live: "LIVE", badge_mix: "Mix",
