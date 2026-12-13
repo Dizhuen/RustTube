@@ -251,18 +251,21 @@ impl Gles2Renderer {
                     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
                 }
                 void main() {
+                    vec4 fill = mix(u_top, u_bot, clamp(v_uv.y, 0.0, 1.0));
+                    if (u_radius < 0.5 && u_stroke_w < 0.05) {
+                        gl_FragColor = fill;
+                        return;
+                    }
                     vec2 p = (v_uv - 0.5) * u_size;
                     vec2 half_s = u_size * 0.5 - vec2(u_stroke_w);
                     float r = min(u_radius, min(half_s.x, half_s.y));
                     float d = sdfBox(p, half_s, r);
-                    vec4 fill = mix(u_top, u_bot, clamp(v_uv.y, 0.0, 1.0));
                     float fill_a = clamp(0.5 - d, 0.0, 1.0) * fill.a;
                     vec4 out_col = vec4(fill.rgb, fill_a);
                     if (u_stroke_w > 0.05) {
                         float sa = clamp(u_stroke_w - d + 0.5, 0.0, 1.0) * clamp(d + u_stroke_w * 0.25 + 0.5, 0.0, 1.0) * u_stroke_col.a;
                         out_col = vec4(mix(out_col.rgb, u_stroke_col.rgb, sa), max(out_col.a, sa));
                     }
-                    if (out_col.a < 0.005) discard;
                     gl_FragColor = out_col;
                 }
             ";
@@ -305,7 +308,6 @@ impl Gles2Renderer {
                         float d = sdfBox(p, u_size * 0.5, min(u_radius, min(u_size.x, u_size.y) * 0.5));
                         col.a *= clamp(0.5 - d, 0.0, 1.0);
                     }
-                    if (col.a < 0.005) discard;
                     gl_FragColor = col;
                 }
             ";
@@ -465,7 +467,8 @@ impl Gles2Renderer {
                     }
                     DrawCmd::Image { key, x, y, w, h, radius } => {
                         if let Some(tex) = self.thumb_textures.get(key).copied() {
-                            self.draw_tex_quad(tex, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, [255, 255, 255, 255], 0, *radius);
+                            let gpu_r = if key.starts_with("acc:") { *radius } else { 0.0 };
+                            self.draw_tex_quad(tex, *x, *y, *w, *h, 0.0, 0.0, 1.0, 1.0, [255, 255, 255, 255], 0, gpu_r);
                         } else {
                             self.draw_sdf_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF], [0, 0, 0, 0], 0.0);
                         }
