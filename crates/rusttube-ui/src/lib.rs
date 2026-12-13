@@ -48,7 +48,7 @@ pub mod theme {
 
     pub const RAIL_COLLAPSED_W: f32 = 108.0;
     pub const RAIL_EXPANDED_W: f32 = 368.0;
-    pub const CONTENT_LEFT: f32 = 140.0;
+    pub const CONTENT_LEFT: f32 = 124.0;
     pub const CARD_W: f32 = 540.0;
     pub const CARD_H: f32 = 304.0;
     pub const CARD_GAP: f32 = 32.0;
