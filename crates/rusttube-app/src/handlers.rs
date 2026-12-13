@@ -1,0 +1,389 @@
+use crate::*;
+
+pub(crate) fn save_current_watch_progress(
+    store: &mut UserStore,
+    item: &Option<VideoItem>,
+    watch: &Option<PlaybackInfo>,
+    player: &PlayerController,
+) {
+    if let Some(v) = item {
+        let dur = watch.as_ref().map(|w| w.length_secs).unwrap_or(0.0);
+        store.record_watch(v.clone(), player.position_secs(), dur);
+    }
+}
+
+pub(crate) fn prepend_local_library_shelves(store: &UserStore, feed: &mut FeedPage) {
+    let mut local = Vec::new();
+    if !store.history.is_empty() {
+        local.push(Shelf {
+            id: "local_history".into(),
+            title: "История просмотра".into(),
+            subtitle: None,
+            items: store.history.iter().map(|h| h.video.clone()).collect(),
+            continuation_token: None,
+        });
+    }
+    if !store.watch_later.is_empty() {
+        local.push(Shelf {
+            id: "local_watch_later".into(),
+            title: "Смотреть позже".into(),
+            subtitle: None,
+            items: store.watch_later.clone(),
+            continuation_token: None,
+        });
+    }
+    if !store.liked_videos.is_empty() {
+        local.push(Shelf {
+            id: "local_liked".into(),
+            title: "Понравившиеся видео".into(),
+            subtitle: None,
+            items: store.liked_videos.clone(),
+            continuation_token: None,
+        });
+    }
+    local.append(&mut feed.shelves);
+    feed.shelves = local;
+}
+
+pub(crate) fn apply_watched_progress(store: &UserStore, feed: &mut FeedPage) {
+    for shelf in &mut feed.shelves {
+        for item in &mut shelf.items {
+            let p = store.watched_progress(&item.video_id);
+            if p > 0.0 {
+                item.watched_progress = p;
+            }
+        }
+    }
+}
+
+pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, comments_len: usize) -> usize {
+    match panel {
+        PlayerPanel::Quality => QUALITIES.len(),
+        PlayerPanel::Speed => SPEEDS.len(),
+        PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(10)).unwrap_or(0),
+        PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(8).max(1)).unwrap_or(1),
+        PlayerPanel::Chapters => info.map(|i| i.chapters.len().min(12).max(1)).unwrap_or(1),
+        PlayerPanel::Comments => comments_len.min(12).max(1),
+        PlayerPanel::SponsorBlock => SB_CATS.len(),
+        _ => 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_panel_selection(
+    panel: PlayerPanel,
+    idx: usize,
+    cfg: &mut AppConfig,
+    cfg_path: &PathBuf,
+    info: Option<&PlaybackInfo>,
+    player: &mut PlayerController,
+    http: &Arc<dyn HttpClient>,
+    tx: &mpsc::Sender<AsyncMsg>,
+    vid: &str,
+    subtitles_enabled: &mut bool,
+    active_caption_idx: &mut Option<usize>,
+    active_audio_idx: &mut usize,
+    toast: &mut Option<(String, Instant)>,
+) {
+    match panel {
+        PlayerPanel::Quality => {
+            if let Some(&h) = QUALITIES.get(idx) {
+                cfg.max_video_height = h;
+                let _ = cfg.save(cfg_path);
+                if let Some(pb) = info {
+                    let pos = player.position_secs();
+                    let _ = player.open_playback(pb.clone(), h);
+                    if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                }
+                let lbl = if h == 0 { "Авто".into() } else { format!("{}p", h) };
+                *toast = Some((format!("Качество: {}", lbl), Instant::now()));
+            }
+        }
+        PlayerPanel::Speed => {
+            if let Some(&sp) = SPEEDS.get(idx) {
+                let _ = player.set_speed(sp);
+                *toast = Some((format!("Скорость: {}x", sp), Instant::now()));
+            }
+        }
+        PlayerPanel::Captions => {
+            if idx == 0 {
+                *subtitles_enabled = false;
+                *active_caption_idx = None;
+                *toast = Some(("Субтитры выключены".into(), Instant::now()));
+            } else if let Some(track) = info.and_then(|i| i.captions.get(idx - 1)) {
+                *subtitles_enabled = true;
+                *active_caption_idx = Some(idx - 1);
+                spawn_fetch_subtitles(http, track, &track.language_code, vid, tx);
+                *toast = Some((format!("Субтитры: {}", track.name), Instant::now()));
+            }
+        }
+        PlayerPanel::AudioTrack => {
+            *active_audio_idx = idx;
+            *toast = Some((format!("Аудиодорожка #{}", idx + 1), Instant::now()));
+        }
+        PlayerPanel::Chapters => {
+            if let Some(ch) = info.and_then(|i| i.chapters.get(idx)) {
+                let _ = player.seek_absolute(ch.start_secs);
+                *toast = Some((format!("Глава: {}", ch.title), Instant::now()));
+            }
+        }
+        PlayerPanel::SponsorBlock => {
+            if let Some(&(cat, label)) = SB_CATS.get(idx) {
+                let cur = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(SponsorAction::Off);
+                let next = match cur {
+                    SponsorAction::AutoSkip => SponsorAction::Off,
+                    _ => SponsorAction::AutoSkip,
+                };
+                cfg.sponsorblock.categories.insert(cat.to_string(), next);
+                let status = if next == SponsorAction::AutoSkip { "автопропуск" } else { "выкл." };
+                *toast = Some((format!("SponsorBlock: {} — {}", label, status), Instant::now()));
+                let _ = cfg.save(cfg_path);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_video_watch(
+    item: &VideoItem,
+    push_watch_screen: bool,
+    nav: &mut NavigationState,
+    active_video_id: &mut String,
+    active_video_item: &mut Option<VideoItem>,
+    active_watch: &mut Option<PlaybackInfo>,
+    player: &mut PlayerController,
+    subtitles_data: &mut Option<SubtitleTrackData>,
+    comments: &mut Vec<CommentItem>,
+    live_chat: &mut Vec<LiveChatMessage>,
+    live_chat_token: &mut Option<String>,
+    innertube: &Arc<InnerTubeClient>,
+    msg_tx: &mpsc::Sender<AsyncMsg>,
+    #[cfg(feature = "sponsorblock")] sb_client: &Arc<SponsorBlockClient>,
+    #[cfg(feature = "sponsorblock")] sb_segments: &mut Vec<SponsorSegment>,
+    #[cfg(feature = "sponsorblock")] sb_cfg: &rusttube_core::config::SponsorBlockConfig,
+) {
+    let _ = player.stop();
+    *active_video_id = item.video_id.clone();
+    *active_video_item = Some(item.clone());
+    *subtitles_data = None;
+    comments.clear();
+    live_chat.clear();
+    *live_chat_token = None;
+    #[cfg(feature = "sponsorblock")]
+    sb_segments.clear();
+
+    *active_watch = Some(PlaybackInfo {
+        video_id: item.video_id.clone(),
+        title: item.title.clone(),
+        channel_name: item.channel_name.clone(),
+        channel_id: item.channel_id.clone(),
+        description: String::new(),
+        length_secs: item.duration_secs.unwrap_or(0) as f64,
+        view_count: None,
+        is_live: item.is_live,
+        live_info: None,
+        video_streams: vec![],
+        audio_streams: vec![],
+        captions: vec![],
+        chapters: vec![],
+        related_videos: vec![],
+        mix_playlist_id: item.playlist_id.clone(),
+        comments_continuation: None,
+    });
+    if push_watch_screen && nav.screen != ActiveScreen::Watch {
+        nav.push_screen(ActiveScreen::Watch);
+    }
+
+    let vid = item.video_id.clone();
+    let it = innertube.clone();
+    let tx = msg_tx.clone();
+    std::thread::spawn(move || {
+        let res = it.fetch_playback(&vid).map_err(|e| e.to_string());
+        let _ = tx.send(AsyncMsg::PlaybackReady(vid, res));
+    });
+
+    #[cfg(feature = "sponsorblock")]
+    {
+        let vid_sb = item.video_id.clone();
+        let sbc = sb_client.clone();
+        let cfg_sb = sb_cfg.clone();
+        let tx_sb = msg_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(segs) = sbc.fetch_segments(&vid_sb, &cfg_sb) {
+                let _ = tx_sb.send(AsyncMsg::SponsorSegments(vid_sb, segs));
+            }
+        });
+    }
+}
+
+pub(crate) fn spawn_browse_section(
+    innertube: &Arc<InnerTubeClient>,
+    section: NavSection,
+    params: Option<String>,
+    tx: &mpsc::Sender<AsyncMsg>,
+) {
+    let it = innertube.clone();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let res = it.browse_section(section, params.as_deref()).map_err(|e| e.to_string());
+        let _ = tx.send(AsyncMsg::FeedLoaded(section, res));
+    });
+}
+
+pub(crate) fn spawn_search(
+    innertube: &Arc<InnerTubeClient>,
+    query: String,
+    filter: SearchFilter,
+    tx: &mpsc::Sender<AsyncMsg>,
+) {
+    let it = innertube.clone();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let res = it.search_filtered(&query, filter).map_err(|e| e.to_string());
+        let _ = tx.send(AsyncMsg::FeedLoaded(NavSection::Search, res));
+    });
+}
+
+pub(crate) fn spawn_suggestions(innertube: &Arc<InnerTubeClient>, query: String, tx: &mpsc::Sender<AsyncMsg>) {
+    let it = innertube.clone();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let sugs = it.fetch_search_suggestions(&query);
+        let _ = tx.send(AsyncMsg::SearchSuggestions(query, sugs));
+    });
+}
+
+pub(crate) fn spawn_rate(innertube: &Arc<InnerTubeClient>, video_id: String, action: &'static str) {
+    let it = innertube.clone();
+    std::thread::spawn(move || {
+        let _ = it.rate_video(&video_id, action);
+    });
+}
+
+pub(crate) fn spawn_fetch_subtitles(
+    http: &Arc<dyn HttpClient>,
+    track: &rusttube_core::models::CaptionTrack,
+    preferred_lang: &str,
+    vid: &str,
+    tx: &mpsc::Sender<AsyncMsg>,
+) {
+    let url = timedtext_json3_url(track, Some(preferred_lang));
+    let lang = track.language_code.clone();
+    let http_c = http.clone();
+    let tx_c = tx.clone();
+    let vid_c = vid.to_string();
+    std::thread::spawn(move || {
+        if let Ok(r) = http_c.execute(&HttpRequest::get(url)) {
+            if let Ok(txt) = r.text() {
+                if let Ok(parsed) = SubtitleTrackData::parse_json3(lang, &txt) {
+                    let _ = tx_c.send(AsyncMsg::SubtitlesLoaded(vid_c, parsed));
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn pick_subtitle_track<'a>(
+    info: &'a PlaybackInfo,
+    preferred: &str,
+) -> Option<(usize, &'a rusttube_core::models::CaptionTrack)> {
+    info.captions
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.language_code.eq_ignore_ascii_case(preferred) && !c.is_auto_generated)
+        .or_else(|| info.captions.iter().enumerate().find(|(_, c)| c.language_code.eq_ignore_ascii_case(preferred)))
+        .or_else(|| info.captions.iter().enumerate().find(|(_, c)| c.language_code.starts_with("en")))
+        .or_else(|| info.captions.iter().enumerate().next())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_keyboard_select(
+    nav: &mut NavigationState,
+    query: &mut String,
+    filter: SearchFilter,
+    row: usize,
+    col: usize,
+    store: &mut UserStore,
+    innertube: &Arc<InnerTubeClient>,
+    tx: &mpsc::Sender<AsyncMsg>,
+) {
+    if row == 4 {
+        match col {
+            0 => query.push(' '),
+            1 => query.clear(),
+            2 => {
+                if !query.trim().is_empty() {
+                    store.record_search(query);
+                    spawn_search(innertube, query.trim().to_string(), filter, tx);
+                }
+            }
+            _ => {}
+        }
+        if !query.trim().is_empty() {
+            spawn_suggestions(innertube, query.clone(), tx);
+        }
+        return;
+    }
+    let rows_en: [&[&str]; 4] = [
+        &["A", "B", "C", "D", "E", "F", "G", "BS"],
+        &["H", "I", "J", "K", "L", "M", "N", "123"],
+        &["O", "P", "Q", "R", "S", "T", "U", "RU"],
+        &["V", "W", "X", "Y", "Z", "-", "'", "OK"],
+    ];
+    let rows_ru: [&[&str]; 4] = [
+        &["А", "Б", "В", "Г", "Д", "Е", "Ж", "BS"],
+        &["З", "И", "Й", "К", "Л", "М", "Н", "О"],
+        &["П", "Р", "С", "Т", "У", "Ф", "Х", "EN"],
+        &["Ц", "Ч", "Ш", "Щ", "Ы", "Э", "Ю", "Я"],
+    ];
+    let key = if nav.search_cyrillic { rows_ru[row][col] } else { rows_en[row][col] };
+    match key {
+        "BS" => { query.pop(); }
+        "RU" => nav.search_cyrillic = true,
+        "EN" => nav.search_cyrillic = false,
+        "OK" => {
+            if !query.trim().is_empty() {
+                store.record_search(query);
+                spawn_search(innertube, query.trim().to_string(), filter, tx);
+            }
+        }
+        "123" => {}
+        ch => query.push_str(&ch.to_lowercase()),
+    }
+    if !query.trim().is_empty() {
+        spawn_suggestions(innertube, query.clone(), tx);
+    }
+}
+
+pub(crate) fn enqueue_thumbnails(
+    feed: &FeedPage,
+    queued: &mut HashSet<String>,
+    http: &Arc<dyn HttpClient>,
+    tx: &mpsc::Sender<(String, RgbaImage)>,
+) {
+    let mut to_fetch = Vec::new();
+    for shelf in feed.shelves.iter().take(4) {
+        for item in shelf.items.iter().take(8) {
+            if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
+                to_fetch.push((item.video_id.clone(), item.thumbnail_url.clone()));
+            }
+        }
+    }
+    if to_fetch.is_empty() {
+        return;
+    }
+    let http = http.clone();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        for (vid, url) in to_fetch {
+            if let Ok(resp) = http.execute(&HttpRequest::get(&url)) {
+                if resp.status == 200 {
+                    if let Some(img) = decode_jpeg_rgba(&resp.body) {
+                        let _ = tx.send((vid, img));
+                    }
+                }
+            }
+        }
+    });
+}
