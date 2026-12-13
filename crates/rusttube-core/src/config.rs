@@ -4,7 +4,7 @@ use crate::i18n::Language;
 use crate::json::JsonValue;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SponsorAction { AutoSkip, ManualPrompt, Mute, Off }
@@ -16,6 +16,33 @@ impl SponsorAction {
             "manual_prompt" => SponsorAction::ManualPrompt,
             "mute" => SponsorAction::Mute,
             _ => SponsorAction::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SponsorAction::AutoSkip => "auto_skip",
+            SponsorAction::ManualPrompt => "manual_prompt",
+            SponsorAction::Mute => "mute",
+            SponsorAction::Off => "off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SponsorAction::AutoSkip => SponsorAction::ManualPrompt,
+            SponsorAction::ManualPrompt => SponsorAction::Mute,
+            SponsorAction::Mute => SponsorAction::Off,
+            SponsorAction::Off => SponsorAction::AutoSkip,
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            SponsorAction::AutoSkip => "Автопропуск",
+            SponsorAction::ManualPrompt => "Кнопка пропуска",
+            SponsorAction::Mute => "Без звука",
+            SponsorAction::Off => "Выкл.",
         }
     }
 }
@@ -42,7 +69,7 @@ impl Default for SponsorBlockConfig {
         categories.insert("filler".into(), SponsorAction::Off);
         Self {
             enabled: true,
-            api_base_url: concat!("https", "://sponsor.ajay.app").into(),
+            api_base_url: "https://sponsor.ajay.app".into(),
             show_seekbar_markers: true,
             show_skip_toast: true,
             categories,
@@ -92,18 +119,71 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns a writable persistent directory for config & user data on LG webOS 3.5 and Linux.
+    pub fn persistent_dir() -> PathBuf {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                let p = PathBuf::from(xdg).join("rusttube");
+                if fs::create_dir_all(&p).is_ok() { return p; }
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let p = PathBuf::from(home).join(".config").join("rusttube");
+                if fs::create_dir_all(&p).is_ok() { return p; }
+            }
+        }
+        let webos_fallback = PathBuf::from("/media/developer/temp/webosbrew/com.rusttube.app");
+        if Path::new("/media/developer").exists() && fs::create_dir_all(&webos_fallback).is_ok() {
+            return webos_fallback;
+        }
+        PathBuf::from(".")
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(raw) => JsonValue::parse(&raw).map(|v| {
                 let mut cfg = Self::default();
-                if let Some(l) = v.get("language").and_then(JsonValue::as_str) { cfg.language = Language::from_code(l); }
-                if let Some(r) = v.get("region_code").and_then(JsonValue::as_str) { cfg.region_code = r.to_string(); }
-                if let Some(h) = v.get("max_video_height").and_then(JsonValue::as_u64) { cfg.max_video_height = h as u32; }
-                if let Some(b) = v.get("prefer_avc_hw").and_then(JsonValue::as_bool) { cfg.prefer_avc_hw = b; }
-                if let Some(b) = v.get("autoplay_next").and_then(JsonValue::as_bool) { cfg.autoplay_next = b; }
-                if let Some(b) = v.get("sponsorblock_enabled").and_then(JsonValue::as_bool) { cfg.sponsorblock.enabled = b; }
-                if let Some(b) = v.get("subtitles_enabled").and_then(JsonValue::as_bool) { cfg.subtitles.enabled_by_default = b; }
-                if let Some(l) = v.get("subtitles_lang").and_then(JsonValue::as_str) { cfg.subtitles.preferred_language = l.to_string(); }
+                if let Some(l) = v.get("language").and_then(JsonValue::as_str) {
+                    cfg.language = Language::from_code(l);
+                }
+                if let Some(r) = v.get("region_code").and_then(JsonValue::as_str) {
+                    cfg.region_code = r.to_string();
+                }
+                if let Some(h) = v.get("max_video_height").and_then(JsonValue::as_u64) {
+                    cfg.max_video_height = h as u32;
+                }
+                if let Some(b) = v.get("prefer_avc_hw").and_then(JsonValue::as_bool) {
+                    cfg.prefer_avc_hw = b;
+                }
+                if let Some(b) = v.get("autoplay_next").and_then(JsonValue::as_bool) {
+                    cfg.autoplay_next = b;
+                }
+                if let Some(mb) = v.get("texture_cache_mb").and_then(JsonValue::as_u64) {
+                    cfg.texture_cache_mb = (mb as usize).clamp(16, 128);
+                }
+                if let Some(b) = v.get("sponsorblock_enabled").and_then(JsonValue::as_bool) {
+                    cfg.sponsorblock.enabled = b;
+                }
+                if let Some(cats) = v.get("sponsorblock_categories").and_then(JsonValue::as_object) {
+                    for (k, val) in cats {
+                        if let Some(s) = val.as_str() {
+                            cfg.sponsorblock.categories.insert(k.clone(), SponsorAction::from_str(s));
+                        }
+                    }
+                }
+                if let Some(b) = v.get("subtitles_enabled").and_then(JsonValue::as_bool) {
+                    cfg.subtitles.enabled_by_default = b;
+                }
+                if let Some(l) = v.get("subtitles_lang").and_then(JsonValue::as_str) {
+                    cfg.subtitles.preferred_language = l.to_string();
+                }
+                if let Some(sc) = v.get("subtitles_font_scale").and_then(JsonValue::as_f64) {
+                    cfg.subtitles.font_scale = (sc as f32).clamp(0.75, 1.75);
+                }
+                if let Some(op) = v.get("subtitles_bg_opacity").and_then(JsonValue::as_f64) {
+                    cfg.subtitles.bg_opacity = (op as f32).clamp(0.0, 1.0);
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -111,12 +191,30 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
-        let json = format!(
-            "{{\n  \"language\": \"{}\",\n  \"region_code\": \"{}\",\n  \"max_video_height\": {},\n  \"prefer_avc_hw\": {},\n  \"autoplay_next\": {},\n  \"sponsorblock_enabled\": {},\n  \"subtitles_enabled\": {},\n  \"subtitles_lang\": \"{}\"\n}}\n",
-            self.language.code(), self.region_code, self.max_video_height, self.prefer_avc_hw,
-            self.autoplay_next, self.sponsorblock.enabled, self.subtitles.enabled_by_default, self.subtitles.preferred_language
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let cats_json = JsonValue::object(
+            self.sponsorblock
+                .categories
+                .iter()
+                .map(|(k, v)| (k.as_str(), JsonValue::String(v.as_str().into())))
+                .collect(),
         );
-        fs::write(path, json)
+        let root = JsonValue::object(vec![
+            ("language", JsonValue::String(self.language.code().into())),
+            ("region_code", JsonValue::String(self.region_code.clone())),
+            ("max_video_height", JsonValue::Number(self.max_video_height as f64)),
+            ("prefer_avc_hw", JsonValue::Bool(self.prefer_avc_hw)),
+            ("autoplay_next", JsonValue::Bool(self.autoplay_next)),
+            ("texture_cache_mb", JsonValue::Number(self.texture_cache_mb as f64)),
+            ("sponsorblock_enabled", JsonValue::Bool(self.sponsorblock.enabled)),
+            ("sponsorblock_categories", cats_json),
+            ("subtitles_enabled", JsonValue::Bool(self.subtitles.enabled_by_default)),
+            ("subtitles_lang", JsonValue::String(self.subtitles.preferred_language.clone())),
+            ("subtitles_font_scale", JsonValue::Number(self.subtitles.font_scale as f64)),
+            ("subtitles_bg_opacity", JsonValue::Number(self.subtitles.bg_opacity as f64)),
+        ]);
+        fs::write(path, root.to_json_string())
     }
 }
