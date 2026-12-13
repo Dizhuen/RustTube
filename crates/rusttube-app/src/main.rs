@@ -174,6 +174,7 @@ fn main() {
     let mut player = PlayerController::new(Box::new(StarfishMediaBackend::new(http.clone())));
     let mut ui_anim = UiAnimState::default();
     let mut last_frame_time = Instant::now();
+    let mut needs_redraw = true;
     let mut dl = DrawList::default();
 
     let mut active_panel = PlayerPanel::None;
@@ -217,6 +218,7 @@ fn main() {
     'main_loop: loop {
         let frame_start = Instant::now();
         while let Ok(msg) = msg_rx.try_recv() {
+            needs_redraw = true;
             match msg {
                 AsyncMsg::FeedLoaded(sec, res) => {
                     let is_initial_home = sec == NavSection::Home
@@ -465,6 +467,7 @@ fn main() {
                         gl.upload_image(&vid, &img);
                     }
                     uploaded_this_frame += 1;
+                    needs_redraw = true;
                 }
                 Err(_) => break,
             }
@@ -502,6 +505,7 @@ fn main() {
         }
 
         while let Some(ev) = window.poll_event() {
+            needs_redraw = true;
             let key = match ev {
                 PlatformEvent::Quit => {
                     save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
@@ -841,7 +845,9 @@ fn main() {
                                 &active_video_id, &mut subtitles_enabled,
                                 &mut active_caption_idx, &mut active_audio_idx, &mut sb_toast,
                             );
-                            if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::Chapters) {
+                            let keep_open = active_panel == PlayerPanel::Captions
+                                && panel_idx > active_watch.as_ref().map(|w| w.captions.len().min(6)).unwrap_or(0);
+                            if !keep_open && matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::Chapters) {
                                 active_panel = PlayerPanel::None;
                             }
                         }
@@ -1440,7 +1446,15 @@ fn main() {
         let frame_dt = now_frame.saturating_duration_since(last_frame_time).as_secs_f32().clamp(0.001, 0.05);
         last_frame_time = now_frame;
         let watch_show_osd = watch_state.as_ref().map(|w| w.show_osd).unwrap_or(false);
-        ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, active_panel != PlayerPanel::None);
+        let has_panel = active_panel != PlayerPanel::None;
+        let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
+        let active_video_screen = matches!(nav.screen, ActiveScreen::Splash | ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
+        if !needs_redraw && !animating && !active_video_screen && sb_toast.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        needs_redraw = animating || active_video_screen;
+        ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, has_panel);
         let extra = FrameExtra {
             feed_loading,
             feed_error: feed_error.as_deref(),
