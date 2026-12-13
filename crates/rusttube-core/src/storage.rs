@@ -1,6 +1,6 @@
 //! Persistent local user data storage for LG webOS 3.5:
 //! Watch History (with resume timestamps), Watch Later, Liked Videos,
-//! Local Subscriptions, Search History, and OAuth2 Tokens.
+//! Local Subscriptions, Search History, and Multi-Account OAuth2 Tokens.
 
 use crate::json::JsonValue;
 use crate::models::{AuthTokens, VideoItem};
@@ -9,7 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
-pub struct WatchHistoryEntry { pub video: VideoItem, pub position_secs: f64 }
+pub struct WatchHistoryEntry {
+    pub video: VideoItem,
+    pub position_secs: f64,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct UserStore {
@@ -21,6 +24,8 @@ pub struct UserStore {
     pub subscribed_channels: HashMap<String, String>,
     pub search_history: Vec<String>,
     pub auth_tokens: Option<AuthTokens>,
+    pub accounts: Vec<AuthTokens>,
+    pub active_account_idx: Option<usize>,
 }
 
 impl UserStore {
@@ -38,30 +43,47 @@ impl UserStore {
                     }
                 }
                 if let Some(arr) = root.get("watch_later").and_then(JsonValue::as_array) {
-                    for e in arr { if let Some(v) = parse_video_json(e) { s.watch_later.push(v); } }
+                    for e in arr {
+                        if let Some(v) = parse_video_json(e) { s.watch_later.push(v); }
+                    }
                 }
                 if let Some(arr) = root.get("liked_videos").and_then(JsonValue::as_array) {
                     for e in arr {
-                        if let Some(v) = parse_video_json(e) { s.liked_ids.insert(v.video_id.clone()); s.liked_videos.push(v); }
+                        if let Some(v) = parse_video_json(e) {
+                            s.liked_ids.insert(v.video_id.clone());
+                            s.liked_videos.push(v);
+                        }
                     }
                 }
                 if let Some(arr) = root.get("search_history").and_then(JsonValue::as_array) {
-                    for e in arr { if let Some(q) = e.as_str() { s.search_history.push(q.to_string()); } }
+                    for e in arr {
+                        if let Some(q) = e.as_str() { s.search_history.push(q.to_string()); }
+                    }
                 }
                 if let Some(obj) = root.get("subscribed_channels").and_then(JsonValue::as_object) {
-                    for (k, v) in obj { if let Some(name) = v.as_str() { s.subscribed_channels.insert(k.clone(), name.to_string()); } }
+                    for (k, v) in obj {
+                        if let Some(name) = v.as_str() { s.subscribed_channels.insert(k.clone(), name.to_string()); }
+                    }
                 }
-                if let Some(tok) = root.get("auth_tokens") {
-                    if let Some(access) = tok.get("access_token").and_then(JsonValue::as_str) {
-                        if !access.is_empty() {
-                            s.auth_tokens = Some(AuthTokens {
-                                access_token: access.to_string(),
-                                refresh_token: tok.get("refresh_token").and_then(JsonValue::as_str).map(String::from),
-                                expires_at_unix: tok.get("expires_at_unix").and_then(JsonValue::as_u64).unwrap_or(0),
-                                account_name: tok.get("account_name").and_then(JsonValue::as_str).map(String::from),
-                                account_avatar_url: None,
-                            });
+                if let Some(arr) = root.get("accounts").and_then(JsonValue::as_array) {
+                    for tok in arr {
+                        if let Some(a) = parse_auth_json(tok) {
+                            s.accounts.push(a);
                         }
+                    }
+                }
+                if let Some(idx) = root.get("active_account_idx").and_then(JsonValue::as_u64) {
+                    let i = idx as usize;
+                    if i < s.accounts.len() {
+                        s.active_account_idx = Some(i);
+                        s.auth_tokens = Some(s.accounts[i].clone());
+                    }
+                }
+                if s.accounts.is_empty() {
+                    if let Some(tok) = root.get("auth_tokens").and_then(parse_auth_json) {
+                        s.accounts.push(tok.clone());
+                        s.active_account_idx = Some(0);
+                        s.auth_tokens = Some(tok);
                     }
                 }
             }
@@ -79,45 +101,149 @@ impl UserStore {
         let wl_json = JsonValue::Array(self.watch_later.iter().take(80).map(|v| JsonValue::object(video_to_fields(v))).collect());
         let liked_json = JsonValue::Array(self.liked_videos.iter().take(80).map(|v| JsonValue::object(video_to_fields(v))).collect());
         let sh_json = JsonValue::Array(self.search_history.iter().take(20).map(|q| JsonValue::String(q.clone())).collect());
-        let subs_json = JsonValue::object(self.subscribed_channels.iter().map(|(k, v)| (k.as_str(), JsonValue::String(v.clone()))).collect());
-        let mut root_fields = vec![("history", hist_json), ("watch_later", wl_json), ("liked_videos", liked_json), ("search_history", sh_json), ("subscribed_channels", subs_json)];
-        if let Some(t) = &self.auth_tokens {
-            let mut tf = vec![("access_token", JsonValue::String(t.access_token.clone())), ("expires_at_unix", JsonValue::Number(t.expires_at_unix as f64))];
-            if let Some(r) = &t.refresh_token { tf.push(("refresh_token", JsonValue::String(r.clone()))); }
-            if let Some(n) = &t.account_name { tf.push(("account_name", JsonValue::String(n.clone()))); }
-            root_fields.push(("auth_tokens", JsonValue::object(tf)));
+        let subs_json = JsonValue::object(
+            self.subscribed_channels.iter().map(|(k, v)| (k.as_str(), JsonValue::String(v.clone()))).collect()
+        );
+        let accs_json = JsonValue::Array(self.accounts.iter().map(auth_to_json).collect());
+        let mut root_fields = vec![
+            ("history", hist_json),
+            ("watch_later", wl_json),
+            ("liked_videos", liked_json),
+            ("search_history", sh_json),
+            ("subscribed_channels", subs_json),
+            ("accounts", accs_json),
+        ];
+        if let Some(idx) = self.active_account_idx {
+            root_fields.push(("active_account_idx", JsonValue::Number(idx as f64)));
         }
-        let _ = fs::write(self.dir.join("user_data.json"), JsonValue::object(root_fields).to_json_string());
+        if let Some(t) = &self.auth_tokens {
+            root_fields.push(("auth_tokens", auth_to_json(t)));
+        }
+        let out = JsonValue::object(root_fields).to_json_string();
+        let _ = fs::write(self.dir.join("user_data.json"), out);
+    }
+
+    pub fn add_or_update_account(&mut self, tokens: AuthTokens) -> usize {
+        if let Some(pos) = self.accounts.iter().position(|a| {
+            (a.account_name.is_some() && a.account_name == tokens.account_name)
+                || (a.refresh_token.is_some() && a.refresh_token == tokens.refresh_token)
+        }) {
+            self.accounts[pos] = tokens.clone();
+            self.active_account_idx = Some(pos);
+            self.auth_tokens = Some(tokens);
+            self.save();
+            pos
+        } else {
+            self.accounts.push(tokens.clone());
+            let idx = self.accounts.len() - 1;
+            self.active_account_idx = Some(idx);
+            self.auth_tokens = Some(tokens);
+            self.save();
+            idx
+        }
+    }
+
+    pub fn select_account(&mut self, idx: Option<usize>) {
+        match idx {
+            Some(i) if i < self.accounts.len() => {
+                self.active_account_idx = Some(i);
+                self.auth_tokens = Some(self.accounts[i].clone());
+            }
+            _ => {
+                self.active_account_idx = None;
+                self.auth_tokens = None;
+            }
+        }
+        self.save();
+    }
+
+    pub fn remove_account(&mut self, idx: usize) {
+        if idx < self.accounts.len() {
+            self.accounts.remove(idx);
+            if self.active_account_idx == Some(idx) {
+                self.active_account_idx = None;
+                self.auth_tokens = None;
+            } else if let Some(cur) = self.active_account_idx {
+                if cur > idx {
+                    self.active_account_idx = Some(cur - 1);
+                }
+            }
+            self.save();
+        }
     }
 
     pub fn record_watch(&mut self, mut video: VideoItem, position_secs: f64, duration_secs: f64) {
-        video.watched_progress = if duration_secs > 5.0 { (position_secs / duration_secs).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let prog = if duration_secs > 5.0 { (position_secs / duration_secs).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        video.watched_progress = prog;
         self.history.retain(|h| h.video.video_id != video.video_id);
         self.history.insert(0, WatchHistoryEntry { video, position_secs });
         self.history.truncate(60);
         self.save();
     }
-    pub fn resume_position(&self, video_id: &str) -> f64 { self.history.iter().find(|h| h.video.video_id == video_id).map(|h| h.position_secs).unwrap_or(0.0) }
-    pub fn watched_progress(&self, video_id: &str) -> f32 { self.history.iter().find(|h| h.video.video_id == video_id).map(|h| h.video.watched_progress).unwrap_or(0.0) }
+
+    pub fn resume_position(&self, video_id: &str) -> f64 {
+        self.history.iter().find(|h| h.video.video_id == video_id).map(|h| h.position_secs).unwrap_or(0.0)
+    }
+
+    pub fn watched_progress(&self, video_id: &str) -> f32 {
+        self.history.iter().find(|h| h.video.video_id == video_id).map(|h| h.video.watched_progress).unwrap_or(0.0)
+    }
+
     pub fn toggle_watch_later(&mut self, video: VideoItem) -> bool {
-        if let Some(pos) = self.watch_later.iter().position(|v| v.video_id == video.video_id) { self.watch_later.remove(pos); self.save(); false }
-        else { self.watch_later.insert(0, video); self.save(); true }
+        if let Some(pos) = self.watch_later.iter().position(|v| v.video_id == video.video_id) {
+            self.watch_later.remove(pos);
+            self.save();
+            false
+        } else {
+            self.watch_later.insert(0, video);
+            self.save();
+            true
+        }
     }
-    pub fn is_watch_later(&self, video_id: &str) -> bool { self.watch_later.iter().any(|v| v.video_id == video_id) }
+
+    pub fn is_watch_later(&self, video_id: &str) -> bool {
+        self.watch_later.iter().any(|v| v.video_id == video_id)
+    }
+
     pub fn toggle_like(&mut self, video: VideoItem) -> bool {
-        if self.liked_ids.remove(&video.video_id) { self.liked_videos.retain(|v| v.video_id != video.video_id); self.save(); false }
-        else { self.liked_ids.insert(video.video_id.clone()); self.liked_videos.insert(0, video); self.save(); true }
+        if self.liked_ids.remove(&video.video_id) {
+            self.liked_videos.retain(|v| v.video_id != video.video_id);
+            self.save();
+            false
+        } else {
+            self.liked_ids.insert(video.video_id.clone());
+            self.liked_videos.insert(0, video);
+            self.save();
+            true
+        }
     }
-    pub fn is_liked(&self, video_id: &str) -> bool { self.liked_ids.contains(video_id) }
+
+    pub fn is_liked(&self, video_id: &str) -> bool {
+        self.liked_ids.contains(video_id)
+    }
+
     pub fn toggle_subscribe(&mut self, channel_id: &str, channel_name: &str) -> bool {
-        if self.subscribed_channels.remove(channel_id).is_some() { self.save(); false }
-        else { self.subscribed_channels.insert(channel_id.to_string(), channel_name.to_string()); self.save(); true }
+        if self.subscribed_channels.remove(channel_id).is_some() {
+            self.save();
+            false
+        } else {
+            self.subscribed_channels.insert(channel_id.to_string(), channel_name.to_string());
+            self.save();
+            true
+        }
     }
-    pub fn is_subscribed(&self, channel_id: &str) -> bool { self.subscribed_channels.contains_key(channel_id) }
+
+    pub fn is_subscribed(&self, channel_id: &str) -> bool {
+        self.subscribed_channels.contains_key(channel_id)
+    }
+
     pub fn record_search(&mut self, query: &str) {
-        let q = query.trim(); if q.is_empty() { return; }
+        let q = query.trim();
+        if q.is_empty() { return; }
         self.search_history.retain(|x| !x.eq_ignore_ascii_case(q));
-        self.search_history.insert(0, q.to_string()); self.search_history.truncate(20); self.save();
+        self.search_history.insert(0, q.to_string());
+        self.search_history.truncate(20);
+        self.save();
     }
 
     pub fn clear_history(&mut self) {
@@ -127,17 +253,50 @@ impl UserStore {
     }
 
     pub fn sign_out(&mut self) {
-        self.auth_tokens = None;
-        self.save();
+        if let Some(idx) = self.active_account_idx {
+            self.remove_account(idx);
+        } else {
+            self.auth_tokens = None;
+            self.save();
+        }
     }
+}
+
+fn auth_to_json(t: &AuthTokens) -> JsonValue {
+    let mut tf = vec![
+        ("access_token", JsonValue::String(t.access_token.clone())),
+        ("expires_at_unix", JsonValue::Number(t.expires_at_unix as f64)),
+    ];
+    if let Some(r) = &t.refresh_token { tf.push(("refresh_token", JsonValue::String(r.clone()))); }
+    if let Some(n) = &t.account_name { tf.push(("account_name", JsonValue::String(n.clone()))); }
+    if let Some(h) = &t.account_handle { tf.push(("account_handle", JsonValue::String(h.clone()))); }
+    if let Some(u) = &t.account_avatar_url { tf.push(("account_avatar_url", JsonValue::String(u.clone()))); }
+    JsonValue::object(tf)
+}
+
+fn parse_auth_json(tok: &JsonValue) -> Option<AuthTokens> {
+    let access = tok.get("access_token").and_then(JsonValue::as_str)?;
+    if access.is_empty() { return None; }
+    Some(AuthTokens {
+        access_token: access.to_string(),
+        refresh_token: tok.get("refresh_token").and_then(JsonValue::as_str).map(String::from),
+        expires_at_unix: tok.get("expires_at_unix").and_then(JsonValue::as_u64).unwrap_or(0),
+        account_name: tok.get("account_name").and_then(JsonValue::as_str).map(String::from),
+        account_handle: tok.get("account_handle").and_then(JsonValue::as_str).map(String::from),
+        account_avatar_url: tok.get("account_avatar_url").and_then(JsonValue::as_str).map(String::from),
+    })
 }
 
 fn video_to_fields(v: &VideoItem) -> Vec<(&'static str, JsonValue)> {
     let mut f = vec![
-        ("video_id", JsonValue::String(v.video_id.clone())), ("title", JsonValue::String(v.title.clone())),
-        ("channel_name", JsonValue::String(v.channel_name.clone())), ("thumbnail_url", JsonValue::String(v.thumbnail_url.clone())),
-        ("watched_progress", JsonValue::Number(v.watched_progress as f64)), ("is_live", JsonValue::Bool(v.is_live)),
-        ("is_short", JsonValue::Bool(v.is_short)), ("is_mix", JsonValue::Bool(v.is_mix)),
+        ("video_id", JsonValue::String(v.video_id.clone())),
+        ("title", JsonValue::String(v.title.clone())),
+        ("channel_name", JsonValue::String(v.channel_name.clone())),
+        ("thumbnail_url", JsonValue::String(v.thumbnail_url.clone())),
+        ("watched_progress", JsonValue::Number(v.watched_progress as f64)),
+        ("is_live", JsonValue::Bool(v.is_live)),
+        ("is_short", JsonValue::Bool(v.is_short)),
+        ("is_mix", JsonValue::Bool(v.is_mix)),
     ];
     if let Some(cid) = &v.channel_id { f.push(("channel_id", JsonValue::String(cid.clone()))); }
     if let Some(dt) = &v.duration_text { f.push(("duration_text", JsonValue::String(dt.clone()))); }
