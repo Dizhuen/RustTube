@@ -909,10 +909,10 @@ fn run_mp4_loop(
     let v_codec = if vstream.codec.starts_with("vp09") || vstream.codec.starts_with("vp9") { "VP9" } else { "H264" };
     let width = if avc.width > 0 { avc.width } else { vstream.width.max(1280) };
     let height = if avc.height > 0 { avc.height } else { vstream.height.max(720) };
-    let fps = vstream.fps.clamp(24, 60);
+    let fps = vstream.fps.clamp(24, 60); let initial_seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed); let start_secs = if initial_seek_ms > 0 { initial_seek_ms as f64 / 1000.0 } else { 0.0 }; shared.position_ms.store((start_secs * 1000.0) as u64, Ordering::Relaxed);
 
     let mut session = if let Some(sf_ffi) = sf {
-        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, 0.0, aac.sample_rate, aac.channels, shared.get_area()) {
+        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, start_secs, aac.sample_rate, aac.channels, shared.get_area()) {
             Ok(s) => Some(s),
             Err(e) => { shared.set_error(format!("Starfish HW: {}", e)); return; }
         }
@@ -924,9 +924,9 @@ fn run_mp4_loop(
     let mut a_eof = a_track.is_none();
 
     let v_seek_gen = Arc::new(AtomicU64::new(0));
-    let v_seek_idx = Arc::new(AtomicI64::new(-1));
+    let v_init_idx = if start_secs > 0.0 && v_init.is_fragmented { v_init.segments.iter().rposition(|s| s.start_secs <= start_secs).unwrap_or(0) as i64 } else { -1 }; let v_seek_idx = Arc::new(AtomicI64::new(v_init_idx));
     let a_seek_gen = Arc::new(AtomicU64::new(0));
-    let a_seek_idx = Arc::new(AtomicI64::new(-1));
+    let a_init_idx = if start_secs > 0.0 { a_init_opt.as_ref().filter(|ai| ai.is_fragmented).map(|ai| ai.segments.iter().rposition(|s| s.start_secs <= start_secs).unwrap_or(0) as i64).unwrap_or(-1) } else { -1 }; let a_seek_idx = Arc::new(AtomicI64::new(a_init_idx));
 
     let v_rx = if v_init.is_fragmented && !v_init.segments.is_empty() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(6);
@@ -976,8 +976,8 @@ fn run_mp4_loop(
             let full = if last <= v_head.len() as u64 { v_head.clone() } else {
                 fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024), ua).unwrap_or(v_head.clone())
             };
-            build_video_packets(&v_track.samples, &full, 0, &avc, &mut v_queue);
-            if let Some(ref at) = a_track { build_audio_packets(&at.samples, &full, 0, &aac, &mut a_queue); }
+            let v_start = if start_secs > 0.0 { v_track.samples.iter().rposition(|s| s.is_keyframe && s.pts_secs <= start_secs).unwrap_or(0) } else { 0 }; build_video_packets(&v_track.samples[v_start..], &full, 0, &avc, &mut v_queue);
+            if let Some(ref at) = a_track { let a_start = if start_secs > 0.0 { at.samples.iter().rposition(|s| s.pts_secs <= start_secs).unwrap_or(0) } else { 0 }; build_audio_packets(&at.samples[a_start..], &full, 0, &aac, &mut a_queue); }
         }
         v_eof = true;
         a_eof = true;
@@ -1036,7 +1036,7 @@ fn run_mp4_loop(
     };
 
     let mut cur_seek_gen = 0u64;
-    let mut clock_secs = 0.0f64;
+    let mut clock_secs = start_secs;
     let mut last_tick = Instant::now();
     let mut last_play_try = Instant::now() - Duration::from_secs(1);
     let mut applied_speed_x100 = 0u32;
@@ -1044,7 +1044,7 @@ fn run_mp4_loop(
     shared.set_state(PlaybackState::Buffering);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
-        let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
+        let can_seek = match session.as_ref() { None => true, Some(s) => s.status.loaded.load(Ordering::Acquire) != 0 }; let seek_ms = if can_seek { shared.seek_target_ms.swap(-1, Ordering::Relaxed) } else { -1 };
         if seek_ms >= 0 {
             let target_s = seek_ms as f64 / 1000.0;
             v_queue.clear();
