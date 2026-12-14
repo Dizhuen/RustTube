@@ -1002,7 +1002,8 @@ pub mod screens {
     /// 1:1 Official YouTube TV Account Picker («Кто смотрит?»).
     fn draw_account_picker(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, extra: &FrameExtra<'_>) {
         let is_ru = cfg.language.code() == "ru";
-
+        dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0x0A, 0x0A, 0x0A, 0xFF], None);
+        
         // Soft layered magenta/pink ambient wave glow in bottom-left corner (official YouTube TV art)
         dl.circle(140.0, 1080.0, 520.0, [0x4A, 0x10, 0x38, 0x45]);
         dl.circle(90.0, 1060.0, 390.0, [0x7E, 0x1A, 0x58, 0x62]);
@@ -1054,8 +1055,8 @@ pub mod screens {
                 }
 
                 // Name below avatar
-                let nw = measure_text(name, 24.0, true).min(248.0);
-                dl.text_clipped(cx - nw * 0.5, cy + radius + 28.0, 24.0, TEXT_PRIMARY, true, name, 248.0);
+                let nw = measure_text(name, 24.0, focused).min(248.0);
+                dl.text_clipped(cx - nw * 0.5, cy + radius + 28.0, 24.0, if focused { TEXT_PRIMARY } else { TEXT_SECONDARY }, focused, name, 248.0);
 
                 // @handle below name
                 if let Some(ref handle) = acc.account_handle {
@@ -1081,12 +1082,12 @@ pub mod screens {
                 }
             } else {
                 // "Добавить аккаунт" circle with centered '+' SVG icon
-                dl.circle(cx, cy, radius, BG_SURFACE);
-                dl.icon(IconKind::Plus, cx, cy, 78.0, TEXT_PRIMARY);
+                dl.circle(cx, cy, radius, if focused { BG_CHIP_ACTIVE } else { BG_SURFACE });
+                dl.icon(IconKind::Plus, cx, cy, 78.0, if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY });
 
                 let add_lbl = if is_ru { "Добавить аккаунт" } else { "Add account" };
-                let aw = measure_text(add_lbl, 23.0, true).min(256.0);
-                dl.text_clipped(cx - aw * 0.5, cy + radius + 28.0, 23.0, TEXT_PRIMARY, true, add_lbl, 256.0);
+                let aw = measure_text(add_lbl, 23.0, focused).min(256.0);
+                dl.text_clipped(cx - aw * 0.5, cy + radius + 28.0, 23.0, if focused { TEXT_PRIMARY } else { TEXT_SECONDARY }, focused, add_lbl, 256.0);
             }
         }
 
