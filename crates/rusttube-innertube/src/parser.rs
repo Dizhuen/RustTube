@@ -380,6 +380,8 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         .and_then(|d| d.get("lengthSeconds"))
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
         .unwrap_or(0.0);
+    let playback_url = root.get("playbackTracking").and_then(|p| p.get("videostatsPlaybackUrl")).and_then(|u| u.get("baseUrl")).and_then(JsonValue::as_str).map(String::from);
+    let watchtime_url = root.get("playbackTracking").and_then(|p| p.get("videostatsWatchtimeUrl")).and_then(|u| u.get("baseUrl")).and_then(JsonValue::as_str).map(String::from);
     Ok(PlaybackInfo {
         video_id: video_id.into(),
         title: details.and_then(|d| d.get("title")).and_then(JsonValue::as_str).unwrap_or(video_id).into(),
@@ -395,6 +397,8 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         mix_playlist_id: Some(format!("RD{}", video_id)),
         comments_continuation: None,
         stream_user_agent: String::new(),
+        playback_url,
+        watchtime_url,
     })
 }
 
