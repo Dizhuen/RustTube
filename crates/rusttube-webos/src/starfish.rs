@@ -695,6 +695,7 @@ pub struct StarfishMediaBackend {
     desired_area: (i32, i32, i32, i32),
     shared: Arc<SharedState>,
     worker: Option<JoinHandle<()>>,
+    stream_ua: String,
 }
 
 impl StarfishMediaBackend {
@@ -707,6 +708,7 @@ impl StarfishMediaBackend {
             http, app_id, desired_area,
             shared: Arc::new(SharedState::new(desired_area)),
             worker: None,
+            stream_ua: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip".to_string(),
         }
     }
 
@@ -741,6 +743,7 @@ impl MediaBackend for StarfishMediaBackend {
         let shared = self.shared.clone();
         let http = self.http.clone();
         let app_id = self.app_id.clone();
+        let stream_ua = self.stream_ua.clone();
 
         let handle = std::thread::spawn(move || {
             let sf = lazy_starfish_ffi();
@@ -748,11 +751,17 @@ impl MediaBackend for StarfishMediaBackend {
             if let Some(hls_url) = selected.hls_live_url {
                 run_hls_loop(&http, sf, acb, &app_id, &hls_url, max_height, &shared);
             } else if let Some(vstream) = selected.video {
-                run_mp4_loop(&http, sf, acb, &app_id, &vstream, selected.audio.as_ref(), &shared);
+                run_mp4_loop(&http, sf, acb, &app_id, &vstream, selected.audio.as_ref(), &shared, &stream_ua);
             }
         });
         self.worker = Some(handle);
         Ok(())
+    }
+
+    fn set_stream_user_agent(&mut self, ua: &str) {
+        if !ua.is_empty() {
+            self.stream_ua = ua.to_string();
+        }
     }
 
     fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
@@ -810,10 +819,10 @@ impl Drop for StarfishMediaBackend {
 
 struct EsPacket { data: Vec<u8>, pts_secs: f64 }
 
-fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64, ua: &str) -> Result<Vec<u8>> {
     let req = HttpRequest::get(url)
         .with_header("Range", format!("bytes={}-{}", start, end))
-        .with_header("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36")
+        .with_header("User-Agent", ua)
         .with_timeout_ms(12000);
     let resp = http.execute(&req)?;
     if resp.status != 200 && resp.status != 206 {
@@ -822,10 +831,10 @@ fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64) -> R
     Ok(resp.body)
 }
 
-fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str) -> Result<(Mp4Init, Vec<u8>)> {
+fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str, ua: &str) -> Result<(Mp4Init, Vec<u8>)> {
     let mut chunk_end = 262_143u64;
     for _ in 0..3 {
-        let bytes = fetch_range(http, url, 0, chunk_end)?;
+        let bytes = fetch_range(http, url, 0, chunk_end, ua)?;
         let init = parse_init(&bytes);
         let has_track = init.video.is_some() || init.audio.is_some();
         let has_sidx = !init.segments.is_empty();
@@ -834,7 +843,7 @@ fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str) -> Result<(Mp4Init, Vec
         }
         chunk_end = (chunk_end + 1) * 4 - 1;
     }
-    let bytes = fetch_range(http, url, 0, 524_287)?;
+    let bytes = fetch_range(http, url, 0, 524_287, ua)?;
     let init = parse_init(&bytes);
     Ok((init, bytes))
 }
@@ -867,8 +876,9 @@ fn run_mp4_loop(
     vstream: &VideoStream,
     astream: Option<&AudioStream>,
     shared: &Arc<SharedState>,
+    ua: &str,
 ) {
-    let (v_init, v_head) = match fetch_mp4_init(http, &vstream.url) {
+    let (v_init, v_head) = match fetch_mp4_init(http, &vstream.url, ua) {
         Ok(v) => v,
         Err(e) => { shared.set_error(format!("Ошибка загрузки видеопотока: {}", e)); return; }
     };
@@ -882,7 +892,7 @@ fn run_mp4_loop(
     };
 
     let (a_init_opt, _a_head) = if let Some(as_ref) = astream {
-        match fetch_mp4_init(http, &as_ref.url) {
+        match fetch_mp4_init(http, &as_ref.url, ua) {
             Ok((ai, ah)) => (Some(ai), ah),
             Err(_) => (None, Vec::new()),
         }
@@ -928,6 +938,7 @@ fn run_mp4_loop(
         let stop_v = shared.clone();
         let gen_v = v_seek_gen.clone();
         let sidx_v = v_seek_idx.clone();
+        let ua_v = ua.to_string();
         std::thread::spawn(move || {
             let mut idx = 0usize;
             let mut cur_gen = 0u64;
@@ -946,7 +957,7 @@ fn run_mp4_loop(
                 }
                 let seg = &segs_v[idx];
                 idx += 1;
-                if let Ok(seg_bytes) = fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
+                if let Ok(seg_bytes) = fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v) {
                     let samples = parse_fragment(&seg_bytes, &track_v);
                     let mut pkts = VecDeque::with_capacity(samples.len());
                     build_video_packets(&samples, &seg_bytes, 0, &avc_v, &mut pkts);
@@ -963,7 +974,7 @@ fn run_mp4_loop(
         if !v_init.is_fragmented && !v_track.samples.is_empty() {
             let last = v_track.samples.last().map(|s| s.offset + s.size as u64).unwrap_or(0);
             let full = if last <= v_head.len() as u64 { v_head.clone() } else {
-                fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024)).unwrap_or(v_head.clone())
+                fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024), ua).unwrap_or(v_head.clone())
             };
             build_video_packets(&v_track.samples, &full, 0, &avc, &mut v_queue);
             if let Some(ref at) = a_track { build_audio_packets(&at.samples, &full, 0, &aac, &mut a_queue); }
@@ -984,6 +995,7 @@ fn run_mp4_loop(
             let stop_a = shared.clone();
             let gen_a = a_seek_gen.clone();
             let sidx_a = a_seek_idx.clone();
+        let ua_a = ua.to_string();
             std::thread::spawn(move || {
                 let mut idx = 0usize;
                 let mut cur_gen = 0u64;
@@ -1002,7 +1014,7 @@ fn run_mp4_loop(
                     }
                     let seg = &segs_a[idx];
                     idx += 1;
-                    if let Ok(seg_bytes) = fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1)) {
+                    if let Ok(seg_bytes) = fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a) {
                         let samples = parse_fragment(&seg_bytes, &track_a);
                         let mut pkts = VecDeque::with_capacity(samples.len());
                         build_audio_packets(&samples, &seg_bytes, 0, &aac_a, &mut pkts);
