@@ -737,7 +737,7 @@ pub mod animation {
             }
         }
 
-        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) { self.step_with_config(dt, nav, show_osd, show_up_next, has_panel, &rusttube_core::AppConfig::default()); } pub fn step_with_config(&mut self, dt: f32, nav: &NavigationState, watch_show_osd: bool, show_up_next: bool, has_panel: bool, cfg: &rusttube_core::AppConfig) {
+        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) { self.step_with_config(dt, nav, show_osd, show_up_next, has_panel, &rusttube_core::config::AppConfig::default()); } pub fn step_with_config(&mut self, dt: f32, nav: &NavigationState, watch_show_osd: bool, show_up_next: bool, has_panel: bool, cfg: &rusttube_core::config::AppConfig) {
             if self.last_screen != Some(nav.screen) {
                 self.last_screen = Some(nav.screen);
                 self.shelf_scroll_y = nav.shelf_scroll_y as f32;
