@@ -1711,6 +1711,16 @@ pub mod screens {
         dl.rounded_rect(bar_x, bar_top, bar_w, bar_h, bar_h * 0.5, mul_a(SEEKBAR_TRACK, osd_t), None);
         dl.rounded_rect(bar_x, bar_top, bar_w * (w.buffered_secs / dur).clamp(0.0, 1.0) as f32, bar_h, bar_h * 0.5, mul_a(SEEKBAR_BUFFERED, osd_t), None);
         dl.rounded_rect(bar_x, bar_top, bar_w * (w.position_secs / dur).clamp(0.0, 1.0) as f32, bar_h, bar_h * 0.5, mul_a(YT_RED, osd_t), None);
+        if !w.info.chapters.is_empty() && matches!(nav.focus, FocusZone::PlayerSeekbar) {
+            if let Some(cur_idx) = w.info.chapters.iter().rposition(|c| w.position_secs >= c.start_secs) {
+                let start_s = w.info.chapters[cur_idx].start_secs;
+                let next_s = w.info.chapters.get(cur_idx + 1).map(|c| c.start_secs).unwrap_or(dur);
+                let csx = bar_x + ((start_s / dur).clamp(0.0, 1.0) as f32) * bar_w;
+                let cex = bar_x + ((next_s / dur).clamp(0.0, 1.0) as f32) * bar_w;
+                let csw = (cex - csx).max(2.0);
+                dl.rounded_rect(csx, bar_top - 1.0, csw, bar_h + 2.0, (bar_h + 2.0) * 0.5, mul_a([0xFF, 0xFF, 0xFF, 0x50], osd_t), None);
+            }
+        }
         for seg in w.sponsor_segments {
             let sx = bar_x + ((seg.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
             let sw = (((seg.end_secs - seg.start_secs) / dur).clamp(0.0, 1.0) as f32 * bar_w).max(6.0);
@@ -1732,6 +1742,9 @@ pub mod screens {
                     pill_txt.push_str(" • ");
                     pill_txt.push_str(&active_ch.title);
                 }
+            }
+            if !w.info.chapters.is_empty() {
+                pill_txt.push_str("  •  OK/▲ Эпизоды");
             }
             let tw = measure_text(&pill_txt, 20.0, true);
             let pw = (tw + 28.0).min(640.0);
