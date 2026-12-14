@@ -138,8 +138,8 @@ impl InnerTubeClient {
         Err(Error::Api(format!("No search results for {}", query)))
     }
 
-    pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> 
-        let cpn = generate_cpn(video_id);{
+    pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> {
+        let cpn = generate_cpn(video_id);
         let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
         // Leantube player order: VisionOS (when visitorData available) -> Android -> AndroidVr -> Ios -> TvHtml5
         let mut profiles = Vec::with_capacity(5);
