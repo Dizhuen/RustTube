@@ -126,6 +126,7 @@ struct BatchVert {
 
 #[derive(Clone, Copy)]
 enum DrawRunKind {
+    Solid,
     AlphaTex(c_uint),
     RgbaTex(c_uint),
     SdfRect { w: f32, h: f32, radius: f32, top: Rgba, bot: Rgba, sc: Rgba, sw: f32 },
@@ -174,6 +175,7 @@ fn generate_circle_atlas_64() -> Vec<u8> {
 
 pub struct Gles2Renderer {
     _lib: *mut c_void,
+    solid_prog: c_uint,
     alpha_prog: c_uint,
     rgba_prog: c_uint,
     rect_prog: c_uint,
@@ -192,7 +194,8 @@ pub struct Gles2Renderer {
     tex_u_radius: c_int,
     tex_u_box_uv: c_int,
 
-    batch_vbo: c_uint,
+    batch_vbos: [c_uint; 2],
+    vbo_idx: usize,
     batch_verts: Vec<BatchVert>,
     runs: Vec<DrawRun>,
     active_prog: c_uint,
@@ -391,6 +394,8 @@ impl Gles2Renderer {
                 }
             ";
 
+            let solid_fs = "precision lowp float; varying vec4 v_col; void main(){ gl_FragColor = v_col; }";
+            let solid_prog = compile_prog(tex_batch_vs, solid_fs, true);
             let alpha_prog = compile_prog(tex_batch_vs, alpha_tex_fs, true);
             let rgba_prog = compile_prog(tex_batch_vs, rgba_tex_fs, true);
             let rect_prog = compile_prog(rect_vs, rect_fs, false);
@@ -408,8 +413,11 @@ impl Gles2Renderer {
             let gl_delete_buffers = opt_sym!("glDeleteBuffers", unsafe extern "C" fn(c_int, *const c_uint));
             let gl_bind_buffer = sym!("glBindBuffer", unsafe extern "C" fn(c_uint, c_uint));
             let gl_buffer_data = sym!("glBufferData", unsafe extern "C" fn(c_uint, isize, *const c_void, c_uint));
-            let mut batch_vbo: c_uint = 0;
-            gl_gen_buffers(1, &mut batch_vbo);
+            let mut batch_vbos: [c_uint; 2] = [0, 0];
+            gl_gen_buffers(2, batch_vbos.as_mut_ptr());
+            let gl_disable = sym!("glDisable", unsafe extern "C" fn(c_uint));
+            gl_disable(0x0BD0);
+            gl_disable(0x0B71);
 
             let gl_gen_textures = sym!("glGenTextures", unsafe extern "C" fn(c_int, *mut c_uint));
             let gl_delete_textures = sym!("glDeleteTextures", unsafe extern "C" fn(c_int, *const c_uint));
@@ -453,6 +461,7 @@ impl Gles2Renderer {
 
             Ok(Self {
                 _lib: handle,
+                solid_prog,
                 alpha_prog,
                 rgba_prog,
                 rect_prog,
@@ -469,7 +478,8 @@ impl Gles2Renderer {
                 tex_u_size: uni!(tex_prog, "u_size"),
                 tex_u_radius: uni!(tex_prog, "u_radius"),
                 tex_u_box_uv: uni!(tex_prog, "u_box_uv"),
-                batch_vbo,
+                batch_vbos,
+                vbo_idx: 0,
                 batch_verts: Vec::with_capacity(4096),
                 runs: Vec::with_capacity(64),
                 active_prog: 0,
@@ -566,6 +576,7 @@ impl Gles2Renderer {
             BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot },
         ]);
         let can_merge = match (self.runs.last(), kind) {
+            (Some(last), DrawRunKind::Solid) => matches!(last.kind, DrawRunKind::Solid),
             (Some(last), DrawRunKind::AlphaTex(t)) => matches!(last.kind, DrawRunKind::AlphaTex(lt) if lt == t),
             (Some(last), DrawRunKind::RgbaTex(t)) => matches!(last.kind, DrawRunKind::RgbaTex(lt) if lt == t),
             _ => false,
@@ -584,7 +595,7 @@ impl Gles2Renderer {
         let k = DrawRunKind::AlphaTex(self.circle_tex);
         let r = radius.min(w * 0.5).min(h * 0.5);
         if r < 1.0 {
-            self.push_quad(k, ndc_x(x), ndc_y(y), ndc_x(x + w), ndc_y(y + h), 0.5, 0.5, 0.5, 0.5, top, bot);
+            self.push_quad(DrawRunKind::Solid, ndc_x(x), ndc_y(y), ndc_x(x + w), ndc_y(y + h), 0.5, 0.5, 0.5, 0.5, top, bot);
             return;
         }
         let lerp_col = |t: f32| -> Rgba {
@@ -639,11 +650,20 @@ impl Gles2Renderer {
                     if sw < 0.05 {
                         self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
                     } else {
-                        self.push_quad(
-                            DrawRunKind::SdfRect { w: rw, h: rh, radius: *radius, top: *fill, bot: *fill, sc, sw },
-                            ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh),
-                            0.0, 0.0, 1.0, 1.0, *fill, *fill,
-                        );
+                        if sc[3] > 0 {
+                            self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, sc, sc);
+                        }
+                        if fill[3] > 0 {
+                            self.push_9slice_rounded_rect(
+                                rx + sw,
+                                ry + sw,
+                                (rw - sw * 2.0).max(0.0),
+                                (rh - sw * 2.0).max(0.0),
+                                (*radius - sw).max(0.0),
+                                *fill,
+                                *fill,
+                            );
+                        }
                     }
                 }
                 DrawCmd::GradientRect { x, y, w, h, radius, top, bottom } => {
@@ -744,7 +764,9 @@ impl Gles2Renderer {
                 return;
             }
             (self.gl_active_texture)(0x84C0);
-            (self.gl_bind_buffer)(0x8892, self.batch_vbo);
+            self.vbo_idx ^= 1;
+            let vbo = self.batch_vbos[self.vbo_idx];
+            (self.gl_bind_buffer)(0x8892, vbo);
             let stride = std::mem::size_of::<BatchVert>() as c_int;
             let byte_len = (self.batch_verts.len() * std::mem::size_of::<BatchVert>()) as isize;
             (self.gl_buffer_data)(0x8892, byte_len, self.batch_verts.as_ptr() as *const c_void, 0x88E0);
@@ -762,6 +784,9 @@ impl Gles2Renderer {
             for i in 0..n_runs {
                 let run = self.runs[i];
                 match run.kind {
+                    DrawRunKind::Solid => {
+                        self.use_prog(self.solid_prog);
+                    }
                     DrawRunKind::AlphaTex(tex) => {
                         self.use_prog(self.alpha_prog);
                         self.bind_tex(tex);
@@ -811,9 +836,10 @@ impl Drop for Gles2Renderer {
             let static_tex = [self.circle_tex, self.font_tex, self.icon_tex];
             (self.gl_delete_textures)(static_tex.len() as c_int, static_tex.as_ptr());
             if let Some(del_buf) = self.gl_delete_buffers {
-                del_buf(1, &self.batch_vbo);
+                del_buf(2, self.batch_vbos.as_ptr());
             }
             if let Some(del_prog) = self.gl_delete_program {
+                del_prog(self.solid_prog);
                 del_prog(self.alpha_prog);
                 del_prog(self.rgba_prog);
                 del_prog(self.rect_prog);
