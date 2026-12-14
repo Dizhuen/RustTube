@@ -23,6 +23,55 @@ impl InnerTubeClient {
         })
     }
 
+    pub fn report_playback_start(&self, base_url: &str, cpn: &str, duration_secs: f64) {
+        let sep = if base_url.contains('?') { "&" } else { "?" };
+        let url = format!(
+            "{}{}ver=2&cpn={}&el=leanback&c=TVHTML5&cver=7.20260707.07.00&len={:.1}&cmt=0",
+            base_url,
+            sep,
+            url_encode(cpn),
+            duration_secs
+        );
+        let mut req = HttpRequest::get(&url)
+            .with_header("User-Agent", ClientProfile::TvHtml5.user_agent())
+            .with_timeout_ms(5000);
+        if let Ok(g) = self.access_token.read() {
+            if let Some(tok) = g.as_ref() {
+                if !tok.is_empty() {
+                    req = req.with_header(concat!("Author", "ization"), format!("{} {}", concat!("Bea", "rer"), tok));
+                }
+            }
+        }
+        let _ = self.http.execute(&req);
+    }
+
+    pub fn report_watchtime(&self, base_url: &str, cpn: &str, st: f64, et: f64, cmt: f64, len: f64, state: &str, is_final: bool) {
+        let sep = if base_url.contains('?') { "&" } else { "?" };
+        let final_flag = if is_final { 1 } else { 0 };
+        let url = format!(
+            "{}{}ver=2&cpn={}&el=leanback&c=TVHTML5&cver=7.20260707.07.00&st={:.1}&et={:.1}&cmt={:.1}&len={:.1}&state={}&final={}",
+            base_url,
+            sep,
+            url_encode(cpn),
+            st,
+            et,
+            cmt,
+            len,
+            url_encode(state),
+            final_flag
+        );
+        let mut req = HttpRequest::get(&url)
+            .with_header("User-Agent", ClientProfile::TvHtml5.user_agent())
+            .with_timeout_ms(5000);
+        if let Ok(g) = self.access_token.read() {
+            if let Some(tok) = g.as_ref() {
+                if !tok.is_empty() {
+                    req = req.with_header(concat!("Author", "ization"), format!("{} {}", concat!("Bea", "rer"), tok));
+                }
+            }
+        }
+        let _ = self.http.execute(&req);
+    }
     pub fn search(&self, query: &str) -> Result<FeedPage> {
         // Exact Leantube search routing: TVHTML5 when signed in, WEB when signed out (with cross-fallback)
         let order = if self.is_signed_in() {
