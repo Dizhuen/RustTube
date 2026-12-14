@@ -1,6 +1,6 @@
-//! `rusttube-webos`: LG webOS 3.5 native SDL2 + OpenGL ES 2.0 ultra-fast VBO batch renderer
-//! (branchless Mali-450 shaders, frustum culling, GL state cache, SDF rounded rects, SVG icon
-//! sprite atlas, Roboto font atlas, dynamic JPEG thumbnail textures) & Magic Remote keymap.
+//! `rusttube-webos`: LG webOS 3.5 native SDL2 + OpenGL ES 2.0 single-upload VBO batch renderer
+//! (pre-baked 9-slice circle/corner atlas eliminating Mali-450 SDF sqrt(), 1 glBufferData/frame,
+//! branchless shaders, frustum culling, GL state cache, SVG icon atlas, Roboto font atlas) & Magic Remote keymap.
 
 pub mod ndl;
 pub mod starfish;
@@ -78,9 +78,6 @@ pub mod keymap {
         }
     }
 
-    /// Decode SDL_KEYDOWN raw bytes handling both LG webOS SDL_WEBOS_BROKEN_ABI
-    /// (which inserts `Uint32 inputSource` at offset 12, shifting `keysym` to offset 20)
-    /// and standard desktop SDL2 (where `keysym` starts at offset 16).
     pub fn decode_sdl_keydown(raw: &[u8; 64], webos_abi: bool) -> Option<RemoteKey> {
         let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
         let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
@@ -127,12 +124,19 @@ struct BatchVert {
     col: [u8; 4],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchKind {
-    None,
-    Flat,
+#[derive(Clone, Copy)]
+enum DrawRunKind {
     AlphaTex(c_uint),
     RgbaTex(c_uint),
+    SdfRect { w: f32, h: f32, radius: f32, top: Rgba, bot: Rgba, sc: Rgba, sw: f32 },
+    RoundedTex { tex: c_uint, w: f32, h: f32, radius: f32 },
+}
+
+#[derive(Clone, Copy)]
+struct DrawRun {
+    kind: DrawRunKind,
+    start: c_int,
+    count: c_int,
 }
 
 const INV_W2: f32 = 2.0 / LOGICAL_WIDTH;
@@ -154,9 +158,22 @@ fn is_offscreen(x: f32, y: f32, w: f32, h: f32) -> bool {
     w <= 0.0 || h <= 0.0 || x + w <= 0.0 || x >= LOGICAL_WIDTH || y + h <= 0.0 || y >= LOGICAL_HEIGHT
 }
 
+fn generate_circle_atlas_64() -> Vec<u8> {
+    let mut data = vec![0u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            let dx = x as f32 - 31.5;
+            let dy = y as f32 - 31.5;
+            let d = (dx * dx + dy * dy).sqrt() - 30.5;
+            let a = (0.5 - d).clamp(0.0, 1.0);
+            data[y * 64 + x] = (a * 255.0).round() as u8;
+        }
+    }
+    data
+}
+
 pub struct Gles2Renderer {
     _lib: *mut c_void,
-    flat_prog: c_uint,
     alpha_prog: c_uint,
     rgba_prog: c_uint,
     rect_prog: c_uint,
@@ -177,10 +194,11 @@ pub struct Gles2Renderer {
 
     batch_vbo: c_uint,
     batch_verts: Vec<BatchVert>,
-    batch_kind: BatchKind,
+    runs: Vec<DrawRun>,
     active_prog: c_uint,
     active_tex: c_uint,
 
+    circle_tex: c_uint,
     font_tex: c_uint,
     icon_tex: c_uint,
     thumb_textures: ByteBoundedLru<String, c_uint>,
@@ -257,7 +275,7 @@ impl Gles2Renderer {
             let c_auv = CString::new("a_uv").unwrap();
             let c_acol = CString::new("a_col").unwrap();
 
-            let compile_prog = |vs_s: &str, fs_s: &str, has_uv: bool, has_col: bool| -> c_uint {
+            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool| -> c_uint {
                 let vs_c = CString::new(vs_s).unwrap();
                 let fs_c = CString::new(fs_s).unwrap();
                 let vs = gl_create_shader(0x8B31);
@@ -272,7 +290,7 @@ impl Gles2Renderer {
                 gl_attach(p, vs);
                 gl_attach(p, fs);
                 gl_bind_attr(p, 0, c_apos.as_ptr());
-                if has_uv { gl_bind_attr(p, 1, c_auv.as_ptr()); }
+                gl_bind_attr(p, 1, c_auv.as_ptr());
                 if has_col { gl_bind_attr(p, 2, c_acol.as_ptr()); }
                 gl_link(p);
                 if let Some(del) = gl_delete_shader {
@@ -282,25 +300,6 @@ impl Gles2Renderer {
                 p
             };
 
-            // 1. Branchless flat/gradient batch shader (Mali-450 optimal)
-            let flat_vs = "
-                attribute vec2 a_pos;
-                attribute vec4 a_col;
-                varying vec4 v_col;
-                void main() {
-                    v_col = a_col;
-                    gl_Position = vec4(a_pos, 0.0, 1.0);
-                }
-            ";
-            let flat_fs = "
-                precision mediump float;
-                varying vec4 v_col;
-                void main() {
-                    gl_FragColor = v_col;
-                }
-            ";
-
-            // 2. Branchless textured batch shaders (font atlas / tinted icons & RGBA sprites/thumbs)
             let tex_batch_vs = "
                 attribute vec2 a_pos;
                 attribute vec2 a_uv;
@@ -331,8 +330,6 @@ impl Gles2Renderer {
                     gl_FragColor = texture2D(u_tex, v_uv) * v_col;
                 }
             ";
-
-            // 3. SDF rounded-rect / circle / stroked rect shader (only invoked when radius >= 0.5 or stroke)
             let rect_vs = "
                 attribute vec2 a_pos;
                 attribute vec2 a_uv;
@@ -370,8 +367,6 @@ impl Gles2Renderer {
                     gl_FragColor = out_col;
                 }
             ";
-
-            // 4. Rounded-corner texture shader (only used for circular account avatars)
             let tex_fs = "
                 precision mediump float;
                 varying vec2 v_uv;
@@ -396,15 +391,13 @@ impl Gles2Renderer {
                 }
             ";
 
-            let flat_prog = compile_prog(flat_vs, flat_fs, false, true);
-            let alpha_prog = compile_prog(tex_batch_vs, alpha_tex_fs, true, true);
-            let rgba_prog = compile_prog(tex_batch_vs, rgba_tex_fs, true, true);
-            let rect_prog = compile_prog(rect_vs, rect_fs, true, false);
-            let tex_prog = compile_prog(rect_vs, tex_fs, true, false);
+            let alpha_prog = compile_prog(tex_batch_vs, alpha_tex_fs, true);
+            let rgba_prog = compile_prog(tex_batch_vs, rgba_tex_fs, true);
+            let rect_prog = compile_prog(rect_vs, rect_fs, false);
+            let tex_prog = compile_prog(rect_vs, tex_fs, false);
 
             macro_rules! uni { ($p:expr, $n:expr) => { gl_get_uni($p, CString::new($n).unwrap().as_ptr()) }; }
 
-            // Bind sampler unit 0 once for batch texture programs
             gl_use_program(alpha_prog);
             gl_uniform1i(uni!(alpha_prog, "u_tex"), 0);
             gl_use_program(rgba_prog);
@@ -425,7 +418,18 @@ impl Gles2Renderer {
             let gl_tex_image_2d = sym!("glTexImage2D", unsafe extern "C" fn(c_uint, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint, *const c_void));
             let gl_pixel_store_i = sym!("glPixelStorei", unsafe extern "C" fn(c_uint, c_int));
 
-            gl_pixel_store_i(0x0CF5, 1); // GL_UNPACK_ALIGNMENT = 1
+            gl_pixel_store_i(0x0CF5, 1);
+
+            // Pre-baked 64x64 antialiased circle / 9-slice corner alpha texture
+            let mut circle_tex: c_uint = 0;
+            gl_gen_textures(1, &mut circle_tex);
+            gl_bind_texture(0x0DE1, circle_tex);
+            gl_tex_param_i(0x0DE1, 0x2801, 0x2601);
+            gl_tex_param_i(0x0DE1, 0x2800, 0x2601);
+            gl_tex_param_i(0x0DE1, 0x2802, 0x812F);
+            gl_tex_param_i(0x0DE1, 0x2803, 0x812F);
+            let circle_alpha = generate_circle_atlas_64();
+            gl_tex_image_2d(0x0DE1, 0, 0x1906, 64, 64, 0, 0x1906, 0x1401, circle_alpha.as_ptr() as *const c_void);
 
             let mut font_tex: c_uint = 0;
             gl_gen_textures(1, &mut font_tex);
@@ -449,7 +453,6 @@ impl Gles2Renderer {
 
             Ok(Self {
                 _lib: handle,
-                flat_prog,
                 alpha_prog,
                 rgba_prog,
                 rect_prog,
@@ -467,10 +470,11 @@ impl Gles2Renderer {
                 tex_u_radius: uni!(tex_prog, "u_radius"),
                 tex_u_box_uv: uni!(tex_prog, "u_box_uv"),
                 batch_vbo,
-                batch_verts: Vec::with_capacity(2048),
-                batch_kind: BatchKind::None,
+                batch_verts: Vec::with_capacity(4096),
+                runs: Vec::with_capacity(64),
                 active_prog: 0,
                 active_tex: 0,
+                circle_tex,
                 font_tex,
                 icon_tex,
                 thumb_textures: ByteBoundedLru::new(48 * 1024 * 1024),
@@ -550,54 +554,9 @@ impl Gles2Renderer {
         }
     }
 
-    unsafe fn flush_batch(&mut self) {
-        if self.batch_verts.is_empty() {
-            self.batch_kind = BatchKind::None;
-            return;
-        }
-        let kind = self.batch_kind;
-        let stride = std::mem::size_of::<BatchVert>() as c_int;
-        let byte_len = (self.batch_verts.len() * std::mem::size_of::<BatchVert>()) as isize;
-        (self.gl_buffer_data)(0x8892, byte_len, self.batch_verts.as_ptr() as *const c_void, 0x88E0);
-
-        match kind {
-            BatchKind::Flat => {
-                self.use_prog(self.flat_prog);
-                (self.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
-                (self.gl_vattr_ptr)(2, 4, 0x1401, 1, stride, 16 as *const c_void);
-            }
-            BatchKind::AlphaTex(tex) => {
-                self.use_prog(self.alpha_prog);
-                self.bind_tex(tex);
-                (self.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
-                (self.gl_vattr_ptr)(1, 2, 0x1406, 0, stride, 8 as *const c_void);
-                (self.gl_vattr_ptr)(2, 4, 0x1401, 1, stride, 16 as *const c_void);
-            }
-            BatchKind::RgbaTex(tex) => {
-                self.use_prog(self.rgba_prog);
-                self.bind_tex(tex);
-                (self.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
-                (self.gl_vattr_ptr)(1, 2, 0x1406, 0, stride, 8 as *const c_void);
-                (self.gl_vattr_ptr)(2, 4, 0x1401, 1, stride, 16 as *const c_void);
-            }
-            BatchKind::None => {}
-        }
-
-        (self.gl_draw_arrays)(0x0004, 0, self.batch_verts.len() as c_int);
-        self.batch_verts.clear();
-        self.batch_kind = BatchKind::None;
-    }
-
     #[inline]
-    unsafe fn ensure_batch(&mut self, kind: BatchKind) {
-        if self.batch_kind != kind || self.batch_verts.len() >= 12_000 {
-            self.flush_batch();
-            self.batch_kind = kind;
-        }
-    }
-
-    #[inline]
-    fn push_quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, u0: f32, v0: f32, u1: f32, v1: f32, top: Rgba, bot: Rgba) {
+    fn push_quad(&mut self, kind: DrawRunKind, x0: f32, y0: f32, x1: f32, y1: f32, u0: f32, v0: f32, u1: f32, v1: f32, top: Rgba, bot: Rgba) {
+        let start = self.batch_verts.len() as c_int;
         self.batch_verts.extend_from_slice(&[
             BatchVert { x: x0, y: y0, u: u0, v: v0, col: top },
             BatchVert { x: x1, y: y0, u: u1, v: v0, col: top },
@@ -606,9 +565,166 @@ impl Gles2Renderer {
             BatchVert { x: x1, y: y1, u: u1, v: v1, col: bot },
             BatchVert { x: x0, y: y1, u: u0, v: v1, col: bot },
         ]);
+        let can_merge = match (self.runs.last(), kind) {
+            (Some(last), DrawRunKind::AlphaTex(t)) => matches!(last.kind, DrawRunKind::AlphaTex(lt) if lt == t),
+            (Some(last), DrawRunKind::RgbaTex(t)) => matches!(last.kind, DrawRunKind::RgbaTex(lt) if lt == t),
+            _ => false,
+        };
+        if can_merge {
+            if let Some(last) = self.runs.last_mut() {
+                last.count += 6;
+            }
+        } else {
+            self.runs.push(DrawRun { kind, start, count: 6 });
+        }
+    }
+
+    #[inline]
+    fn push_9slice_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, top: Rgba, bot: Rgba) {
+        let k = DrawRunKind::AlphaTex(self.circle_tex);
+        let r = radius.min(w * 0.5).min(h * 0.5);
+        if r < 1.0 {
+            self.push_quad(k, ndc_x(x), ndc_y(y), ndc_x(x + w), ndc_y(y + h), 0.5, 0.5, 0.5, 0.5, top, bot);
+            return;
+        }
+        let lerp_col = |t: f32| -> Rgba {
+            [
+                (top[0] as f32 + (bot[0] as f32 - top[0] as f32) * t).round() as u8,
+                (top[1] as f32 + (bot[1] as f32 - top[1] as f32) * t).round() as u8,
+                (top[2] as f32 + (bot[2] as f32 - top[2] as f32) * t).round() as u8,
+                (top[3] as f32 + (bot[3] as f32 - top[3] as f32) * t).round() as u8,
+            ]
+        };
+        let c_top_mid = if top == bot { top } else { lerp_col(r / h) };
+        let c_bot_mid = if top == bot { bot } else { lerp_col((h - r) / h) };
+
+        let x0 = ndc_x(x);
+        let x1 = ndc_x(x + r);
+        let x2 = ndc_x(x + w - r);
+        let x3 = ndc_x(x + w);
+        let y0 = ndc_y(y);
+        let y1 = ndc_y(y + r);
+        let y2 = ndc_y(y + h - r);
+        let y3 = ndc_y(y + h);
+
+        // 4 antialiased corners from pre-baked 64x64 circle_tex
+        self.push_quad(k, x0, y0, x1, y1, 0.0, 0.0, 0.5, 0.5, top, c_top_mid);
+        self.push_quad(k, x2, y0, x3, y1, 0.5, 0.0, 1.0, 0.5, top, c_top_mid);
+        self.push_quad(k, x0, y2, x1, y3, 0.0, 0.5, 0.5, 1.0, c_bot_mid, bot);
+        self.push_quad(k, x2, y2, x3, y3, 0.5, 0.5, 1.0, 1.0, c_bot_mid, bot);
+        // 3 interior non-overlapping strips using opaque center pixel (0.5, 0.5)
+        if w > r * 2.0 {
+            self.push_quad(k, x1, y0, x2, y1, 0.5, 0.5, 0.5, 0.5, top, c_top_mid);
+            self.push_quad(k, x1, y2, x2, y3, 0.5, 0.5, 0.5, 0.5, c_bot_mid, bot);
+        }
+        if h > r * 2.0 {
+            self.push_quad(k, x0, y1, x3, y2, 0.5, 0.5, 0.5, 0.5, c_top_mid, c_bot_mid);
+        }
     }
 
     pub fn render(&mut self, dl: &DrawList, bg: Rgba, width: i32, height: i32) {
+        self.batch_verts.clear();
+        self.runs.clear();
+
+        // Phase 1: Build ENTIRE frame geometry in CPU RAM (zero GL calls!)
+        for cmd in &dl.commands {
+            match cmd {
+                DrawCmd::RoundedRect { x, y, w, h, radius, fill, stroke } => {
+                    let (sw, sc) = stroke.unwrap_or((0.0, [0, 0, 0, 0]));
+                    let rx = *x - sw;
+                    let ry = *y - sw;
+                    let rw = *w + sw * 2.0;
+                    let rh = *h + sw * 2.0;
+                    if is_offscreen(rx, ry, rw, rh) { continue; }
+                    if sw < 0.05 {
+                        self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
+                    } else {
+                        self.push_quad(
+                            DrawRunKind::SdfRect { w: rw, h: rh, radius: *radius, top: *fill, bot: *fill, sc, sw },
+                            ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh),
+                            0.0, 0.0, 1.0, 1.0, *fill, *fill,
+                        );
+                    }
+                }
+                DrawCmd::GradientRect { x, y, w, h, radius, top, bottom } => {
+                    if is_offscreen(*x, *y, *w, *h) { continue; }
+                    self.push_9slice_rounded_rect(*x, *y, *w, *h, *radius, *top, *bottom);
+                }
+                DrawCmd::Circle { cx, cy, r, fill } => {
+                    let x = *cx - *r;
+                    let y = *cy - *r;
+                    let d = *r * 2.0;
+                    if is_offscreen(x, y, d, d) { continue; }
+                    let k = DrawRunKind::AlphaTex(self.circle_tex);
+                    self.push_quad(k, ndc_x(x), ndc_y(y), ndc_x(x + d), ndc_y(y + d), 0.0, 0.0, 1.0, 1.0, *fill, *fill);
+                }
+                DrawCmd::Icon { kind, cx, cy, size, tint } => {
+                    let r = icon_rect(*kind);
+                    let dh = *size;
+                    let dw = *size * (r.w as f32 / r.h as f32);
+                    let x = *cx - dw * 0.5;
+                    let y = *cy - dh * 0.5;
+                    if is_offscreen(x, y, dw, dh) { continue; }
+                    let u0 = r.x as f32 * INV_ICON_W;
+                    let v0 = r.y as f32 * INV_ICON_H;
+                    let u1 = (r.x + r.w) as f32 * INV_ICON_W;
+                    let v1 = (r.y + r.h) as f32 * INV_ICON_H;
+                    let k = if r.full_color {
+                        DrawRunKind::RgbaTex(self.icon_tex)
+                    } else {
+                        DrawRunKind::AlphaTex(self.icon_tex)
+                    };
+                    self.push_quad(k, ndc_x(x), ndc_y(y), ndc_x(x + dw), ndc_y(y + dh), u0, v0, u1, v1, *tint, *tint);
+                }
+                DrawCmd::Image { key, x, y, w, h, radius } => {
+                    if is_offscreen(*x, *y, *w, *h) { continue; }
+                    if let Some(tex) = self.thumb_textures.get(key).copied() {
+                        let gpu_r = if key.starts_with("acc:") { *radius } else { 0.0 };
+                        let white = [255, 255, 255, 255];
+                        if gpu_r < 0.5 {
+                            self.push_quad(DrawRunKind::RgbaTex(tex), ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, white, white);
+                        } else {
+                            self.push_quad(DrawRunKind::RoundedTex { tex, w: *w, h: *h, radius: gpu_r }, ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, white, white);
+                        }
+                    } else {
+                        self.push_9slice_rounded_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF]);
+                    }
+                }
+                DrawCmd::Text { x, y, size, color, bold, text, max_width } => {
+                    if text.is_empty() || *y > LOGICAL_HEIGHT || *y + *size * 1.4 < 0.0 || *x >= LOGICAL_WIDTH {
+                        continue;
+                    }
+                    let scale = *size / BAKED_SIZE;
+                    let mut pen_x = *x;
+                    let limit = max_width.map(|mw| *x + mw).unwrap_or(LOGICAL_WIDTH).min(LOGICAL_WIDTH + 64.0);
+                    let k = DrawRunKind::AlphaTex(self.font_tex);
+                    for ch in text.chars() {
+                        let g = match find_glyph(ch, *bold) {
+                            Some(g) => g,
+                            None => { pen_x += *size * 0.45; continue; }
+                        };
+                        let adv = (g.adv_16 as f32 / 16.0) * scale;
+                        if pen_x + adv > limit { break; }
+                        if g.w > 0 && g.h > 0 {
+                            let gx = pen_x + g.xoff as f32 * scale;
+                            let gy = *y + g.yoff as f32 * scale;
+                            let gw = g.w as f32 * scale;
+                            let gh = g.h as f32 * scale;
+                            if gx + gw > 0.0 && gx < LOGICAL_WIDTH && gy + gh > 0.0 && gy < LOGICAL_HEIGHT {
+                                let u0 = g.x as f32 * INV_ATLAS_W;
+                                let v0 = g.y as f32 * INV_ATLAS_H;
+                                let u1 = (g.x + g.w) as f32 * INV_ATLAS_W;
+                                let v1 = (g.y + g.h) as f32 * INV_ATLAS_H;
+                                self.push_quad(k, ndc_x(gx), ndc_y(gy), ndc_x(gx + gw), ndc_y(gy + gh), u0, v0, u1, v1, *color, *color);
+                            }
+                        }
+                        pen_x += adv;
+                    }
+                }
+            }
+        }
+
+        // Phase 2: SINGLE glBufferData upload for the entire frame + replay minimal DrawRuns
         unsafe {
             (self.gl_viewport)(0, 0, width, height);
             (self.gl_enable)(0x0BE2);
@@ -624,188 +740,64 @@ impl Gles2Renderer {
                 bg[3] as f32 * INV_255,
             );
             (self.gl_clear)(0x4000);
+            if self.batch_verts.is_empty() {
+                return;
+            }
             (self.gl_active_texture)(0x84C0);
             (self.gl_bind_buffer)(0x8892, self.batch_vbo);
+            let stride = std::mem::size_of::<BatchVert>() as c_int;
+            let byte_len = (self.batch_verts.len() * std::mem::size_of::<BatchVert>()) as isize;
+            (self.gl_buffer_data)(0x8892, byte_len, self.batch_verts.as_ptr() as *const c_void, 0x88E0);
+
             (self.gl_enable_vattr)(0);
             (self.gl_enable_vattr)(1);
             (self.gl_enable_vattr)(2);
+            (self.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
+            (self.gl_vattr_ptr)(1, 2, 0x1406, 0, stride, 8 as *const c_void);
+            (self.gl_vattr_ptr)(2, 4, 0x1401, 1, stride, 16 as *const c_void);
+
             self.active_prog = 0;
             self.active_tex = 0;
-            self.batch_verts.clear();
-            self.batch_kind = BatchKind::None;
-
-            for cmd in &dl.commands {
-                match cmd {
-                    DrawCmd::RoundedRect { x, y, w, h, radius, fill, stroke } => {
-                        let (sw, sc) = stroke.unwrap_or((0.0, [0, 0, 0, 0]));
-                        let rx = *x - sw;
-                        let ry = *y - sw;
-                        let rw = *w + sw * 2.0;
-                        let rh = *h + sw * 2.0;
-                        if is_offscreen(rx, ry, rw, rh) { continue; }
-                        if *radius < 0.5 && sw < 0.05 {
-                            self.ensure_batch(BatchKind::Flat);
-                            self.push_quad(ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh), 0.0, 0.0, 1.0, 1.0, *fill, *fill);
-                        } else {
-                            self.flush_batch();
-                            self.draw_sdf_rect(rx, ry, rw, rh, *radius, *fill, *fill, sc, sw);
-                        }
+            let n_runs = self.runs.len();
+            for i in 0..n_runs {
+                let run = self.runs[i];
+                match run.kind {
+                    DrawRunKind::AlphaTex(tex) => {
+                        self.use_prog(self.alpha_prog);
+                        self.bind_tex(tex);
                     }
-                    DrawCmd::GradientRect { x, y, w, h, radius, top, bottom } => {
-                        if is_offscreen(*x, *y, *w, *h) { continue; }
-                        if *radius < 0.5 {
-                            self.ensure_batch(BatchKind::Flat);
-                            self.push_quad(ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, *top, *bottom);
-                        } else {
-                            self.flush_batch();
-                            self.draw_sdf_rect(*x, *y, *w, *h, *radius, *top, *bottom, [0, 0, 0, 0], 0.0);
-                        }
+                    DrawRunKind::RgbaTex(tex) => {
+                        self.use_prog(self.rgba_prog);
+                        self.bind_tex(tex);
                     }
-                    DrawCmd::Circle { cx, cy, r, fill } => {
-                        let x = *cx - *r;
-                        let y = *cy - *r;
-                        let d = *r * 2.0;
-                        if is_offscreen(x, y, d, d) { continue; }
-                        self.flush_batch();
-                        self.draw_sdf_rect(x, y, d, d, *r, *fill, *fill, [0, 0, 0, 0], 0.0);
+                    DrawRunKind::SdfRect { w, h, radius, top, bot, sc, sw } => {
+                        self.use_prog(self.rect_prog);
+                        (self.gl_uniform2f)(self.rect_u_size, w, h);
+                        (self.gl_uniform1f)(self.rect_u_radius, radius);
+                        (self.gl_uniform4f)(self.rect_u_top, top[0] as f32 * INV_255, top[1] as f32 * INV_255, top[2] as f32 * INV_255, top[3] as f32 * INV_255);
+                        (self.gl_uniform4f)(self.rect_u_bot, bot[0] as f32 * INV_255, bot[1] as f32 * INV_255, bot[2] as f32 * INV_255, bot[3] as f32 * INV_255);
+                        (self.gl_uniform4f)(self.rect_u_stroke_col, sc[0] as f32 * INV_255, sc[1] as f32 * INV_255, sc[2] as f32 * INV_255, sc[3] as f32 * INV_255);
+                        (self.gl_uniform1f)(self.rect_u_stroke_w, sw);
                     }
-                    DrawCmd::Icon { kind, cx, cy, size, tint } => {
-                        let r = icon_rect(*kind);
-                        let dh = *size;
-                        let dw = *size * (r.w as f32 / r.h as f32);
-                        let x = *cx - dw * 0.5;
-                        let y = *cy - dh * 0.5;
-                        if is_offscreen(x, y, dw, dh) { continue; }
-                        let u0 = r.x as f32 * INV_ICON_W;
-                        let v0 = r.y as f32 * INV_ICON_H;
-                        let u1 = (r.x + r.w) as f32 * INV_ICON_W;
-                        let v1 = (r.y + r.h) as f32 * INV_ICON_H;
-                        let kind = if r.full_color {
-                            BatchKind::RgbaTex(self.icon_tex)
-                        } else {
-                            BatchKind::AlphaTex(self.icon_tex)
-                        };
-                        self.ensure_batch(kind);
-                        self.push_quad(ndc_x(x), ndc_y(y), ndc_x(x + dw), ndc_y(y + dh), u0, v0, u1, v1, *tint, *tint);
-                    }
-                    DrawCmd::Image { key, x, y, w, h, radius } => {
-                        if is_offscreen(*x, *y, *w, *h) { continue; }
-                        if let Some(tex) = self.thumb_textures.get(key).copied() {
-                            let gpu_r = if key.starts_with("acc:") { *radius } else { 0.0 };
-                            if gpu_r < 0.5 {
-                                self.ensure_batch(BatchKind::RgbaTex(tex));
-                                self.push_quad(ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, [255, 255, 255, 255], [255, 255, 255, 255]);
-                            } else {
-                                self.flush_batch();
-                                self.draw_rounded_tex_quad(tex, *x, *y, *w, *h, [255, 255, 255, 255], gpu_r);
-                            }
-                        } else if *radius < 0.5 {
-                            self.ensure_batch(BatchKind::Flat);
-                            self.push_quad(ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF]);
-                        } else {
-                            self.flush_batch();
-                            self.draw_sdf_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF], [0, 0, 0, 0], 0.0);
-                        }
-                    }
-                    DrawCmd::Text { x, y, size, color, bold, text, max_width } => {
-                        if text.is_empty() || *y > LOGICAL_HEIGHT || *y + *size * 1.4 < 0.0 || *x >= LOGICAL_WIDTH {
-                            continue;
-                        }
-                        let scale = *size / BAKED_SIZE;
-                        let mut pen_x = *x;
-                        let limit = max_width.map(|mw| *x + mw).unwrap_or(LOGICAL_WIDTH).min(LOGICAL_WIDTH + 64.0);
-                        self.ensure_batch(BatchKind::AlphaTex(self.font_tex));
-                        for ch in text.chars() {
-                            let g = match find_glyph(ch, *bold) {
-                                Some(g) => g,
-                                None => { pen_x += *size * 0.45; continue; }
-                            };
-                            let adv = (g.adv_16 as f32 / 16.0) * scale;
-                            if pen_x + adv > limit { break; }
-                            if g.w > 0 && g.h > 0 {
-                                let gx = pen_x + g.xoff as f32 * scale;
-                                let gy = *y + g.yoff as f32 * scale;
-                                let gw = g.w as f32 * scale;
-                                let gh = g.h as f32 * scale;
-                                if gx + gw > 0.0 && gx < LOGICAL_WIDTH && gy + gh > 0.0 && gy < LOGICAL_HEIGHT {
-                                    let u0 = g.x as f32 * INV_ATLAS_W;
-                                    let v0 = g.y as f32 * INV_ATLAS_H;
-                                    let u1 = (g.x + g.w) as f32 * INV_ATLAS_W;
-                                    let v1 = (g.y + g.h) as f32 * INV_ATLAS_H;
-                                    self.push_quad(ndc_x(gx), ndc_y(gy), ndc_x(gx + gw), ndc_y(gy + gh), u0, v0, u1, v1, *color, *color);
-                                    if self.batch_verts.len() >= 12_000 {
-                                        self.flush_batch();
-                                        self.batch_kind = BatchKind::AlphaTex(self.font_tex);
-                                    }
-                                }
-                            }
-                            pen_x += adv;
-                        }
+                    DrawRunKind::RoundedTex { tex, w, h, radius } => {
+                        self.use_prog(self.tex_prog);
+                        self.bind_tex(tex);
+                        (self.gl_uniform1i)(self.tex_u_tex, 0);
+                        (self.gl_uniform4f)(self.tex_u_tint, 1.0, 1.0, 1.0, 1.0);
+                        (self.gl_uniform1i)(self.tex_u_mode, 0);
+                        (self.gl_uniform2f)(self.tex_u_size, w, h);
+                        (self.gl_uniform1f)(self.tex_u_radius, radius);
+                        (self.gl_uniform4f)(self.tex_u_box_uv, 0.0, 0.0, 1.0, 1.0);
                     }
                 }
+                (self.gl_draw_arrays)(0x0004, run.start, run.count);
             }
 
-            self.flush_batch();
             (self.gl_disable_vattr)(2);
             (self.gl_disable_vattr)(1);
             (self.gl_disable_vattr)(0);
             (self.gl_bind_buffer)(0x8892, 0);
         }
-    }
-
-    unsafe fn draw_sdf_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, top: Rgba, bot: Rgba, sc: Rgba, sw: f32) {
-        let x0 = ndc_x(x);
-        let x1 = ndc_x(x + w);
-        let y0 = ndc_y(y);
-        let y1 = ndc_y(y + h);
-        let quad = [
-            BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: top },
-            BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: top },
-            BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: bot },
-            BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: top },
-            BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: bot },
-            BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: bot },
-        ];
-        let stride = std::mem::size_of::<BatchVert>() as c_int;
-        (self.gl_buffer_data)(0x8892, (quad.len() * std::mem::size_of::<BatchVert>()) as isize, quad.as_ptr() as *const c_void, 0x88E0);
-        self.use_prog(self.rect_prog);
-        (self.gl_uniform2f)(self.rect_u_size, w, h);
-        (self.gl_uniform1f)(self.rect_u_radius, radius);
-        (self.gl_uniform4f)(self.rect_u_top, top[0] as f32 * INV_255, top[1] as f32 * INV_255, top[2] as f32 * INV_255, top[3] as f32 * INV_255);
-        (self.gl_uniform4f)(self.rect_u_bot, bot[0] as f32 * INV_255, bot[1] as f32 * INV_255, bot[2] as f32 * INV_255, bot[3] as f32 * INV_255);
-        (self.gl_uniform4f)(self.rect_u_stroke_col, sc[0] as f32 * INV_255, sc[1] as f32 * INV_255, sc[2] as f32 * INV_255, sc[3] as f32 * INV_255);
-        (self.gl_uniform1f)(self.rect_u_stroke_w, sw);
-        (self.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
-        (self.gl_vattr_ptr)(1, 2, 0x1406, 0, stride, 8 as *const c_void);
-        (self.gl_draw_arrays)(0x0004, 0, 6);
-    }
-
-    unsafe fn draw_rounded_tex_quad(&mut self, tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint: Rgba, radius: f32) {
-        let x0 = ndc_x(x);
-        let x1 = ndc_x(x + w);
-        let y0 = ndc_y(y);
-        let y1 = ndc_y(y + h);
-        let quad = [
-            BatchVert { x: x0, y: y0, u: 0.0, v: 0.0, col: tint },
-            BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: tint },
-            BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: tint },
-            BatchVert { x: x1, y: y0, u: 1.0, v: 0.0, col: tint },
-            BatchVert { x: x1, y: y1, u: 1.0, v: 1.0, col: tint },
-            BatchVert { x: x0, y: y1, u: 0.0, v: 1.0, col: tint },
-        ];
-        let stride = std::mem::size_of::<BatchVert>() as c_int;
-        (self.gl_buffer_data)(0x8892, (quad.len() * std::mem::size_of::<BatchVert>()) as isize, quad.as_ptr() as *const c_void, 0x88E0);
-        self.use_prog(self.tex_prog);
-        self.bind_tex(tex);
-        (self.gl_uniform1i)(self.tex_u_tex, 0);
-        (self.gl_uniform4f)(self.tex_u_tint, tint[0] as f32 * INV_255, tint[1] as f32 * INV_255, tint[2] as f32 * INV_255, tint[3] as f32 * INV_255);
-        (self.gl_uniform1i)(self.tex_u_mode, 0);
-        (self.gl_uniform2f)(self.tex_u_size, w, h);
-        (self.gl_uniform1f)(self.tex_u_radius, radius);
-        (self.gl_uniform4f)(self.tex_u_box_uv, 0.0, 0.0, 1.0, 1.0);
-        (self.gl_vattr_ptr)(0, 2, 0x1406, 0, stride, std::ptr::null());
-        (self.gl_vattr_ptr)(1, 2, 0x1406, 0, stride, 8 as *const c_void);
-        (self.gl_draw_arrays)(0x0004, 0, 6);
     }
 }
 
@@ -816,13 +808,12 @@ impl Drop for Gles2Renderer {
             if !all.is_empty() {
                 (self.gl_delete_textures)(all.len() as c_int, all.as_ptr());
             }
-            let static_tex = [self.font_tex, self.icon_tex];
+            let static_tex = [self.circle_tex, self.font_tex, self.icon_tex];
             (self.gl_delete_textures)(static_tex.len() as c_int, static_tex.as_ptr());
             if let Some(del_buf) = self.gl_delete_buffers {
                 del_buf(1, &self.batch_vbo);
             }
             if let Some(del_prog) = self.gl_delete_program {
-                del_prog(self.flat_prog);
                 del_prog(self.alpha_prog);
                 del_prog(self.rgba_prog);
                 del_prog(self.rect_prog);
@@ -905,8 +896,8 @@ impl WebOsWindow {
             }
             if sdl_init(0x20) != 0 { return Err(Error::Platform("SDL_Init failed".into())); }
             gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
-            gl_set_attr(21, 4); // SDL_GL_CONTEXT_PROFILE_ES
-            gl_set_attr(17, 2); // GLES 2.0
+            gl_set_attr(21, 4);
+            gl_set_attr(17, 2);
             gl_set_attr(18, 0);
             let c_title = CString::new(title).unwrap();
             let window = create_window(c_title.as_ptr(), 0x1FFF_0000, 0x1FFF_0000, width, height, 0x02 | 0x04 | if fullscreen { 0x01 } else { 0 });
@@ -981,7 +972,6 @@ impl WebOsWindow {
         }
     }
 
-    /// Sleep up to `timeout_ms` waiting for an SDL event (0% CPU idle with instant key wake).
     pub fn wait_event_timeout(&mut self, timeout_ms: i32) -> Option<PlatformEvent> {
         unsafe {
             if let Some(wait_fn) = self.wait_event_timeout_fn {
