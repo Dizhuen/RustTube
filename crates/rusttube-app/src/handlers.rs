@@ -66,13 +66,16 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Comments => comments_len.min(12).max(1),
         PlayerPanel::SponsorBlock => SB_CATS.len(),
         PlayerPanel::Description => 12,
+        PlayerPanel::Settings => 6,
+        PlayerPanel::AudioQuality => 3,
+        PlayerPanel::Loop => 2,
         _ => 1,
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_panel_selection(
-    panel: PlayerPanel,
+    active_panel: &mut PlayerPanel,
     idx: usize,
     cfg: &mut AppConfig,
     cfg_path: &PathBuf,
@@ -84,9 +87,11 @@ pub(crate) fn apply_panel_selection(
     subtitles_enabled: &mut bool,
     active_caption_idx: &mut Option<usize>,
     active_audio_idx: &mut usize,
+    audio_quality_idx: &mut usize,
+    loop_mode: &mut LoopMode,
     toast: &mut Option<(String, Instant)>,
 ) {
-    match panel {
+    match *active_panel {
         PlayerPanel::Quality => {
             if let Some(&h) = QUALITIES.get(idx) {
                 cfg.max_video_height = h;
@@ -159,6 +164,20 @@ pub(crate) fn apply_panel_selection(
                 *toast = Some((format!("SponsorBlock: {} — {}", label, next.label_ru()), Instant::now()));
                 let _ = cfg.save(cfg_path);
             }
+        }
+        PlayerPanel::Settings => {}
+        PlayerPanel::AudioQuality => {
+            *audio_quality_idx = idx.min(2);
+            *active_panel = PlayerPanel::Settings;
+        }
+        PlayerPanel::Loop => {
+            *loop_mode = if idx == 0 {
+                LoopMode::Off
+            } else {
+                LoopMode::SingleVideo
+            };
+            *toast = Some((format!("Режим повтора: {}", loop_mode.label_ru()), Instant::now()));
+            *active_panel = PlayerPanel::Settings;
         }
         _ => {}
     }
