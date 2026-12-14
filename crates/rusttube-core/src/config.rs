@@ -167,6 +167,7 @@ pub struct AppConfig {
     pub anim_subtitles: bool,
     pub anim_panels: bool,
     pub anim_focus: bool,
+    pub devmode_renew_url: String,
 }
 
 impl Default for AppConfig {
@@ -185,6 +186,7 @@ impl Default for AppConfig {
             anim_subtitles: true,
             anim_panels: true,
             anim_focus: true,
+            devmode_renew_url: String::new(),
         }
     }
 }
@@ -282,6 +284,9 @@ impl AppConfig {
                 if let Some(b) = v.get("anim_focus").and_then(JsonValue::as_bool) {
                     cfg.anim_focus = b;
                 }
+                if let Some(u) = v.get("devmode_renew_url").and_then(JsonValue::as_str) {
+                    cfg.devmode_renew_url = u.to_string();
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -321,6 +326,7 @@ impl AppConfig {
             ("anim_subtitles", JsonValue::Bool(self.anim_subtitles)),
             ("anim_panels", JsonValue::Bool(self.anim_panels)),
             ("anim_focus", JsonValue::Bool(self.anim_focus)),
+            ("devmode_renew_url", JsonValue::String(self.devmode_renew_url.clone())),
         ]);
         fs::write(path, root.to_json_string())
     }
