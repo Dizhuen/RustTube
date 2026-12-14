@@ -316,7 +316,11 @@ impl Gles2Renderer {
                 }
             ";
             let alpha_tex_fs = "
-                precision mediump float;
+                #ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
                 varying vec2 v_uv;
                 varying vec4 v_col;
                 uniform sampler2D u_tex;
@@ -650,20 +654,18 @@ impl Gles2Renderer {
                     if sw < 0.05 {
                         self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
                     } else {
-                        if sc[3] > 0 {
-                            self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, sc, sc);
-                        }
-                        if fill[3] > 0 {
-                            self.push_9slice_rounded_rect(
-                                rx + sw,
-                                ry + sw,
-                                (rw - sw * 2.0).max(0.0),
-                                (rh - sw * 2.0).max(0.0),
-                                (*radius - sw).max(0.0),
-                                *fill,
-                                *fill,
-                            );
-                        }
+                      if fill[3] > 0 {
+    self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
+}
+if sc[3] > 0 {
+    let side_h = (rh - sw * 2.0).max(0.0);
+    self.push_quad(DrawRunKind::Solid, ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + sw), 0.5, 0.5, 0.5, 0.5, sc, sc);
+    self.push_quad(DrawRunKind::Solid, ndc_x(rx), ndc_y(ry + rh - sw), ndc_x(rx + rw), ndc_y(ry + rh), 0.5, 0.5, 0.5, 0.5, sc, sc);
+    if side_h > 0.0 {
+        self.push_quad(DrawRunKind::Solid, ndc_x(rx), ndc_y(ry + sw), ndc_x(rx + sw), ndc_y(ry + sw + side_h), 0.5, 0.5, 0.5, 0.5, sc, sc);
+        self.push_quad(DrawRunKind::Solid, ndc_x(rx + rw - sw), ndc_y(ry + sw), ndc_x(rx + rw), ndc_y(ry + sw + side_h), 0.5, 0.5, 0.5, 0.5, sc, sc);
+    }
+}
                     }
                 }
                 DrawCmd::GradientRect { x, y, w, h, radius, top, bottom } => {
@@ -721,7 +723,32 @@ impl Gles2Renderer {
                     for ch in text.chars() {
                         let g = match find_glyph(ch, *bold) {
                             Some(g) => g,
-                            None => { pen_x += *size * 0.45; continue; }
+                            None ={
+    let fb = match ch {
+        '\u{00A0}' | '\u{2009}' | '\u{202F}' => ' ',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' => '"',
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '`' => '\'',
+        '\u{2212}' => '-',
+        '\u{0406}' | '\u{0407}' => 'I',
+        '\u{0456}' | '\u{0457}' => 'i',
+        '\u{0404}' => '\u{042D}',
+        '\u{0454}' => '\u{044D}',
+        '\u{0490}' => '\u{0413}',
+        '\u{0491}' => '\u{0433}',
+        '\u{040E}' => '\u{0423}',
+        '\u{045E}' => '\u{0443}',
+        _ => ch,
+    };
+    if fb != ch {
+        match find_glyph(fb, *bold) {
+            Some(g) => g,
+            None => { pen_x += *size * 0.45; continue; }
+        }
+    } else {
+        pen_x += *size * 0.45;
+        continue;
+    }
+                        }
                         };
                         let adv = (g.adv_16 as f32 / 16.0) * scale;
                         if pen_x + adv > limit { break; }
