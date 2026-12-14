@@ -112,7 +112,9 @@ fn main() {
         cfg.sponsorblock.api_base_url.clone(),
     ));
 
-    let mut window = match WebOsWindow::open("RustTube", 1920, 1080, is_webos_runtime()) {
+    let is_webos = is_webos_runtime();
+    let (win_w, win_h): (i32, i32) = if is_webos { (1280, 720) } else { (1920, 1080) };
+    let mut window = match WebOsWindow::open("RustTube", win_w, win_h, is_webos) {
         Ok(w) => w,
         Err(e) => {
             eprintln!(
@@ -1416,6 +1418,7 @@ fn main() {
         if nav.screen == ActiveScreen::Watch
             && pstate == PlaybackState::Playing
             && pos_secs > 5.0
+            && !last_animating
             && last_progress_save.elapsed() >= Duration::from_secs(10)
         {
             save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
@@ -1547,15 +1550,10 @@ fn main() {
         };
 
         let now_frame = Instant::now();
-        let frame_dt = now_frame.saturating_duration_since(last_frame_time).as_secs_f32().clamp(0.001, 0.05);
+        let frame_dt = now_frame.saturating_duration_since(last_frame_time).as_secs_f32().clamp(0.001, 0.10);
         last_frame_time = now_frame;
         let watch_show_osd = watch_state.as_ref().map(|w| w.show_osd).unwrap_or(false);
         let has_panel = active_panel != PlayerPanel::None;
-        let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
-        last_animating = animating;
-        let splash_active = nav.screen == ActiveScreen::Splash;
-        let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
-
         let sub_hash: u64 = if active_sub_lines.is_empty() {
             0
         } else {
@@ -1570,6 +1568,11 @@ fn main() {
             }
             h
         };
+        ui_anim.notify_subtitle_hash(sub_hash);
+        let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
+        last_animating = animating;
+        let splash_active = nav.screen == ActiveScreen::Splash;
+        let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
         let pos_q = (pos_secs * 4.0) as u64;
         let buf_q = (player.buffered_secs().max(pos_secs) * 2.0) as u64;
         let has_toast = sb_toast.is_some();
@@ -1599,7 +1602,6 @@ fn main() {
         last_rendered_pstate = pstate;
         last_rendered_toast = has_toast;
         last_rendered_prompt = has_prompt;
-        ui_anim.notify_subtitle_hash(sub_hash);
         ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, has_panel);
         let extra = FrameExtra {
             feed_loading,
@@ -1635,11 +1637,11 @@ fn main() {
             _ => BG_CANVAS,
         };
         if let Some(ref mut gl) = gles {
-            gl.render(&dl, bg, 1920, 1080);
+            gl.render(&dl, bg, win_w, win_h);
         }
         window.swap_buffers();
         let elapsed = frame_start.elapsed();
-        if elapsed < Duration::from_millis(4) {
+        if !is_webos && elapsed < Duration::from_millis(4) {
             let rem = Duration::from_millis(16).saturating_sub(elapsed);
             if !rem.is_zero() {
                 std::thread::sleep(rem);
