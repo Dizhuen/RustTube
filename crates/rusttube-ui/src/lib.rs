@@ -737,7 +737,7 @@ pub mod animation {
             }
         }
 
-        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) { self.step_with_config(dt, nav, show_osd, show_up_next, has_panel, &AppConfig::default()); } pub fn step_with_config(&mut self, dt: f32, nav: &NavigationState, watch_show_osd: bool, show_up_next: bool, has_panel: bool, cfg: &AppConfig) {
+        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) { self.step_with_config(dt, nav, show_osd, show_up_next, has_panel, &rusttube_core::AppConfig::default()); } pub fn step_with_config(&mut self, dt: f32, nav: &NavigationState, watch_show_osd: bool, show_up_next: bool, has_panel: bool, cfg: &rusttube_core::AppConfig) {
             if self.last_screen != Some(nav.screen) {
                 self.last_screen = Some(nav.screen);
                 self.shelf_scroll_y = nav.shelf_scroll_y as f32;
@@ -1832,7 +1832,7 @@ pub mod screens {
             dl.text(left + 28.0, y + 50.0, 22.0, fg2, false, desc);
         }
 
-        } else { let anim_items: [(&str, bool); 5] = [("Все анимации интерфейса", cfg.anim_ui), ("Появление интерфейса плеера (OSD)", cfg.anim_player_osd), ("Анимация субтитров", cfg.anim_subtitles), ("Анимация боковых панелей", cfg.anim_panels), ("Плавная прокрутка и фокус", cfg.anim_focus)]; let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None }; for (i, (title, on)) in anim_items.iter().enumerate() { let y = 176.0 + (i as f32) * 108.0; let focused = focused_idx == Some(i); let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }; let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY }; let state_str = if *on { "Вкл" } else { "Выкл" }; dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None); dl.text(left + 28.0, y + 28.0, 26.0, fg1, true, title); dl.text(left + 960.0, y + 28.0, 26.0, fg2, true, state_str); } } if let Some(dc) = extra.device_code {
+        } else { let anim_items: [(&str, bool); 5] = [("Все анимации интерфейса", cfg.anim_ui), ("Появление интерфейса плеера (OSD)", cfg.anim_player_osd), ("Анимация субтитров", cfg.anim_subtitles), ("Анимация боковых панелей", cfg.anim_panels), ("Плавная прокрутка и фокус", cfg.anim_focus)]; let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None }; for (i, (title, on)) in anim_items.iter().enumerate() { let y = 176.0 + (i as f32) * 108.0; let focused = focused_idx == Some(i); let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }; let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY }; let state_str = if *on { "Вкл" } else { "Выкл" }; dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None); dl.text(left + 28.0, y + 28.0, 26.0, fg1, true, *title); dl.text(left + 960.0, y + 28.0, 26.0, fg2, true, state_str); } } if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
         }
     }
