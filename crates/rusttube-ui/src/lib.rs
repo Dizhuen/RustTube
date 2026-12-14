@@ -317,7 +317,7 @@ pub mod navigation {
         pub search_cyrillic: bool,
         pub search_layout: u8,
         pub splash_progress: f32,
-        pub history: Vec<ActiveScreen>,
+        pub history: Vec<ActiveScreen>, pub settings_tab: usize,
     }
 
     impl Default for NavigationState {
@@ -333,7 +333,7 @@ pub mod navigation {
                 search_cyrillic: true,
                 search_layout: 0,
                 splash_progress: 1.0,
-                history: Vec::new(),
+                history: Vec::new(), settings_tab: 0,
             }
         }
     }
@@ -649,14 +649,14 @@ pub mod navigation {
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
                 },
-                FocusZone::SettingsList { index } => match key {
+                FocusZone::SettingsList { index } => { let max_rows = if self.settings_tab == 1 { 5 } else { 9 }; match key {
                     RemoteKey::Up if index > 0 => self.focus = FocusZone::SettingsList { index: index - 1 },
-                    RemoteKey::Down if index + 1 < settings_count => self.focus = FocusZone::SettingsList { index: index + 1 },
-                    RemoteKey::Left | RemoteKey::Back => {
+                    RemoteKey::Down if index + 1 < max_rows => self.focus = FocusZone::SettingsList { index: index + 1 },
+                    RemoteKey::Right if self.settings_tab == 0 => { self.settings_tab = 1; self.focus = FocusZone::SettingsList { index: index.min(4) }; } RemoteKey::Left if self.settings_tab == 1 => { self.settings_tab = 0; self.focus = FocusZone::SettingsList { index: index.min(8) }; } RemoteKey::Left | RemoteKey::Back => {
                         self.rail_expanded = true;
                         self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Settings) };
                     }
-                    _ => {}
+                    _ => {} }
                 },
                 FocusZone::AccountPickerAvatar { .. }
                 | FocusZone::AccountPickerGear { .. }
@@ -737,7 +737,7 @@ pub mod animation {
             }
         }
 
-        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) {
+        pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) { self.step_with_config(dt, nav, show_osd, show_up_next, has_panel, &AppConfig::default()); } pub fn step_with_config(&mut self, dt: f32, nav: &NavigationState, watch_show_osd: bool, show_up_next: bool, has_panel: bool, cfg: &AppConfig) {
             if self.last_screen != Some(nav.screen) {
                 self.last_screen = Some(nav.screen);
                 self.shelf_scroll_y = nav.shelf_scroll_y as f32;
@@ -761,12 +761,12 @@ pub mod animation {
             self.shelf_scroll_y = exp_damp(self.shelf_scroll_y, nav.shelf_scroll_y as f32, 13.0, dt);
             self.card_scroll_x = exp_damp(self.card_scroll_x, nav.card_scroll_x as f32, 14.0, dt);
             self.focus_pop = exp_damp(self.focus_pop, 1.0, 18.0, dt);
-            self.watch_osd_alpha = exp_damp(self.watch_osd_alpha, if show_osd { 1.0 } else { 0.0 }, 20.0, dt); if (self.watch_osd_alpha - if show_osd { 1.0 } else { 0.0 }).abs() < 0.03 { self.watch_osd_alpha = if show_osd { 1.0 } else { 0.0 }; }
+            self.watch_osd_alpha = exp_damp(self.watch_osd_alpha, if watch_show_osd { 1.0 } else { 0.0 }, 20.0, dt); if (self.watch_osd_alpha - if watch_show_osd { 1.0 } else { 0.0 }).abs() < 0.03 { self.watch_osd_alpha = if watch_show_osd { 1.0 } else { 0.0 }; }
             self.seekbar_focus = exp_damp(self.seekbar_focus, if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }, 18.0, dt);
             self.up_next_lift = exp_damp(self.up_next_lift, if show_up_next { 1.0 } else { 0.0 }, 14.0, dt);
             self.panel_slide = exp_damp(self.panel_slide, if has_panel { 1.0 } else { 0.0 }, 16.0, dt);
             self.sub_slide_y = exp_damp(self.sub_slide_y, 0.0, 22.0, dt);
-            if self.sub_slide_y.abs() < 0.5 { self.sub_slide_y = 0.0; }
+            if self.sub_slide_y.abs() < 0.5 { self.sub_slide_y = 0.0; } let target_osd = if watch_show_osd { 1.0 } else { 0.0 }; if !(cfg.anim_ui && cfg.anim_player_osd) { self.watch_osd_alpha = target_osd; } if !(cfg.anim_ui && cfg.anim_subtitles) { self.sub_slide_y = 0.0; } if !(cfg.anim_ui && cfg.anim_panels) { self.panel_slide = if has_panel { 1.0 } else { 0.0 }; self.up_next_lift = if show_up_next { 1.0 } else { 0.0 }; } if !(cfg.anim_ui && cfg.anim_focus) { self.sidebar_w = target_rail; self.shelf_scroll_y = nav.shelf_scroll_y as f32; self.card_scroll_x = nav.card_scroll_x as f32; self.focus_pop = 1.0; self.seekbar_focus = if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }; }
         }
 
         pub fn is_settled(&self, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) -> bool {
@@ -1105,7 +1105,7 @@ pub mod screens {
         dl.text(gx + (gw - tw) * 0.5, gy + 17.0, 21.0, g_fg, true, guest_lbl);
 
         // OAuth2 TV Device Code activation modal overlay
-        if let Some(dc) = extra.device_code {
+        } else { let anim_items: [(&str, bool); 5] = [("Все анимации интерфейса", cfg.anim_ui), ("Появление интерфейса плеера (OSD)", cfg.anim_player_osd), ("Анимация субтитров", cfg.anim_subtitles), ("Анимация боковых панелей", cfg.anim_panels), ("Плавная прокрутка и фокус", cfg.anim_focus)]; let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None }; for (i, (title, on)) in anim_items.iter().enumerate() { let y = 176.0 + (i as f32) * 108.0; let focused = focused_idx == Some(i); let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }; let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY }; let state_str = if *on { "Вкл" } else { "Выкл" }; dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None); dl.text(left + 28.0, y + 28.0, 26.0, fg1, true, title); dl.text(left + 960.0, y + 28.0, 26.0, fg2, true, state_str); } } if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
         }
     }
@@ -1787,7 +1787,7 @@ pub mod screens {
         let left = if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT + 32.0 };
         let is_ru = cfg.language.code() == "ru";
         draw_top_brand(dl);
-        dl.text(left, 56.0, 42.0, TEXT_PRIMARY, true, "Настройки");
+        dl.text(left, 56.0, 42.0, TEXT_PRIMARY, true, "Настройки"); let (t0_bg, t0_fg) = if nav.settings_tab == 0 { (BG_CHIP_ACTIVE, TEXT_ON_LIGHT) } else { (BG_SURFACE, TEXT_SECONDARY) }; let (t1_bg, t1_fg) = if nav.settings_tab == 1 { (BG_CHIP_ACTIVE, TEXT_ON_LIGHT) } else { (BG_SURFACE, TEXT_SECONDARY) }; dl.rounded_rect(left, 112.0, 200.0, 44.0, 12.0, t0_bg, None); dl.text(left + 24.0, 122.0, 22.0, t0_fg, true, "Основные"); dl.rounded_rect(left + 216.0, 112.0, 200.0, 44.0, 12.0, t1_bg, None); dl.text(left + 240.0, 122.0, 22.0, t1_fg, true, "Анимации"); dl.text(left + 440.0, 124.0, 18.0, TEXT_MUTED, false, "◄ ► вкладки");
 
         let qual_desc = format!("Макс. разрешение: {}p (Hardware Starfish H.264/VP9)", cfg.max_video_height);
         let sub_desc = format!(
@@ -1803,7 +1803,7 @@ pub mod screens {
         let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
         let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
 
-        let items: [(&str, &str); 9] = [
+        if nav.settings_tab == 0 { let items: [(&str, &str); 9] = [
             ("Аккаунт YouTube", &acc_desc),
             ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен (нажмите OK)" }),
             ("Блокировка рекламы", "Включена постоянно (нулевое внедрение рекламы)"),
@@ -1823,7 +1823,7 @@ pub mod screens {
         for (vis_i, &(title, desc)) in items.iter().skip(scroll_off).take(7).enumerate() {
             let i = scroll_off + vis_i;
             let focused = focused_idx == i && matches!(nav.focus, FocusZone::SettingsList { .. });
-            let y = 148.0 + (vis_i as f32) * 108.0;
+            let y = 176.0 + (vis_i as f32) * 108.0;
             let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
             let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
             let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
@@ -1832,7 +1832,7 @@ pub mod screens {
             dl.text(left + 28.0, y + 50.0, 22.0, fg2, false, desc);
         }
 
-        if let Some(dc) = extra.device_code {
+        } else { let anim_items: [(&str, bool); 5] = [("Все анимации интерфейса", cfg.anim_ui), ("Появление интерфейса плеера (OSD)", cfg.anim_player_osd), ("Анимация субтитров", cfg.anim_subtitles), ("Анимация боковых панелей", cfg.anim_panels), ("Плавная прокрутка и фокус", cfg.anim_focus)]; let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None }; for (i, (title, on)) in anim_items.iter().enumerate() { let y = 176.0 + (i as f32) * 108.0; let focused = focused_idx == Some(i); let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }; let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY }; let state_str = if *on { "Вкл" } else { "Выкл" }; dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None); dl.text(left + 28.0, y + 28.0, 26.0, fg1, true, title); dl.text(left + 960.0, y + 28.0, 26.0, fg2, true, state_str); } } if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
         }
     }
