@@ -58,13 +58,14 @@ impl InnerTubeClient {
         let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
         // Leantube player order: VisionOS (when visitorData available) -> Android -> AndroidVr -> Ios -> TvHtml5
         let mut profiles = Vec::with_capacity(5);
+        let mut fallback_info: Option<PlaybackInfo> = None;
+        profiles.push(ClientProfile::AndroidVr);
         if self.has_visitor_data() {
             profiles.push(ClientProfile::VisionOs);
         }
-        profiles.push(ClientProfile::Android);
-        profiles.push(ClientProfile::AndroidVr);
         profiles.push(ClientProfile::Ios);
         profiles.push(ClientProfile::TvHtml5);
+        profiles.push(ClientProfile::Android);
 
         for profile in profiles {
             let fields = vec![
@@ -76,7 +77,12 @@ impl InnerTubeClient {
                 Ok(mut json) => {
                     ad_filter::strip_player_ads(&mut json);
                     if let Ok(mut info) = parse_player_response(video_id, &json) {
+                        let has_hls = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_ref()).is_some();
                         if !info.video_streams.is_empty() || info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_ref()).is_some() {
+                            info.stream_user_agent = profile.user_agent().to_string();
+                            if !has_hls && !info.video_streams.is_empty() {
+                                let probe = HttpRequest::get(&info.video_streams[0].url).with_header("Range", "bytes=0-0").with_header("User-Agent", &info.stream_user_agent).with_timeout_ms(4000);
+                                let ok = match self.http.execute(&probe) { Ok(r) => r.status == 200 || r.status == 206, Err(_) => false }; if !ok { if fallback_info.is_none() { fallback_info = Some(info); } continue; } }
                             if let Ok(next) = self.fetch_next_details(video_id, info.mix_playlist_id.as_deref()) {
                                 info.related_videos = next.related;
                                 if !next.chapters.is_empty() { info.chapters = next.chapters; }
@@ -92,6 +98,7 @@ impl InnerTubeClient {
                 Err(e) => last_err = e,
             }
         }
+        if let Some(mut fallback) = fallback_info { if let Ok(next) = self.fetch_next_details(video_id, fallback.mix_playlist_id.as_deref()) { fallback.related_videos = next.related; if !next.chapters.is_empty() { fallback.chapters = next.chapters; } fallback.comments_continuation = next.comments_token; if let (Some(tok), Some(li)) = (next.live_chat_token, fallback.live_info.as_mut()) { li.live_chat_continuation = Some(tok); } } return Ok(fallback); }
         Err(last_err)
     }
 
