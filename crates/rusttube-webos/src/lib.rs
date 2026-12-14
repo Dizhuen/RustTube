@@ -657,7 +657,7 @@ precision mediump float;
                     if is_offscreen(rx, ry, rw, rh) { continue; }
                     if sw < 0.05 {
                         self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
-                    } else {
+                    } else if *radius >= 2.0 { let k = DrawRunKind::SdfRect { w: rw, h: rh, radius: *radius, top: *fill, bot: *fill, sc, sw }; self.push_quad(k, ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh), 0.0, 0.0, 1.0, 1.0, *fill, *fill); } else {
                       if fill[3] > 0 {
     self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
 }
