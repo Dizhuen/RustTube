@@ -51,7 +51,7 @@ pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
             }
         }
     }
-    let continuation_token = find_continuation_token(root);
+    let continuation_token = find_section_continuation(root).or_else(|| find_continuation_token(root);)
     FeedPage { chips, shelves, continuation_token }
 }
 
@@ -459,6 +459,9 @@ pub(crate) fn find_continuation_token(node: &JsonValue) -> Option<String> {
                     return Some(tok.to_string());
                 }
             }
+            if let Some(tok) = node.path(&["nextContinuationData", "continuation"]).and_then(JsonValue::as_str) {
+                return Some(tok.to_string());
+            }
             if let Some(tok) = node.path(&["continuationCommand", "token"]).and_then(JsonValue::as_str) {
                 return Some(tok.to_string());
             }
@@ -470,6 +473,42 @@ pub(crate) fn find_continuation_token(node: &JsonValue) -> Option<String> {
         JsonValue::Array(arr) => {
             for i in arr {
                 if let Some(t) = find_continuation_token(i) { return Some(t); }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_section_continuation(node: &JsonValue) -> Option<String> {
+    match node {
+        JsonValue::Object(map) => {
+            for sec_key in ["sectionListRenderer", "sectionListContinuation", "richGridRenderer", "tvSurfaceContentRenderer"] {
+                if let Some(sec) = map.get(sec_key) {
+                    if let Some(conts) = sec.get("continuations") {
+                        if let Some(t) = find_continuation_token(conts) {
+                            return Some(t);
+                        }
+                    }
+                    if let Some(contents) = sec.get("contents").and_then(JsonValue::as_array) {
+                        for item in contents.iter().rev() {
+                            if item.get("continuationItemRenderer").is_some() {
+                                if let Some(t) = find_continuation_token(item) {
+                                    return Some(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(t) = find_section_continuation(v) { return Some(t); }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for i in arr {
+                if let Some(t) = find_section_continuation(i) { return Some(t); }
             }
             None
         }
