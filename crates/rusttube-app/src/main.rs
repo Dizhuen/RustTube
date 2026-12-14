@@ -29,7 +29,7 @@ use rusttube_webos::{is_webos_runtime, Gles2Renderer, PlatformEvent, WebOsWindow
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "sponsorblock")]
 use rusttube_sponsorblock::{SkipDirective, SponsorBlockClient, SponsorBlockEngine, SponsorSegment};
@@ -230,6 +230,10 @@ fn main() {
     let mut last_progress_save = Instant::now();
     let mut device_code_prompt: Option<DeviceCodePrompt> = None;
     let mut screensaver_disabled = false;
+    let mut current_cpn = String::new();
+    let mut last_watchtime_pos: f64 = 0.0;
+    let mut last_watchtime_sent = Instant::now();
+    let mut is_disliked = false;
 
     'main_loop: loop {
         let frame_start = Instant::now();
@@ -260,10 +264,12 @@ fn main() {
                                         .collect();
                                 }
                                 feed = loaded;
+                                apply_local_watch_progress(&mut feed, &store);
                                 feed_error = None;
                                 enqueue_thumbnails(&feed, &mut queued_thumbs, &http, &thumb_tx);
                             } else if matches!(sec, NavSection::Subscriptions | NavSection::Library) && store.auth_tokens.is_none() {
                                 feed = loaded;
+                                apply_local_watch_progress(&mut feed, &store);
                                 feed_error = None;
                             } else {
                                 feed_error = Some("YouTube вернул пустую ленту".into());
@@ -279,6 +285,7 @@ fn main() {
                                 prepend_local_library_shelves(&store, &mut local);
                                 if !local.shelves.is_empty() {
                                     feed = local;
+                                    apply_local_watch_progress(&mut feed, &store);
                                     feed_error = None;
                                     enqueue_thumbnails(&feed, &mut queued_thumbs, &http, &thumb_tx);
                                 } else {
@@ -298,6 +305,7 @@ fn main() {
                         if !more.shelves.is_empty() {
                             enqueue_thumbnails(&more, &mut queued_thumbs, &http, &thumb_tx);
                             feed.shelves.extend(more.shelves);
+                            apply_local_watch_progress(&mut feed, &store);
                         }
                     }
                 }
@@ -320,9 +328,10 @@ fn main() {
                                 for item in s.items {
                                     if existing.insert(item.video_id.clone()) {
                                         target_shelf.items.push(item);
-                                    }
-                                }
                             }
+                        }
+                        apply_local_watch_progress(&mut feed, &store);
+                    }
                         }
                     }
                 }
@@ -366,13 +375,44 @@ fn main() {
                                     live_chat_token = li.live_chat_continuation.clone();
                                 }
                                 active_audio_idx = 0;
+                                is_disliked = false;
+                                let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9e37_79b9_7f4a_7c15);
+                                let mut seed = nanos ^ 0x517c_c1b7_2722_0a95;
+                                for &b in vid.as_bytes() {
+                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(b as u64);
+                                }
+                                if seed == 0 { seed = 1; }
+                                const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                                let mut cpn = String::with_capacity(16);
+                                for _ in 0..16 {
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    cpn.push(ALNUM[(seed as usize) % ALNUM.len()] as char);
+                                }
+                                current_cpn = cpn;
                                 let resume_pos = store.resume_position(&vid);
                                 let _ = player.open_playback_with_audio(info.clone(), cfg.max_video_height, None);
-                                if resume_pos > 5.0 && resume_pos + 15.0 < info.length_secs {
+                                let will_resume = resume_pos > 5.0 && (info.length_secs <= 0.0 || resume_pos + 15.0 < info.length_secs);
+                                if will_resume {
                                     let _ = player.seek_absolute(resume_pos);
                                 }
+                                last_watchtime_pos = if will_resume { resume_pos } else { 0.0 };
+                                last_watchtime_sent = Instant::now();
                                 if let Some(ref card) = active_video_item { if (info.title.is_empty() || info.title == vid) && !card.title.is_empty() { info.title = card.title.clone(); } if info.channel_name.is_empty() && !card.channel_name.is_empty() { info.channel_name = card.channel_name.clone(); } }
                                 active_watch = Some(info);
+                                save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                if let Some(ref w) = active_watch {
+                                    if let Some(ref url) = w.playback_url {
+                                        let it = innertube.clone();
+                                        let url = url.clone();
+                                        let cpn = current_cpn.clone();
+                                        let len = w.length_secs;
+                                        std::thread::spawn(move || {
+                                            let _ = it.report_playback_start(&url, &cpn, len);
+                                        });
+                                    }
+                                }
                                 autoplay_started = None;
                                 osd_force_hidden = false;
                                 last_osd_activity = Instant::now();
@@ -556,6 +596,22 @@ fn main() {
             let key = match ev {
                 PlatformEvent::Quit => {
                     save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                    let pos_secs = player.position_secs();
+                    if pos_secs > 2.0 {
+                        if let Some(ref w) = active_watch {
+                            if let Some(ref url) = w.watchtime_url {
+                                let it = innertube.clone();
+                                let url = url.clone();
+                                let cpn = current_cpn.clone();
+                                let st = last_watchtime_pos;
+                                let len = w.length_secs;
+                                std::thread::spawn(move || {
+                                    let _ = it.report_watchtime(&url, &cpn, st, pos_secs, pos_secs, len, "paused", true);
+                                });
+                            }
+                        }
+                    }
+                    apply_local_watch_progress(&mut feed, &store);
                     let _ = player.stop();
                     break 'main_loop;
                 }
@@ -716,6 +772,23 @@ fn main() {
                         }
                     }
                     RemoteKey::Back | RemoteKey::Stop => {
+                        save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                        let pos_secs = player.position_secs();
+                        if pos_secs > 2.0 {
+                            if let Some(ref w) = active_watch {
+                                if let Some(ref url) = w.watchtime_url {
+                                    let it = innertube.clone();
+                                    let url = url.clone();
+                                    let cpn = current_cpn.clone();
+                                    let st = last_watchtime_pos;
+                                    let len = w.length_secs;
+                                    std::thread::spawn(move || {
+                                        let _ = it.report_watchtime(&url, &cpn, st, pos_secs, pos_secs, len, "paused", true);
+                                    });
+                                }
+                            }
+                        }
+                        apply_local_watch_progress(&mut feed, &store);
                         let _ = player.stop();
                         let _ = player.set_video_area(0, 0, 1920, 1080);
                         active_watch = None;
@@ -1063,6 +1136,22 @@ fn main() {
                     RemoteKey::Back | RemoteKey::Stop => {
                         osd_force_hidden = false;
                         save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                        let pos_secs = player.position_secs();
+                        if pos_secs > 2.0 {
+                            if let Some(ref w) = active_watch {
+                                if let Some(ref url) = w.watchtime_url {
+                                    let it = innertube.clone();
+                                    let url = url.clone();
+                                    let cpn = current_cpn.clone();
+                                    let st = last_watchtime_pos;
+                                    let len = w.length_secs;
+                                    std::thread::spawn(move || {
+                                        let _ = it.report_watchtime(&url, &cpn, st, pos_secs, pos_secs, len, "paused", true);
+                                    });
+                                }
+                            }
+                        }
+                        apply_local_watch_progress(&mut feed, &store);
                         let _ = player.stop();
                         active_watch = None;
                         active_video_id.clear();
@@ -1134,8 +1223,9 @@ fn main() {
                             }
                             6 => {
                                 if let Some(item) = active_video_item.clone() {
-                                    spawn_rate(&innertube, item.video_id, "dislike");
-                                    sb_toast = Some(("Отмечено «Не нравится»".into(), Instant::now()));
+                                    is_disliked = !is_disliked;
+                                    spawn_rate(&innertube, item.video_id, if is_disliked { "dislike" } else { "none" });
+                                    sb_toast = Some((if is_disliked { "Отмечено «Не нравится»" } else { "Оценка снята" }.into(), Instant::now()));
                                 }
                             }
                             7 => {
@@ -1353,6 +1443,12 @@ fn main() {
                                 cfg.sponsorblock.enabled = !cfg.sponsorblock.enabled;
                                 let _ = cfg.save(&cfg_path);
                             }
+                            2 => {
+                                cfg.sponsorblock.enabled = !cfg.sponsorblock.enabled;
+                                let _ = cfg.save(&cfg_path);
+                                let state = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" };
+                                sb_toast = Some((format!("Блокировка рекламы и интеграций: {}", state), Instant::now()));
+                            }
                             3 => {
                                 cfg.max_video_height = match cfg.max_video_height {
                                     1080 => 720,
@@ -1493,7 +1589,7 @@ fn main() {
         // End-of-video Loop, Shorts auto-loop & Autoplay Next countdown
         let pos_secs = player.position_secs();
         let pstate = player.state();
-        if nav.screen == ActiveScreen::Watch
+        if matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer)
             && pstate == PlaybackState::Playing
             && pos_secs > 5.0
             && !last_animating
@@ -1501,6 +1597,26 @@ fn main() {
         {
             save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
             last_progress_save = Instant::now();
+        }
+        if matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer)
+            && pstate == PlaybackState::Playing
+            && last_watchtime_sent.elapsed() >= Duration::from_secs(25)
+            && pos_secs > last_watchtime_pos + 2.0
+        {
+            if let Some(ref w) = active_watch {
+                if let Some(ref url) = w.watchtime_url {
+                    let it = innertube.clone();
+                    let url = url.clone();
+                    let cpn = current_cpn.clone();
+                    let st = last_watchtime_pos;
+                    let len = w.length_secs;
+                    std::thread::spawn(move || {
+                        let _ = it.report_watchtime(&url, &cpn, st, pos_secs, pos_secs, len, "playing", false);
+                    });
+                }
+            }
+            last_watchtime_pos = pos_secs;
+            last_watchtime_sent = Instant::now();
         }
         if nav.screen == ActiveScreen::ShortsPlayer {
             if let Some(ref info) = active_watch {
@@ -1514,6 +1630,22 @@ fn main() {
             if let Some(ref info) = active_watch {
                 let near_end = !info.is_live && info.length_secs > 10.0 && pos_secs >= info.length_secs - 0.5;
                 if pstate == PlaybackState::Ended || near_end {
+                    if pos_secs > 2.0 && pos_secs > last_watchtime_pos {
+                        save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                        if let Some(ref url) = info.watchtime_url {
+                            let it = innertube.clone();
+                            let url = url.clone();
+                            let cpn = current_cpn.clone();
+                            let st = last_watchtime_pos;
+                            let len = info.length_secs;
+                            std::thread::spawn(move || {
+                                let _ = it.report_watchtime(&url, &cpn, st, pos_secs, pos_secs, len, "paused", true);
+                            });
+                        }
+                        apply_local_watch_progress(&mut feed, &store);
+                        last_watchtime_pos = pos_secs;
+                        last_watchtime_sent = Instant::now();
+                    }
                     if loop_mode == LoopMode::SingleVideo {
                         let _ = player.seek_absolute(0.0);
                         let _ = player.play();
