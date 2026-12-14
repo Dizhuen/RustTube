@@ -360,14 +360,14 @@ pub fn draw_channel_screen(
     is_subscribed: bool,
 ) {
     let left = CONTENT_LEFT + 20.0;
-    dl.rounded_rect(left, 36.0, 1700.0, 176.0, 18.0, BG_SURFACE, None);
+    dl.gradient_rect(0.0, 0.0, LOGICAL_WIDTH, 210.0, 0.0, [0x28, 0x28, 0x28, 0xFF], BG_CANVAS);
     dl.circle(left + 88.0, 124.0, 56.0, [0xC6, 0x28, 0x28, 0xFF]);
     let initial = channel.title.chars().next().unwrap_or('Y').to_uppercase().to_string();
     dl.text(left + 72.0, 100.0, 44.0, TEXT_PRIMARY, true, initial);
     if channel.avatar_url.is_some() {
         dl.image(format!("av:{}", channel.channel_id), left + 32.0, 68.0, 112.0, 112.0, 56.0);
     }
-    dl.text(left + 172.0, 66.0, 34.0, TEXT_PRIMARY, true, &channel.title);
+    dl.text(left + 172.0, 66.0, 36.0, TEXT_PRIMARY, true, &channel.title);
     let sub_line = channel.subscriber_count.as_deref().unwrap_or("Официальный канал YouTube");
     dl.text(left + 172.0, 112.0, 21.0, TEXT_SECONDARY, false, sub_line);
 
@@ -375,7 +375,7 @@ pub fn draw_channel_screen(
     let sub_bg = if sub_focused { FOCUS_RING } else if is_subscribed { BG_SURFACE_ELEVATED } else { YT_RED };
     let sub_fg = if sub_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
     let sub_label = if is_subscribed { "Вы подписаны ✓" } else { "Подписаться" };
-    dl.rounded_rect(left + 1410.0, 94.0, 250.0, 56.0, 28.0, sub_bg, None);
+    dl.rounded_rect(left + 1410.0, 98.0, 250.0, 48.0, 24.0, sub_bg, None);
     dl.text(left + 1446.0, 110.0, 22.0, sub_fg, true, sub_label);
 
     let mut tx = left;
@@ -450,12 +450,7 @@ pub fn draw_shorts_overlay(dl: &mut DrawList, item: &VideoItem, idx: usize, tota
     dl.text(96.0, 898.0, 30.0, TEXT_PRIMARY, true, truncate_str(&item.title, 62));
     dl.text(96.0, 946.0, 22.0, TEXT_SECONDARY, false, &item.channel_name);
     let ax = 1796.0;
-    dl.circle(ax, 576.0, 36.0, if is_liked { YT_RED } else { BG_SURFACE });
-    dl.icon(IconKind::ThumbUp, ax, 576.0, 30.0, TEXT_PRIMARY);
-    dl.circle(ax, 672.0, 36.0, BG_SURFACE);
-    dl.icon(IconKind::Subtitles, ax, 672.0, 30.0, TEXT_PRIMARY);
-    dl.circle(ax, 768.0, 36.0, BG_SURFACE);
-    dl.icon(IconKind::Playlist, ax, 768.0, 30.0, TEXT_PRIMARY);
+  let neutral_bg = [0x21, 0x21, 0x21, 200]; let actions = [(IconKind::ThumbUp, is_liked), (IconKind::ThumbDown, false), (IconKind::Subtitles, false), (IconKind::User, false)]; for (i, (icon, focused)) in actions.iter().enumerate() { let ay = 492.0 + (i as f32) * 96.0; let bg = if *focused { BG_CHIP_ACTIVE } else { neutral_bg }; let fg = if *focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; dl.circle(ax, ay, 36.0, bg); dl.icon(*icon, ax, ay, 30.0, fg); }
 }
 
 fn fmt_time(secs: f64) -> String {
