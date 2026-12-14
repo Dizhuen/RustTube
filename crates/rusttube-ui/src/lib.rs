@@ -238,11 +238,11 @@ pub mod theme {
     pub const BG_CANVAS: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
     pub const BG_RAIL_COLLAPSED: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
     pub const BG_RAIL_EXPANDED: Rgba = [0x0F, 0x0F, 0x0F, 0xFF];
-    pub const BG_SURFACE: Rgba = [0x22, 0x26, 0x2E, 0xFF];
-    pub const BG_SURFACE_ELEVATED: Rgba = [0x32, 0x36, 0x40, 0xFF];
+    pub const BG_SURFACE: Rgba = [0x21, 0x21, 0x21, 0xFF];
+    pub const BG_SURFACE_ELEVATED: Rgba = [0x2E, 0x2E, 0x2E, 0xFF];
     pub const BG_CHIP_ACTIVE: Rgba = [0xF1, 0xF1, 0xF1, 0xFF];
     pub const BG_BADGE_DURATION: Rgba = [0x00, 0x00, 0x00, 0xDC];
-    pub const BG_TOAST: Rgba = [0x1C, 0x1C, 0x1C, 0xF2];
+    pub const BG_TOAST: Rgba = [0x18, 0x18, 0x18, 0xF5];
     pub const DIVIDER: Rgba = [0x28, 0x28, 0x28, 0xFF];
 
     pub const TEXT_PRIMARY: Rgba = [0xF1, 0xF1, 0xF1, 0xFF];
@@ -1257,11 +1257,11 @@ pub mod screens {
         live_lbl: &str,
         mix_lbl: &str,
     ) {
-        let pad = if focused { 5.0 * focus_pop.clamp(0.0, 1.0) } else { 0.0 };
+        let pad = if focused { 4.0 * focus_pop.clamp(0.0, 1.0) } else { 0.0 }; let pad_y = pad * (h / w);
         let rx = x - pad;
-        let ry = y - pad;
+        let ry = y - pad_y;
         let rw = w + pad * 2.0;
-        let rh = h + pad * 2.0;
+        let rh = h + pad_y * 2.0;
 
         dl.rounded_rect(rx, ry, rw, rh, 16.0, [0x1E, 0x20, 0x26, 0xFF], None);
         if !item.thumbnail_url.is_empty() {
@@ -1272,7 +1272,7 @@ pub mod screens {
         }
         dl.gradient_rect(rx, ry + rh - 60.0, rw, 60.0, 16.0, [0, 0, 0, 0], [0, 0, 0, 130]);
 
-        if item.watched_progress > 0.01 {
+        if item.watched_progress > 0.01 { dl.rounded_rect(rx + 8.0, ry + rh - 7.0, rw - 16.0, 4.0, 2.0, [0xFF, 0xFF, 0xFF, 0x4D], None);
             dl.rounded_rect(
                 rx + 8.0,
                 ry + rh - 7.0,
@@ -1295,8 +1295,8 @@ pub mod screens {
             dl.text(rx + rw - bw - 2.0, ry + rh - 37.0, 20.0, TEXT_PRIMARY, true, mix_lbl);
         } else if let Some(ref dur) = item.duration_text {
             let bw = measure_text(dur, 22.0, true) + 20.0;
-            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 44.0, bw, 32.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(rx + rw - bw - 2.0, ry + rh - 39.0, 22.0, TEXT_PRIMARY, true, dur);
+            dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 42.0, bw, 32.0, 6.0, BG_BADGE_DURATION, None);
+            dl.text(rx + rw - bw, ry + rh - 37.0, 22.0, TEXT_PRIMARY, true, dur);
         }
 
         // Crisp 4.5px pure white focus border (official YouTube TV style)
@@ -1335,7 +1335,7 @@ pub mod screens {
         let s = strings(cfg.language);
         let rw = extra.anim.map(|a| a.sidebar_w).unwrap_or(if nav.rail_expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W });
         let expanded = rw > RAIL_COLLAPSED_W + 48.0;
-        dl.rounded_rect(0.0, 0.0, rw, LOGICAL_HEIGHT, 0.0, BG_CANVAS, None);
+        if rw > RAIL_COLLAPSED_W + 4.0 { let t = ((rw - RAIL_COLLAPSED_W) / (RAIL_EXPANDED_W - RAIL_COLLAPSED_W)).clamp(0.0, 1.0); let dim_alpha = (t * 140.0).round() as u8; dl.rect(rw, 0.0, LOGICAL_WIDTH - rw, LOGICAL_HEIGHT, [0, 0, 0, dim_alpha]); } dl.rounded_rect(0.0, 0.0, rw, LOGICAL_HEIGHT, 0.0, BG_CANVAS, None);
         if expanded {
             // Subtle 1px vertical separator on right edge of expanded sidebar
             dl.rounded_rect(rw - 1.0, 0.0, 1.0, LOGICAL_HEIGHT, 0.0, DIVIDER, None);
@@ -1346,7 +1346,7 @@ pub mod screens {
         let acc_cy = 68.0;
         let icon_cx = if expanded { 56.0 } else { 48.0 };
         if expanded && acc_focused {
-            dl.rounded_rect(20.0, 40.0, rw - 40.0, 56.0, 16.0, BG_CHIP_ACTIVE, None);
+            dl.rounded_rect(20.0, 40.0, rw - 40.0, 56.0, 26.0, BG_CHIP_ACTIVE, None);
         }
         if let Some(name) = extra.account_name {
             let color_idx = extra.active_account_idx.unwrap_or(0);
@@ -1393,7 +1393,7 @@ pub mod screens {
             let active = nav.active_section == sec;
 
             if expanded && focused {
-                dl.rounded_rect(20.0, y, rw - 40.0, 54.0, 16.0, BG_CHIP_ACTIVE, None);
+                dl.rounded_rect(20.0, y, rw - 40.0, 54.0, 26.0, BG_CHIP_ACTIVE, None);
             }
             let fg = if expanded && focused {
                 TEXT_ON_LIGHT
