@@ -732,7 +732,7 @@ pub mod animation {
             if hash != self.last_sub_hash {
                 self.last_sub_hash = hash;
                 if hash != 0 {
-                    self.sub_slide_y = 22.0;
+                    self.sub_slide_y = 14.0;
                 }
             }
         }
@@ -761,12 +761,12 @@ pub mod animation {
             self.shelf_scroll_y = exp_damp(self.shelf_scroll_y, nav.shelf_scroll_y as f32, 13.0, dt);
             self.card_scroll_x = exp_damp(self.card_scroll_x, nav.card_scroll_x as f32, 14.0, dt);
             self.focus_pop = exp_damp(self.focus_pop, 1.0, 18.0, dt);
-            self.watch_osd_alpha = exp_damp(self.watch_osd_alpha, if show_osd { 1.0 } else { 0.0 }, 12.0, dt);
+            self.watch_osd_alpha = exp_damp(self.watch_osd_alpha, if show_osd { 1.0 } else { 0.0 }, 20.0, dt); if (self.watch_osd_alpha - if show_osd { 1.0 } else { 0.0 }).abs() < 0.03 { self.watch_osd_alpha = if show_osd { 1.0 } else { 0.0 }; }
             self.seekbar_focus = exp_damp(self.seekbar_focus, if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }, 18.0, dt);
             self.up_next_lift = exp_damp(self.up_next_lift, if show_up_next { 1.0 } else { 0.0 }, 14.0, dt);
             self.panel_slide = exp_damp(self.panel_slide, if has_panel { 1.0 } else { 0.0 }, 16.0, dt);
-            self.sub_slide_y = exp_damp(self.sub_slide_y, 0.0, 14.0, dt);
-            if self.sub_slide_y.abs() < 0.3 { self.sub_slide_y = 0.0; }
+            self.sub_slide_y = exp_damp(self.sub_slide_y, 0.0, 22.0, dt);
+            if self.sub_slide_y.abs() < 0.5 { self.sub_slide_y = 0.0; }
         }
 
         pub fn is_settled(&self, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) -> bool {
@@ -775,11 +775,11 @@ pub mod animation {
                 && (self.shelf_scroll_y - nav.shelf_scroll_y as f32).abs() < 0.004
                 && (self.card_scroll_x - nav.card_scroll_x as f32).abs() < 0.004
                 && (self.focus_pop - 1.0).abs() < 0.01
-                && (self.watch_osd_alpha - if show_osd { 1.0 } else { 0.0 }).abs() < 0.01
+                && (self.watch_osd_alpha - if show_osd { 1.0 } else { 0.0 }).abs() < 0.03
                 && (self.seekbar_focus - if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }).abs() < 0.01
                 && (self.up_next_lift - if show_up_next { 1.0 } else { 0.0 }).abs() < 0.01
                 && (self.panel_slide - if has_panel { 1.0 } else { 0.0 }).abs() < 0.01
-                && self.sub_slide_y.abs() < 0.3
+                && self.sub_slide_y.abs() < 0.5
         }
     }
 }
@@ -1583,9 +1583,7 @@ pub mod screens {
                         dl.text_clipped(tx + 2.5, ty + 2.5, fs, sh_col, false, *line, max_w);
                     }
                     1 => {
-                        for &(ox, oy) in &[(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-                            dl.text_clipped(tx + ox, ty + oy, fs, sh_col, false, *line, max_w);
-                        }
+                        dl.text_clipped(tx + 2.0, ty + 2.0, fs, sh_col, false, *line, max_w);
                     }
                     _ => {}
                 }
@@ -1761,22 +1759,17 @@ pub mod screens {
         }
 
         let show_up_next = pd.map(|p| p.show_up_next).unwrap_or(false);
-        if !show_up_next && !w.info.related_videos.is_empty() {
+        if !show_up_next && !w.info.related_videos.is_empty() && osd_t > 0.20 {
             let strip_y = 886.0 + (1.0 - osd_t) * 240.0;
             let card_w = 416.0;
             let card_h = 234.0;
-            let gap = 28.0;
+            let gap = 28.0; for (i, _rv) in w.info.related_videos.iter().take(4).enumerate() { let focused = false; if focused { let cx = 84.0 + (i as f32) * (card_w + gap); dl.rounded_rect(cx, strip_y, card_w, card_h, 16.0, [0, 0, 0, 0], Some((1.5, mul_a([0xFF, 0xFF, 0xFF, 50], osd_t)))); } }
             for (i, rv) in w.info.related_videos.iter().take(4).enumerate() {
                 let cx = 84.0 + (i as f32) * (card_w + gap);
-                dl.rounded_rect(cx, strip_y, card_w, card_h, 16.0, mul_a([0x1E, 0x20, 0x26, 235], osd_t), Some((1.5, mul_a([0xFF, 0xFF, 0xFF, 50], osd_t))));
                 if !rv.thumbnail_url.is_empty() {
                     dl.image(&rv.video_id, cx, strip_y, card_w, card_h, 16.0);
                 } else {
-                    dl.gradient_rect(cx, strip_y, card_w, card_h, 16.0, mul_a([0x2A, 0x2D, 0x36, 235], osd_t), mul_a([0x17, 0x19, 0x1F, 235], osd_t));
-                }
-                dl.gradient_rect(cx, strip_y, card_w, 64.0, 16.0, mul_a([0, 0, 0, 120], osd_t), [0, 0, 0, 0]);
-                dl.text_clipped(cx + 14.0, strip_y + 14.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &rv.title, card_w - 28.0);
-            }
+                    dl.gradient_rect(cx, strip_y, card_w, card_h, 16.0, mul_a([0x2A, 0x2D, 0x36, 235], osd_t), mul_a([0x17, 0x19, 0x1F, 235], osd_t)); } } for (i, _rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.gradient_rect(cx, strip_y, card_w, 64.0, 0.0, mul_a([0, 0, 0, 120], osd_t), [0, 0, 0, 0]); } for (i, rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.text_clipped(cx + 14.0, strip_y + 14.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &rv.title, card_w - 28.0); }
         }
 
         if let Some(pd) = pd {
