@@ -1678,13 +1678,29 @@ pub mod screens {
         let knob_x = bar_x + bar_w * (w.position_secs / dur).clamp(0.0, 1.0) as f32;
         let knob_r = 9.0 + 6.0 * seek_t;
         dl.circle(knob_x, bar_top + bar_h * 0.5, knob_r, mul_a(TEXT_PRIMARY, osd_t));
+        if matches!(nav.focus, FocusZone::PlayerSeekbar) {
+            let mut pill_txt = fmt_time(w.position_secs);
+            if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| w.position_secs >= c.start_secs) {
+                if !active_ch.title.is_empty() {
+                    pill_txt.push_str(" • ");
+                    pill_txt.push_str(&active_ch.title);
+                }
+            }
+            let tw = measure_text(&pill_txt, 20.0, true);
+            let pw = (tw + 28.0).min(640.0);
+            let ph = 36.0;
+            let px = (knob_x - pw * 0.5).clamp(bar_x, bar_x + bar_w - pw);
+            let py = bar_top - ph - 46.0;
+            dl.rounded_rect(px, py, pw, ph, 12.0, mul_a([0x18, 0x18, 0x18, 0xF5], osd_t), Some((1.0, mul_a([0xFF, 0xFF, 0xFF, 0x2A], osd_t))));
+            dl.text_clipped(px + 14.0, py + 7.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &pill_txt, pw - 28.0);
+        }
 
         let pd = extra.panel_data.as_ref();
         let is_liked = pd.map(|p| p.is_liked).unwrap_or(false);
         let is_wl = pd.map(|p| p.is_watch_later).unwrap_or(false);
         let is_subbed = extra.is_channel_subscribed;
         let ctrl_cy = 788.0 + slide_y - up_t * 36.0;
-        let glass_bg = mul_a([0x24, 0x28, 0x32, 188], osd_t);
+        let glass_bg = mul_a([0x21, 0x21, 0x21, 188], osd_t);
         let glass_stroke = Some((1.5, mul_a([0xFF, 0xFF, 0xFF, 44], osd_t)));
 
         let desc_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 0 });
@@ -1769,7 +1785,7 @@ pub mod screens {
                 if !rv.thumbnail_url.is_empty() {
                     dl.image(&rv.video_id, cx, strip_y, card_w, card_h, 16.0);
                 } else {
-                    dl.gradient_rect(cx, strip_y, card_w, card_h, 16.0, mul_a([0x2A, 0x2D, 0x36, 235], osd_t), mul_a([0x17, 0x19, 0x1F, 235], osd_t)); } } for (i, _rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.gradient_rect(cx, strip_y, card_w, 64.0, 0.0, mul_a([0, 0, 0, 120], osd_t), [0, 0, 0, 0]); } for (i, rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.text_clipped(cx + 14.0, strip_y + 14.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &rv.title, card_w - 28.0); }
+                    dl.gradient_rect(cx, strip_y, card_w, card_h, 16.0, mul_a([0x2A, 0x2D, 0x36, 235], osd_t), mul_a([0x17, 0x19, 0x1F, 235], osd_t)); } } for (i, _rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.gradient_rect(cx, strip_y, card_w, 64.0, 0.0, mul_a([0, 0, 0, 120], osd_t), [0, 0, 0, 0]); } for (i, rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.text_clipped(cx + 14.0, strip_y + 14.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &rv.title, card_w - 28.0); if let Some(ref dur) = rv.duration_text { if !dur.is_empty() { let bw = measure_text(dur, 18.0, true) + 18.0; dl.rounded_rect(cx + card_w - bw - 10.0, strip_y + card_h - 38.0, bw, 28.0, 6.0, mul_a(BG_BADGE_DURATION, osd_t), None); dl.text(cx + card_w - bw - 1.0, strip_y + card_h - 33.0, 18.0, mul_a(TEXT_PRIMARY, osd_t), true, dur); } } }
         }
 
         if let Some(pd) = pd {
@@ -1832,7 +1848,44 @@ pub mod screens {
             dl.text(left + 28.0, y + 50.0, 22.0, fg2, false, desc);
         }
 
-        } else { let anim_items: [(&str, bool); 5] = [("Все анимации интерфейса", cfg.anim_ui), ("Появление интерфейса плеера (OSD)", cfg.anim_player_osd), ("Анимация субтитров", cfg.anim_subtitles), ("Анимация боковых панелей", cfg.anim_panels), ("Плавная прокрутка и фокус", cfg.anim_focus)]; let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None }; for (i, (title, on)) in anim_items.iter().enumerate() { let y = 176.0 + (i as f32) * 108.0; let focused = focused_idx == Some(i); let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }; let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY }; let state_str = if *on { "Вкл" } else { "Выкл" }; dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None); dl.text(left + 28.0, y + 28.0, 26.0, fg1, true, *title); dl.text(left + 960.0, y + 28.0, 26.0, fg2, true, state_str); } } if let Some(dc) = extra.device_code {
+        } else {
+            let anim_items: [(&str, &str, bool); 5] = [
+                ("Все анимации интерфейса", "Главный переключатель плавности всех элементов", cfg.anim_ui),
+                ("Появление интерфейса плеера (OSD)", "Плавное появление/скрытие панели плеера и ленты", cfg.anim_player_osd),
+                ("Анимация субтитров", "Плавный переход строк субтитров", cfg.anim_subtitles),
+                ("Анимация боковых панелей", "Выезд боковых панелей настроек и «Далее»", cfg.anim_panels),
+                ("Плавная прокрутка и фокус", "Плавная прокрутка лент, карточек и сайдбара", cfg.anim_focus),
+            ];
+            let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None };
+            for (i, &(title, desc, on)) in anim_items.iter().enumerate() {
+                let y = 176.0 + (i as f32) * 108.0;
+                let focused = focused_idx == Some(i);
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
+                dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None);
+                dl.text(left + 28.0, y + 18.0, 27.0, fg1, true, title);
+                dl.text(left + 28.0, y + 50.0, 22.0, fg2, false, desc);
+                let state_str = if on { "Вкл" } else { "Выкл" };
+                let st_w = measure_text(state_str, 22.0, true);
+                let sw_x = left + 1080.0 - 28.0 - 64.0;
+                let sw_y = y + 27.0;
+                let sw_bg = if on {
+                    if focused { [0x0F, 0x0F, 0x0F, 0xFF] } else { BG_CHIP_ACTIVE }
+                } else {
+                    if focused { [0xAA, 0xAA, 0xAA, 0xFF] } else { [0x44, 0x44, 0x44, 0xFF] }
+                };
+                let knob_col = if on {
+                    if focused { BG_CHIP_ACTIVE } else { TEXT_ON_LIGHT }
+                } else {
+                    if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }
+                };
+                let knob_cx = if on { sw_x + 64.0 - 17.0 } else { sw_x + 17.0 };
+                dl.text(sw_x - 16.0 - st_w, y + 32.0, 22.0, fg2, true, state_str);
+                dl.rounded_rect(sw_x, sw_y, 64.0, 34.0, 17.0, sw_bg, None);
+                dl.circle(knob_cx, sw_y + 17.0, 13.0, knob_col);
+            }
+        } if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
         }
     }
