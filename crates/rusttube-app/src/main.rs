@@ -22,6 +22,7 @@ use rusttube_ui::panels::{PanelData, PlayerPanel, QUALITIES, SB_CATS, SPEEDS};
 use rusttube_ui::renderer::DrawList;
 use rusttube_ui::animation::UiAnimState;
 use rusttube_ui::screens::{build_frame, FrameExtra, WatchOverlayState};
+use rusttube_ui::DevModeModalInfo;
 use rusttube_ui::software::render_to_png;
 use rusttube_ui::theme::{BG_CANVAS, BG_SPLASH, BG_TRANSPARENT};
 use rusttube_webos::starfish::StarfishMediaBackend;
@@ -38,6 +39,7 @@ mod handlers;
 use handlers::*;
 mod verify;
 use verify::*;
+mod devmode;
 
 // OAuth2 TV credentials (client_id + client_secret) are dynamically extracted from youtube.com/tv base.js at runtime.
 
@@ -57,6 +59,8 @@ pub(crate) enum AsyncMsg {
     DeviceCode(Result<(DeviceCodePrompt, String, String), String>),
     AuthCompleted(AuthTokens),
     AuthFailed(String),
+    DevModeUrlReceived(String),
+    DevModeRenewed(Result<String, String>),
 }
 
 fn main() {
@@ -156,6 +160,15 @@ fn main() {
     }
     spawn_browse_section(&innertube, NavSection::Home, None, &msg_tx);
 
+    if !cfg.devmode_renew_url.is_empty() {
+        let http_dm = http.clone();
+        let url_dm = cfg.devmode_renew_url.clone();
+        let tx_dm = msg_tx.clone();
+        std::thread::spawn(move || {
+            let res = devmode::renew_session(&http_dm, &url_dm);
+            let _ = tx_dm.send(AsyncMsg::DevModeRenewed(res));
+        });
+    }
     let mut feed = FeedPage {
         chips: Vec::new(),
         shelves: Vec::new(),
@@ -234,6 +247,10 @@ fn main() {
     let mut last_watchtime_pos: f64 = 0.0;
     let mut last_watchtime_sent = Instant::now();
     let mut is_disliked = false;
+
+    let mut devmode_server: Option<devmode::LocalPairingServer> = None;
+    let mut devmode_modal_info: Option<DevModeModalInfo> = None;
+    let mut last_devmode_renew = Instant::now();
 
     'main_loop: loop {
         let frame_start = Instant::now();
@@ -541,6 +558,24 @@ fn main() {
                     spawn_browse_section(&innertube, NavSection::Home, None, &msg_tx);
                     sb_toast = Some(("Вход в аккаунт Google выполнен".into(), Instant::now()));
                 }
+                AsyncMsg::DevModeUrlReceived(url) => {
+                    cfg.devmode_renew_url = url.clone();
+                    let _ = cfg.save(&cfg_path);
+                    devmode_server = None;
+                    devmode_modal_info = None;
+                    last_devmode_renew = Instant::now();
+                    let http_dm = http.clone();
+                    let tx_dm = msg_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = devmode::renew_session(&http_dm, &url);
+                        let _ = tx_dm.send(AsyncMsg::DevModeRenewed(res));
+                    });
+                    sb_toast = Some(("Ссылка DevMode сохранена, продлеваем...".into(), Instant::now()));
+                }
+                AsyncMsg::DevModeRenewed(res) => match res {
+                    Ok(msg) => sb_toast = Some((msg, Instant::now())),
+                    Err(e) => sb_toast = Some((e, Instant::now())),
+                }
             }
         }
 
@@ -591,6 +626,19 @@ fn main() {
             }
         }
 
+        if !cfg.devmode_renew_url.is_empty()
+            && last_devmode_renew.elapsed() >= Duration::from_secs(12 * 3600)
+        {
+            last_devmode_renew = Instant::now();
+            let http_dm = http.clone();
+            let url_dm = cfg.devmode_renew_url.clone();
+            let tx_dm = msg_tx.clone();
+            std::thread::spawn(move || {
+                let res = devmode::renew_session(&http_dm, &url_dm);
+                let _ = tx_dm.send(AsyncMsg::DevModeRenewed(res));
+            });
+        }
+
         while let Some(ev) = pending_event.take().or_else(|| window.poll_event()) {
             needs_redraw = true;
             let key = match ev {
@@ -639,6 +687,12 @@ fn main() {
             if key != RemoteKey::Back {
                 osd_force_hidden = false;
                 last_osd_activity = Instant::now();
+            }
+
+            if key == RemoteKey::Back && devmode_modal_info.is_some() {
+                devmode_server = None;
+                devmode_modal_info = None;
+                continue;
             }
 
             // --- ACCOUNT PICKER («Кто смотрит?») ---
@@ -1487,6 +1541,37 @@ fn main() {
                                     sb_toast = Some(("Выход из аккаунта выполнен".into(), Instant::now()));
                                 }
                             }
+                            9 => {
+                                let tx_dm = msg_tx.clone();
+                                match devmode::LocalPairingServer::start(move |url| {
+                                    let _ = tx_dm.send(AsyncMsg::DevModeUrlReceived(url));
+                                }) {
+                                    Ok(srv) => {
+                                        let status_text = if cfg.devmode_renew_url.is_empty() {
+                                            "Ожидание ссылки с телефона...".into()
+                                        } else {
+                                            "Ссылка уже сохранена — продлеваем...".into()
+                                        };
+                                        devmode_modal_info = Some(DevModeModalInfo {
+                                            local_url: srv.local_url.clone(),
+                                            status_text,
+                                        });
+                                        devmode_server = Some(srv);
+                                        if !cfg.devmode_renew_url.is_empty() {
+                                            let http_dm = http.clone();
+                                            let url_dm = cfg.devmode_renew_url.clone();
+                                            let tx_r = msg_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = devmode::renew_session(&http_dm, &url_dm);
+                                                let _ = tx_r.send(AsyncMsg::DevModeRenewed(res));
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        sb_toast = Some((format!("Ошибка сервера DevMode: {}", e), Instant::now()));
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                         continue;
@@ -1840,6 +1925,7 @@ fn main() {
             search_suggestions: &search_suggestions,
             search_filter,
             anim: Some(&ui_anim),
+            devmode_modal: devmode_modal_info.as_ref(),
         };
 
         build_frame(&mut dl, &nav, &cfg, &feed, &search_query, watch_state.as_ref(), &extra);
