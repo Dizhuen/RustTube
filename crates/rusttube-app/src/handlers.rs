@@ -87,7 +87,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Speed => SPEEDS.len(),
         PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(6)).unwrap_or(0) + 6,
         PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(10).max(1)).unwrap_or(1),
-        PlayerPanel::Chapters => info.map(|i| i.chapters.len().min(12).max(1)).unwrap_or(1),
+        PlayerPanel::Chapters => info.map(|i| i.chapters.len().max(1)).unwrap_or(1),
         PlayerPanel::Comments => comments_len.min(12).max(1),
         PlayerPanel::SponsorBlock => SB_CATS.len(),
         PlayerPanel::Description => 12,
