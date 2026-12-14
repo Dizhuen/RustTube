@@ -228,6 +228,12 @@ use rusttube_core::models::{
 };
 use rusttube_sponsorblock::SponsorSegment;
 
+#[derive(Debug, Clone)]
+pub struct DevModeModalInfo {
+    pub local_url: String,
+    pub status_text: String,
+}
+
 pub mod theme {
     pub type Rgba = [u8; 4];
     pub const LOGICAL_WIDTH: f32 = 1920.0;
@@ -649,7 +655,7 @@ pub mod navigation {
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
                 },
-                FocusZone::SettingsList { index } => { let max_rows = if self.settings_tab == 1 { 5 } else { 9 }; match key {
+                FocusZone::SettingsList { index } => { let max_rows = if self.settings_tab == 1 { 5 } else { 10 }; match key {
                     RemoteKey::Up if index > 0 => self.focus = FocusZone::SettingsList { index: index - 1 },
                     RemoteKey::Down if index + 1 < max_rows => self.focus = FocusZone::SettingsList { index: index + 1 },
                     RemoteKey::Right if self.settings_tab == 0 => { self.settings_tab = 1; self.focus = FocusZone::SettingsList { index: index.min(4) }; } RemoteKey::Left if self.settings_tab == 1 => { self.settings_tab = 0; self.focus = FocusZone::SettingsList { index: index.min(8) }; } RemoteKey::Left | RemoteKey::Back => {
@@ -874,6 +880,7 @@ pub mod screens {
         pub search_suggestions: &'a [String],
         pub search_filter: SearchFilter,
         pub anim: Option<&'a crate::animation::UiAnimState>,
+        pub devmode_modal: Option<&'a DevModeModalInfo>,
     }
 
     impl<'a> Default for FrameExtra<'a> {
@@ -899,6 +906,7 @@ pub mod screens {
                 search_suggestions: &[],
                 search_filter: SearchFilter::All,
                 anim: None,
+                devmode_modal: None,
             }
         }
     }
@@ -1152,6 +1160,44 @@ pub mod screens {
                 }
             }
             let qr_hint = if is_ru { "Наведите камеру телефона" } else { "Scan with your phone" };
+            let h_tw = measure_text(qr_hint, 19.0, false);
+            dl.text(qx + (box_size - h_tw) * 0.5, qy + box_size + 18.0, 19.0, TEXT_SECONDARY, false, qr_hint);
+        }
+    }
+
+    fn draw_devmode_modal(dl: &mut DrawList, dm: &DevModeModalInfo) {
+        dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0, 0, 0, 185], None);
+        let mw = 1060.0;
+        let mh = 560.0;
+        let mx = (LOGICAL_WIDTH - mw) * 0.5;
+        let my = (LOGICAL_HEIGHT - mh) * 0.5;
+        dl.rounded_rect(mx, my, mw, mh, 24.0, [0x18, 0x18, 0x18, 0xF5], Some((3.0, FOCUS_RING)));
+
+        let left_w = 540.0;
+        dl.text(mx + 44.0, my + 44.0, 30.0, TEXT_PRIMARY, true, "Продление LG DevMode");
+        dl.text(mx + 44.0, my + 110.0, 21.0, TEXT_SECONDARY, false, "1. Откройте ссылку или QR на телефоне");
+        dl.text(mx + 44.0, my + 146.0, 21.0, TEXT_SECONDARY, false, "2. Вставьте ссылку ResetDevModeSession.dev или токен");
+        dl.rounded_rect(mx + 44.0, my + 196.0, left_w, 84.0, 16.0, BG_CANVAS, Some((1.5, DIVIDER)));
+        dl.text_clipped(mx + 64.0, my + 224.0, 25.0, TEXT_PRIMARY, true, &dm.local_url, left_w - 40.0);
+        dl.text_clipped(mx + 44.0, my + 314.0, 22.0, TEXT_PRIMARY, false, &dm.status_text, left_w);
+        dl.text(mx + 44.0, my + 488.0, 19.0, TEXT_SECONDARY, false, "Назад — закрыть");
+
+        if let Some((size, modules)) = crate::qr::encode(dm.local_url.as_bytes()) {
+            let box_size = 340.0;
+            let quiet = 20.0;
+            let qr_draw = box_size - quiet * 2.0;
+            let qx = mx + mw - 44.0 - box_size;
+            let qy = my + 68.0;
+            dl.rounded_rect(qx, qy, box_size, box_size, 20.0, [0xFF, 0xFF, 0xFF, 0xFF], None);
+            let cell = qr_draw / (size as f32);
+            for r in 0..size {
+                for c in 0..size {
+                    if modules[r * size + c] {
+                        dl.rect(qx + quiet + (c as f32) * cell, qy + quiet + (r as f32) * cell, cell, cell, [0x00, 0x00, 0x00, 0xFF]);
+                    }
+                }
+            }
+            let qr_hint = "Откройте в браузере телефона";
             let h_tw = measure_text(qr_hint, 19.0, false);
             dl.text(qx + (box_size - h_tw) * 0.5, qy + box_size + 18.0, 19.0, TEXT_SECONDARY, false, qr_hint);
         }
@@ -1820,7 +1866,7 @@ pub mod screens {
         let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
         let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
 
-        if nav.settings_tab == 0 { let items: [(&str, &str); 9] = [
+        if nav.settings_tab == 0 { let items: [(&str, &str); 10] = [
             ("Аккаунт YouTube", &acc_desc),
             ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен (нажмите OK)" }),
             ("Блокировка рекламы", "Включена постоянно (нулевое внедрение рекламы)"),
@@ -1830,6 +1876,7 @@ pub mod screens {
             ("Автовоспроизведение", autoplay_desc),
             ("История и кэш", "Нажмите OK для очистки локальной истории просмотра"),
             ("О приложении / Выход", &about_desc),
+            ("Продление DevMode", if cfg.devmode_renew_url.is_empty() { "Не настроено" } else { "Активно (QR)" }),
         ];
 
         let focused_idx = match nav.focus {
@@ -1888,6 +1935,9 @@ pub mod screens {
             }
         } if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
+        }
+        if let Some(dm) = extra.devmode_modal {
+            draw_devmode_modal(dl, dm);
         }
     }
 
