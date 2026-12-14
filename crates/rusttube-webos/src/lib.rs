@@ -20,7 +20,11 @@ pub mod keymap {
     pub const WEBOS_KEY_BACK: i32 = 461;
     pub const WEBOS_KEY_RED: i32 = 403;
     pub const WEBOS_KEY_PLAY: i32 = 415;
-
+    pub const WEBOS_KEY_EXIT: i32 = 1001;
+    pub fn is_exit_keycode(sym: i32, webos_runtime: bool) -> bool { sym == WEBOS_KEY_EXIT || sym == 0x4000_010F || (webos_runtime && sym == 27) }
+    pub fn is_exit_scancode(scancode: i32, webos_runtime: bool) -> bool { scancode == WEBOS_KEY_EXIT || (webos_runtime && scancode == 41) }
+    pub fn decode_sdl_keydown_event(raw: &[u8; 64], webos_abi: bool) -> Option<crate::PlatformEvent> { let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]); let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]); let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]); let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]); let looks_like_webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0; if webos_abi || looks_like_webos_abi { if is_exit_keycode(sym_webos, webos_abi) || (sym_webos == 0 && is_exit_scancode(sc_webos, webos_abi)) { return Some(crate::PlatformEvent::Quit); } if let Some(k) = map_sdl_keycode(sym_webos).or_else(|| map_sdl_scancode(sc_webos)) { return Some(crate::PlatformEvent::Key(k)); } } if is_exit_keycode(sym_std, webos_abi) || (sym_std == 0 && is_exit_scancode(sc_std, webos_abi)) { return Some(crate::PlatformEvent::Quit); } map_sdl_keycode(sym_std).or_else(|| map_sdl_scancode(sc_std)).map(crate::PlatformEvent::Key) }
+    
     pub fn map_sdl_keycode(sym: i32) -> Option<RemoteKey> {
         match sym {
             0x4000_0052 => Some(RemoteKey::Up),
@@ -996,7 +1000,7 @@ impl WebOsWindow {
                 0x100 => Some(PlatformEvent::Quit),
                 0x103 => Some(PlatformEvent::Background),
                 0x106 => Some(PlatformEvent::Foreground),
-                0x300 => keymap::decode_sdl_keydown(&ev.raw, is_webos_runtime()).map(PlatformEvent::Key),
+                0x300 => keymap::decode_sdl_keydown_event(&ev.raw, is_webos_runtime()),
                 0x401 => {
                     let off = if is_webos_runtime() { 24 } else { 20 };
                     let x = i32::from_ne_bytes([ev.raw[off], ev.raw[off + 1], ev.raw[off + 2], ev.raw[off + 3]]);
@@ -1081,5 +1085,5 @@ mod tests {
         raw_std[16..20].copy_from_slice(&79i32.to_ne_bytes());
         raw_std[20..24].copy_from_slice(&0x4000_004Fi32.to_ne_bytes());
         assert_eq!(decode_sdl_keydown(&raw_std, false), Some(RemoteKey::Right));
-    }
+    } #[test] fn test_webos_exit_key_maps_to_quit() { let mut ev = [0u8; 64]; ev[16] = 1; ev[24..28].copy_from_slice(&WEBOS_KEY_EXIT.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&0x4000_010Fi32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&27i32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&WEBOS_KEY_BACK.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Key(RemoteKey::Back))); let mut ev_std = [0u8; 64]; ev_std[20..24].copy_from_slice(&27i32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev_std, false), Some(super::PlatformEvent::Key(RemoteKey::Back))); }
 }
