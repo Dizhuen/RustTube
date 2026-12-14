@@ -1880,7 +1880,6 @@ pub mod screens {
         }
         (l1, l2)
     }
-}
 
 #[cfg(test)]
 mod tests {
