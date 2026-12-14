@@ -108,13 +108,12 @@ impl LocalPairingServer {
         let local_url = format!("http://{}:{}/", detect_lan_ip(), port);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let flag_bg = stop_flag.clone();
-        let cb = Arc::new(on_url);
 
         std::thread::spawn(move || {
             while !flag_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        handle_client(&mut stream, &cb);
+                        handle_client(&mut stream, &on_url);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -143,7 +142,7 @@ impl Drop for LocalPairingServer {
     }
 }
 
-fn handle_client<F>(stream: &mut TcpStream, cb: &Arc<F>)
+fn handle_client<F>(stream: &mut TcpStream, on_url: &F)
 where
     F: Fn(String) + Send + 'static,
 {
@@ -173,7 +172,7 @@ where
         None => return,
     };
 
-    let headers_str = String::from_utf8_lossy(&buf[..h_end]);
+    let headers_str = String::from_utf8_lossy(&buf[..h_end]).into_owned();
     let mut lines = headers_str.lines();
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
@@ -225,7 +224,7 @@ where
             }
         }
         if let Some(clean_url) = normalize_devmode_url(&raw_url) {
-            cb(clean_url);
+            on_url(clean_url);
             send_http_response(stream, "200 OK", pairing_success_html());
         } else {
             send_http_response(stream, "400 Bad Request", pairing_error_html());
