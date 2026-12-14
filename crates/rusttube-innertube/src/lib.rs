@@ -248,6 +248,14 @@ impl InnerTubeClient {
                 }
             }
         }
+          
+        if let Ok(g) = self.visitor_data.read() {
+            if let Some(vd) = g.as_ref() {
+                if !vd.is_empty() {
+                    req = req.with_header("X-Goog-Visitor-Id", vd.clone());
+                }
+            }
+        }
 
         let resp = self.http.execute(&req)?;
         let text = resp.text()?;
@@ -261,6 +269,49 @@ impl InnerTubeClient {
             }
         }
         Ok(parsed)
+    }
+
+    pub fn execute_tv_authed_get(&self, url: &str) -> Result<rusttube_core::http::HttpResponse> {
+        let build_req = |token: Option<&str>| {
+            let mut req = HttpRequest::get(url)
+                .with_timeout_ms(10000)
+                .with_header("User-Agent", ClientProfile::TvHtml5.user_agent())
+                .with_header("Origin", "https://www.youtube.com")
+                .with_header("Referer", "https://www.youtube.com/tv")
+                .with_header("X-YouTube-Client-Name", ClientProfile::TvHtml5.client_name_id())
+                .with_header("X-YouTube-Client-Version", ClientProfile::TvHtml5.client_version());
+            if let Ok(g) = self.visitor_data.read() {
+                if let Some(vd) = g.as_ref() {
+                    if !vd.is_empty() {
+                        req = req.with_header("X-Goog-Visitor-Id", vd.clone());
+                    }
+                }
+            }
+            if let Some(tok) = token {
+                if !tok.is_empty() {
+                    req = req.with_header("Authorization", format!("Bearer {}", tok));
+                }
+            }
+            req
+        };
+
+        let token = self.access_token.read().ok().and_then(|g| g.clone());
+        let req = build_req(token.as_deref());
+        let resp = self.http.execute(&req)?;
+
+        if (resp.status == 401 || resp.status == 403) && self.is_signed_in() {
+            let rt = self.refresh_token.read().ok().and_then(|g| g.clone());
+            if let Some(ref refresh_tok) = rt {
+                if self.refresh_access_token_auto(refresh_tok).is_ok() {
+                    let new_token = self.access_token.read().ok().and_then(|g| g.clone());
+                    let retry_req = build_req(new_token.as_deref());
+                    let retry_resp = self.http.execute(&retry_req)?;
+                    return Ok(retry_resp);
+                }
+            }
+        }
+
+        Ok(resp)
     }
 
     /// Feed loading aligned with Leantube (`src/youtube/browse.odin` & `src/navigation.odin`).
