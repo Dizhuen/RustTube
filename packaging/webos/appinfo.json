@@ -10,7 +10,7 @@
   "splashBackground": "splash.png",
   "iconColor": "#0F0F0F",
   "bgColor": "#0F0F0F",
-  "resolution": "1920x1080",
+  "resolution": "1280x720",
   "supportGIP": false,
   "requiredPermissions": [
     "time.query",
