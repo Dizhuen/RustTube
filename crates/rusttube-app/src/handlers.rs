@@ -294,6 +294,7 @@ pub(crate) fn start_video_watch(
         stream_user_agent: String::new(),
         playback_url: None,
         watchtime_url: None,
+        tracking_cpn: String::new(),
     });
     if push_watch_screen && nav.screen != ActiveScreen::Watch {
         nav.push_screen(ActiveScreen::Watch);
