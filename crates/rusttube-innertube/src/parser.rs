@@ -392,7 +392,7 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         view_count: None, is_live,
         live_info: hls.map(|h| LiveBroadcastInfo { is_live_now: is_live, concurrent_viewers: None, hls_manifest_url: Some(h), dash_manifest_url: None, live_chat_continuation: None, is_low_latency: false }),
         video_streams, audio_streams, captions,
-        chapters: parse_chapters_from_description(details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("")),
+        chapters: { let mut ch = Vec::new(); collect_chapters(root, &mut ch); if ch.is_empty() { ch = parse_chapters_from_description(details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("")); } ch },
         related_videos: Vec::new(),
         mix_playlist_id: Some(format!("RD{}", video_id)),
         comments_continuation: None,
@@ -415,11 +415,11 @@ pub fn parse_chapters_from_description(desc: &str) -> Vec<Chapter> {
     for line in desc.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() { continue; }
-        let mut parts = trimmed.split_whitespace();
-        let first = match parts.next() { Some(f) => f, None => continue };
+        let no_open = trimmed.trim_start_matches(|c: char| c == '[' || c == '(').trim_start(); let (first, rest_raw) = match no_open.find(|c: char| c.is_whitespace() || c == ']' || c == ')') { Some(pos) => (&no_open[..pos], &no_open[pos..]), None => continue };
+        
         let clean = first.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
         if let Some(secs) = parse_timestamp_secs(clean) {
-            let rest = trimmed[first.len()..].trim().trim_start_matches(|c: char| c == '-' || c == '—' || c == '–' || c == '|' || c == ':').trim();
+            let rest = rest_raw.trim_start_matches(|c: char| c == ']' || c == ')' || c.is_whitespace()).trim_start_matches(|c: char| c == '-' || c == '—' || c == '–' || c == '|' || c == ':').trim();
             if !rest.is_empty() {
                 out.push(Chapter { title: rest.to_string(), start_secs: secs, thumbnail_url: None });
             }
@@ -440,11 +440,11 @@ fn parse_timestamp_secs(s: &str) -> Option<f64> {
 pub(crate) fn collect_chapters(node: &JsonValue, out: &mut Vec<Chapter>) {
     match node {
         JsonValue::Object(map) => {
-            if let Some(cm) = map.get("chapterRenderer") {
-                if let Some(ms) = cm.get("timeRangeStartMillis").and_then(JsonValue::as_f64) {
+            if let Some(cm) = map.get("chapterRenderer").or_else(|| map.get("macroMarkersListItemRenderer")) {
+                if let Some(secs) = cm.get("timeRangeStartMillis").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))).map(|ms| ms / 1000.0).or_else(|| cm.get("timeDescription").and_then(JsonValue::yt_text).and_then(|s| parse_timestamp_secs(s.trim()))) {
                     let title = cm.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
                     if !title.is_empty() {
-                        out.push(Chapter { title, start_secs: ms / 1000.0, thumbnail_url: None });
+                        let thumbnail_url = cm.path(&["thumbnail", "thumbnails"]).and_then(JsonValue::as_array).and_then(|arr| arr.first()).and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(str::to_string); out.push(Chapter { title, start_secs: secs, thumbnail_url });
                     }
                 }
                 return;
