@@ -195,6 +195,7 @@ fn main() {
     let mut loop_mode = LoopMode::Off;
     let mut active_caption_idx: Option<usize> = None;
     let mut active_audio_idx: usize = 0;
+    let mut audio_quality_idx: usize = 0;
     let mut comments: Vec<CommentItem> = Vec::new();
     let mut live_chat: Vec<LiveChatMessage> = Vec::new();
     let mut live_chat_token: Option<String> = None;
@@ -888,20 +889,57 @@ fn main() {
                 if active_panel != PlayerPanel::None {
                     let max_rows = panel_row_count(active_panel, active_watch.as_ref(), comments.len());
                     match key {
-                        RemoteKey::Back => { active_panel = PlayerPanel::None; }
+                        RemoteKey::Back => {
+                            if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Captions | PlayerPanel::AudioQuality | PlayerPanel::AudioTrack | PlayerPanel::Speed | PlayerPanel::Loop) {
+                                active_panel = PlayerPanel::Settings;
+                                panel_idx = 0;
+                            } else {
+                                active_panel = PlayerPanel::None;
+                            }
+                        }
                         RemoteKey::Up if panel_idx > 0 => { panel_idx -= 1; }
                         RemoteKey::Down if panel_idx + 1 < max_rows => { panel_idx += 1; }
                         RemoteKey::Select => {
-                            apply_panel_selection(
-                                active_panel, panel_idx, &mut cfg, &cfg_path,
+                            if active_panel == PlayerPanel::Settings {
+                                match panel_idx {
+                                    0 => {
+                                        active_panel = PlayerPanel::Quality;
+                                        panel_idx = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0);
+                                    }
+                                    1 => {
+                                        active_panel = PlayerPanel::Captions;
+                                        panel_idx = if subtitles_enabled { active_caption_idx.map(|i| i + 1).unwrap_or(0) } else { 0 };
+                                    }
+                                    2 => {
+                                        active_panel = PlayerPanel::AudioQuality;
+                                        panel_idx = audio_quality_idx;
+                                    }
+                                    3 => {
+                                        active_panel = PlayerPanel::AudioTrack;
+                                        panel_idx = active_audio_idx;
+                                    }
+                                    4 => {
+                                        active_panel = PlayerPanel::Speed;
+                                        panel_idx = SPEEDS.iter().position(|&s| (s - player.speed).abs() < 0.01).unwrap_or(0);
+                                    }
+                                    5 => {
+                                        active_panel = PlayerPanel::Loop;
+                                        panel_idx = if matches!(loop_mode, LoopMode::Off) { 0 } else { 1 };
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                apply_panel_selection(
+                                &mut active_panel, panel_idx, &mut cfg, &cfg_path,
                                 active_watch.as_ref(), &mut player, &http, &msg_tx,
                                 &active_video_id, &mut subtitles_enabled,
-                                &mut active_caption_idx, &mut active_audio_idx, &mut sb_toast,
+                                &mut active_caption_idx, &mut active_audio_idx, &mut audio_quality_idx, &mut loop_mode, &mut sb_toast,
                             );
                             let keep_open = active_panel == PlayerPanel::Captions
                                 && panel_idx > active_watch.as_ref().map(|w| w.captions.len().min(6)).unwrap_or(0);
-                            if !keep_open && matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::Chapters) {
+                            if !keep_open && matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::AudioQuality | PlayerPanel::Loop | PlayerPanel::Chapters) {
                                 active_panel = PlayerPanel::None;
+                            }
                             }
                         }
                         _ => {}
@@ -1104,7 +1142,34 @@ fn main() {
                                 active_panel = if is_live { PlayerPanel::LiveChat } else { PlayerPanel::Comments };
                                 panel_idx = 0;
                             }
-                            8 => { active_panel = PlayerPanel::Captions; panel_idx = active_caption_idx.map(|i| i + 1).unwrap_or(0); }
+                            8 => {
+                                subtitles_enabled = !subtitles_enabled;
+                                if subtitles_enabled {
+                                    if let Some(ref info) = active_watch {
+                                        if info.captions.is_empty() {
+                                            subtitles_enabled = false;
+                                            sb_toast = Some(("Субтитры недоступны".into(), Instant::now()));
+                                        } else {
+                                            if active_caption_idx.is_none() {
+                                                let ci = info.captions.iter().position(|c| c.language_code.starts_with("ru"))
+                                                    .or_else(|| info.captions.iter().position(|c| c.language_code.starts_with("en")))
+                                                    .unwrap_or(0);
+                                                active_caption_idx = Some(ci);
+                                            }
+                                            if subtitles_data.is_none() {
+                                                if let Some(ci) = active_caption_idx {
+                                                    if let Some(track) = info.captions.get(ci) {
+                                                        spawn_fetch_subtitles(&http, track, &track.language_code, &active_video_id, &msg_tx);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        subtitles_enabled = false;
+                                        sb_toast = Some(("Субтитры недоступны".into(), Instant::now()));
+                                    }
+                                }
+                            }
                             9 => {
                                 if let Some(item) = active_video_item.clone() {
                                     let added = store.toggle_watch_later(item.clone());
@@ -1116,7 +1181,7 @@ fn main() {
                                     sb_toast = Some((if added { "Добавлено в «Смотреть позже»" } else { "Удалено из «Смотреть позже»" }.into(), Instant::now()));
                                 }
                             }
-                            10 => { active_panel = PlayerPanel::Quality; panel_idx = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0); }
+                            10 => { active_panel = PlayerPanel::Settings; panel_idx = 0; }
                             _ => {}
                      
                             }
@@ -1267,6 +1332,18 @@ fn main() {
                         continue;
                     }
                     FocusZone::SettingsList { index } => {
+                        if nav.settings_tab == 1 {
+                            match index {
+                                0 => cfg.anim_ui = !cfg.anim_ui,
+                                1 => cfg.anim_player_osd = !cfg.anim_player_osd,
+                                2 => cfg.anim_subtitles = !cfg.anim_subtitles,
+                                3 => cfg.anim_panels = !cfg.anim_panels,
+                                4 => cfg.anim_focus = !cfg.anim_focus,
+                                _ => {}
+                            }
+                            let _ = cfg.save(&cfg_path);
+                            continue;
+                        }
                         match index {
                             0 => {
                                 nav.push_screen(ActiveScreen::AccountPicker);
@@ -1537,6 +1614,8 @@ fn main() {
             active_caption_idx,
             active_quality_height: cfg.max_video_height,
             active_audio_idx,
+            subtitles_enabled,
+            audio_quality_idx,
             comments: &comments,
             live_chat: &live_chat,
             show_up_next,
@@ -1568,7 +1647,7 @@ fn main() {
             }
             h
         };
-        ui_anim.notify_subtitle_hash(sub_hash);
+        if cfg.anim_ui && cfg.anim_subtitles { ui_anim.notify_subtitle_hash(sub_hash); } else { ui_anim.sub_slide_y = 0.0; }
         let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
         last_animating = animating;
         let splash_active = nav.screen == ActiveScreen::Splash;
@@ -1602,7 +1681,7 @@ fn main() {
         last_rendered_pstate = pstate;
         last_rendered_toast = has_toast;
         last_rendered_prompt = has_prompt;
-        ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, has_panel);
+        ui_anim.step_with_config(frame_dt, &nav, watch_show_osd, show_up_next, has_panel, &cfg);
         let extra = FrameExtra {
             feed_loading,
             feed_error: feed_error.as_deref(),
