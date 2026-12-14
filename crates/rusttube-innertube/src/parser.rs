@@ -51,7 +51,7 @@ pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
             }
         }
     }
-    let continuation_token = find_section_continuation(root).or_else(|| find_continuation_token(root);)
+    let continuation_token = find_section_continuation(root).or_else(|| find_continuation_token(root););
     FeedPage { chips, shelves, continuation_token }
 }
 
