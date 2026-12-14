@@ -1,5 +1,6 @@
 //! Modular YouTube TV side panels, Up-Next shelf, Autoplay countdown,
 //! Channel Page, Playlist/Mix Viewer, and Shorts Vertical Player UI.
+use crate::font_atlas::measure_text;
 
 use crate::icon_atlas::IconKind;
 use crate::navigation::{FocusZone, NavigationState};
@@ -31,18 +32,18 @@ impl PlayerPanel {
     pub fn title_ru(self) -> &'static str {
         match self {
             PlayerPanel::None => "",
-            PlayerPanel::Quality => "Качество видео",
-            PlayerPanel::Speed => "Скорость воспроизведения",
-            PlayerPanel::Captions => "Субтитры",
-            PlayerPanel::AudioTrack => "Аудиодорожка",
+            PlayerPanel::Quality => "← Качество",
+            PlayerPanel::Speed => "← Скорость воспроизведения",
+            PlayerPanel::Captions => "← Субтитры",
+            PlayerPanel::AudioTrack => "← Звуковая дорожка",
             PlayerPanel::Chapters => "Эпизоды (главы)",
             PlayerPanel::Comments => "Комментарии",
             PlayerPanel::LiveChat => "Чат трансляции",
             PlayerPanel::Description => "Описание и статистика",
             PlayerPanel::SponsorBlock => "SponsorBlock — категории",
             PlayerPanel::Settings => "Настройки",
-            PlayerPanel::AudioQuality => "Аудио",
-            PlayerPanel::Loop => "Повтор",
+            PlayerPanel::AudioQuality => "← Аудио",
+            PlayerPanel::Loop => "← Повтор",
         }
     }
 }
@@ -91,7 +92,7 @@ pub fn draw_player_panel(
     }
     let px = 1320.0;
     let pw = 600.0;
-    dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x0F, 0x0F, 0x0F, 0xEC], None);
+    dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x18, 0x18, 0x18, 0xF5], None);
     dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, DIVIDER, None);
     dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, pd.panel.title_ru());
     dl.text(px + 36.0, 92.0, 18.0, TEXT_SECONDARY, false, "Вверх/Вниз выбор • OK применить • Назад закрыть");
@@ -263,16 +264,27 @@ pub fn draw_player_panel(
             } else {
                 "Повтор видео"
             };
-            let rows = [
-                format!("Качество: {}", qual_val),
-                format!("Субтитры: {}", cap_val),
-                format!("Аудио: {}", aq_val),
-                format!("Звуковая дорожка: {}", audio_track_val),
-                format!("Скорость воспроизведения: {}", speed_val),
-                format!("Повтор: {}", loop_val),
+            let rows: [(&str, String); 6] = [
+                ("Качество", qual_val),
+                ("Субтитры", cap_val),
+                ("Аудио", aq_val.to_string()),
+                ("Звуковая дорожка", audio_track_val.to_string()),
+                ("Скорость воспроизведения", speed_val),
+                ("Повтор", loop_val.to_string()),
             ];
-            for (i, label) in rows.iter().enumerate() {
-                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, label, false, pd.selected_idx == i);
+            for (i, (title, val)) in rows.iter().enumerate() {
+                let x = px + 28.0;
+                let y = start_y + i as f32 * row_h;
+                let w = pw - 56.0;
+                let focused = pd.selected_idx == i;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg_title = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let fg_val = if focused { [0x0F, 0x0F, 0x0F, 0xFF] } else { [0xAA, 0xAA, 0xAA, 0xFF] };
+                dl.rounded_rect(x, y, w, 58.0, 12.0, bg, None);
+                dl.text(x + 24.0, y + 17.0, 22.0, fg_title, true, *title);
+                let val_str = format!("{} ›", val);
+                let vw = measure_text(&val_str, 20.0, false);
+                dl.text(x + w - 24.0 - vw, y + 18.0, 20.0, fg_val, false, &val_str);
             }
         }
         PlayerPanel::AudioQuality => {
