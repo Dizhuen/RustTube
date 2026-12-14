@@ -84,6 +84,7 @@ pub trait MediaBackend: Send {
         self.open_playback(info, max_height)
     }
     fn set_video_area(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) -> Result<()> { Ok(()) }
+    fn set_stream_user_agent(&mut self, _ua: &str) {}
     fn play(&mut self) -> Result<()>;
     fn pause(&mut self) -> Result<()>;
     fn seek_secs(&mut self, position_secs: f64) -> Result<()>;
@@ -144,6 +145,7 @@ impl PlayerController {
     }
     pub fn open_playback_with_audio(&mut self, info: PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
         self.speed = 1.0;
+        self.backend.set_stream_user_agent(&info.stream_user_agent);
         let res = self.backend.open_playback_with_audio(&info, max_height, audio_idx);
         self.current = Some(info);
         res
