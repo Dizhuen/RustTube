@@ -29,6 +29,11 @@ jobs:
           cargo run --release --bin rusttube -- --self-test
           cargo run --release --bin rusttube -- --render-screens artifacts_check/screens
           python3 scripts/verify_ui_parity.py artifacts_check/screens
+      - name: Upload 1080p UI mockups
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusttube-ui-mockups
+          path: artifacts_check/screens/*.png
 
   build-webos-ipk:
     needs: test
