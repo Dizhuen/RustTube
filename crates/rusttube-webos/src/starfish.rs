@@ -962,9 +962,11 @@ fn run_mp4_loop(
     let width = if avc.width > 0 { avc.width } else { vstream.width.max(1280) };
     let height = if avc.height > 0 { avc.height } else { vstream.height.max(720) };
     let fps = vstream.fps.clamp(24, 60);
-
+    let initial_seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
+    let start_secs = if initial_seek_ms > 0 { initial_seek_ms as f64 / 1000.0 } else { 0.0 };
+    shared.position_ms.store((start_secs * 1000.0) as u64, Ordering::Relaxed);
     let mut session = if let Some(sf_ffi) = sf {
-        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, 0.0, aac.sample_rate, aac.channels, shared.get_area()) {
+        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, start_secs, aac.sample_rate, aac.channels, shared.get_area()) {
             Ok(s) => Some(s),
             Err(e) => { shared.set_error(format!("Starfish HW: {}", e)); return; }
         }
@@ -981,7 +983,11 @@ fn run_mp4_loop(
     let a_seek_idx = Arc::new(AtomicI64::new(-1));
 
     let interleaved_progressive = !v_init.is_fragmented && !v_track.samples.is_empty();
-
+    if start_secs > 0.0 {
+     if v_init.is_fragmented { let idx = v_init.segments.iter().rposition(|s| s.start_secs <= start_secs).unwrap_or(0); v_seek_idx.store(idx as i64, Ordering::Release); } else if interleaved_progressive { let idx = v_track.samples.iter().rposition(|s| s.is_keyframe && s.pts_secs <= start_secs).unwrap_or(0); v_seek_idx.store(idx as i64, Ordering::Release); }
+        if let Some(ref ai) = a_init_opt { if ai.is_fragmented { let idx = ai.segments.iter().rposition(|s| s.start_secs <= start_secs).unwrap_or(0); a_seek_idx.store(idx as i64, Ordering::Release); } }
+    }
+    
     let v_rx = if v_init.is_fragmented && !v_init.segments.is_empty() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<PrefetchMsg>(6);
         let http_v = http.clone();
@@ -1166,7 +1172,7 @@ fn run_mp4_loop(
     };
 
     let mut cur_seek_gen = 0u64;
-    let mut clock_secs = 0.0f64;
+    let mut clock_secs = start_secs;
     let mut last_tick = Instant::now();
     let mut last_play_try = Instant::now() - Duration::from_secs(1);
     let mut last_frame_progress = Instant::now();
@@ -1177,7 +1183,7 @@ fn run_mp4_loop(
     shared.set_state(PlaybackState::Buffering);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
-        let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
+        let seek_ms = if match session { Some(ref s) => s.status.loaded.load(Ordering::Acquire) != 0, None => true } { shared.seek_target_ms.swap(-1, Ordering::Relaxed) } else { -1 };
         if seek_ms >= 0 {
             let target_s = seek_ms as f64 / 1000.0;
             v_queue.clear();
