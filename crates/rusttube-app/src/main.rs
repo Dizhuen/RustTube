@@ -329,7 +329,7 @@ fn main() {
                 AsyncMsg::PlaybackReady(vid, res) => {
                     if vid == active_video_id {
                         match res {
-                            Ok(info) => {
+                            Ok(mut info) => {
                                 if !info.related_videos.is_empty() {
                                     enqueue_video_items(&info.related_videos, &mut queued_thumbs, &http, &thumb_tx);
                                     if watch_queue.is_empty() {
@@ -371,6 +371,7 @@ fn main() {
                                 if resume_pos > 5.0 && resume_pos + 15.0 < info.length_secs {
                                     let _ = player.seek_absolute(resume_pos);
                                 }
+                                if let Some(ref card) = active_video_item { if (info.title.is_empty() || info.title == vid) && !card.title.is_empty() { info.title = card.title.clone(); } if info.channel_name.is_empty() && !card.channel_name.is_empty() { info.channel_name = card.channel_name.clone(); } }
                                 active_watch = Some(info);
                                 autoplay_started = None;
                                 osd_force_hidden = false;
