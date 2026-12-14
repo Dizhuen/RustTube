@@ -229,6 +229,7 @@ pub(crate) fn start_video_watch(
         related_videos: vec![],
         mix_playlist_id: item.playlist_id.clone(),
         comments_continuation: None,
+          stream_user_agent: String::new(),
     });
     if push_watch_screen && nav.screen != ActiveScreen::Watch {
         nav.push_screen(ActiveScreen::Watch);
