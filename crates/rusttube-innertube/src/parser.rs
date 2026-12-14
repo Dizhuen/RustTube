@@ -399,6 +399,7 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         stream_user_agent: String::new(),
         playback_url,
         watchtime_url,
+        tracking_cpn: String::new(),
     })
 }
 
