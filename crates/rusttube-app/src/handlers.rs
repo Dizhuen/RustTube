@@ -56,6 +56,31 @@ pub(crate) fn apply_watched_progress(store: &UserStore, feed: &mut FeedPage) {
     }
 }
 
+#[allow(dead_code)]
+pub(crate) fn apply_local_watch_progress(feed: &mut FeedPage, store: &UserStore) {
+    for shelf in &mut feed.shelves {
+        for item in &mut shelf.items {
+            if item.watched_progress <= 0.0 {
+                let pos = store.resume_position(&item.video_id);
+                let duration = item
+                    .duration_secs
+                    .or_else(|| {
+                        store
+                            .history
+                            .iter()
+                            .find(|h| h.video.video_id == item.video_id)
+                            .and_then(|h| h.video.duration_secs)
+                    })
+                    .map(|d| d as f64)
+                    .unwrap_or(0.0);
+                if pos > 5.0 && duration > 0.0 {
+                    item.watched_progress = (pos / duration).clamp(0.02, 1.0) as f32;
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, comments_len: usize) -> usize {
     match panel {
         PlayerPanel::Quality => QUALITIES.len(),
@@ -168,6 +193,43 @@ pub(crate) fn apply_panel_selection(
         PlayerPanel::Settings => {}
         PlayerPanel::AudioQuality => {
             *audio_quality_idx = idx.min(2);
+            if let Some(pb) = info {
+                if !pb.audio_streams.is_empty() {
+                    let chosen = if *audio_quality_idx == 2 {
+                        pb.audio_streams
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, a)| a.bitrate)
+                            .map(|(i, _)| i)
+                    } else {
+                        pb.audio_streams
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, a)| a.bitrate)
+                            .map(|(i, _)| i)
+                    };
+                    if let Some(target_idx) = chosen {
+                        if target_idx != *active_audio_idx {
+                            *active_audio_idx = target_idx;
+                            let pos = player.position_secs();
+                            let _ = player.open_playback_with_audio(
+                                pb.clone(),
+                                cfg.max_video_height,
+                                Some(*active_audio_idx),
+                            );
+                            if pos > 1.0 {
+                                let _ = player.seek_absolute(pos);
+                            }
+                        }
+                    }
+                }
+            }
+            let mode_label = match *audio_quality_idx {
+                0 => "Авто",
+                1 => "Высокое",
+                _ => "Стандартное",
+            };
+            *toast = Some((format!("Качество звука: {}", mode_label), Instant::now()));
             *active_panel = PlayerPanel::Settings;
         }
         PlayerPanel::Loop => {
@@ -229,7 +291,9 @@ pub(crate) fn start_video_watch(
         related_videos: vec![],
         mix_playlist_id: item.playlist_id.clone(),
         comments_continuation: None,
-          stream_user_agent: String::new(),
+        stream_user_agent: String::new(),
+        playback_url: None,
+        watchtime_url: None,
     });
     if push_watch_screen && nav.screen != ActiveScreen::Watch {
         nav.push_screen(ActiveScreen::Watch);
