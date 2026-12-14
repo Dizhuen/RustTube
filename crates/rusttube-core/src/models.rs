@@ -222,6 +222,7 @@ pub struct PlaybackInfo {
     pub stream_user_agent: String,
     pub playback_url: Option<String>,
     pub watchtime_url: Option<String>,
+    pub tracking_cpn: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
