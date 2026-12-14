@@ -330,9 +330,9 @@ fn main() {
                                         target_shelf.items.push(item);
                             }
                         }
-                        apply_local_watch_progress(&mut feed, &store);
                     }
                         }
+                        apply_local_watch_progress(&mut feed, &store);
                     }
                 }
                 AsyncMsg::PlaybackReady(vid, res) => {
