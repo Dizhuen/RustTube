@@ -162,6 +162,11 @@ pub struct AppConfig {
     pub texture_cache_mb: usize,
     pub sponsorblock: SponsorBlockConfig,
     pub subtitles: SubtitleConfig,
+    pub anim_ui: bool,
+    pub anim_player_osd: bool,
+    pub anim_subtitles: bool,
+    pub anim_panels: bool,
+    pub anim_focus: bool,
 }
 
 impl Default for AppConfig {
@@ -175,6 +180,11 @@ impl Default for AppConfig {
             texture_cache_mb: 48,
             sponsorblock: SponsorBlockConfig::default(),
             subtitles: SubtitleConfig::default(),
+            anim_ui: true,
+            anim_player_osd: true,
+            anim_subtitles: true,
+            anim_panels: true,
+            anim_focus: true,
         }
     }
 }
@@ -257,6 +267,21 @@ impl AppConfig {
                 if let Some(es) = v.get("subtitles_edge_style").and_then(JsonValue::as_u64) {
                     cfg.subtitles.edge_style = (es as u8) % 3;
                 }
+                if let Some(b) = v.get("anim_ui").and_then(JsonValue::as_bool) {
+                    cfg.anim_ui = b;
+                }
+                if let Some(b) = v.get("anim_player_osd").and_then(JsonValue::as_bool) {
+                    cfg.anim_player_osd = b;
+                }
+                if let Some(b) = v.get("anim_subtitles").and_then(JsonValue::as_bool) {
+                    cfg.anim_subtitles = b;
+                }
+                if let Some(b) = v.get("anim_panels").and_then(JsonValue::as_bool) {
+                    cfg.anim_panels = b;
+                }
+                if let Some(b) = v.get("anim_focus").and_then(JsonValue::as_bool) {
+                    cfg.anim_focus = b;
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -291,6 +316,11 @@ impl AppConfig {
             ("subtitles_text_opacity", JsonValue::Number(self.subtitles.text_opacity as f64)),
             ("subtitles_bg_color", JsonValue::Number(self.subtitles.bg_color as f64)),
             ("subtitles_edge_style", JsonValue::Number(self.subtitles.edge_style as f64)),
+            ("anim_ui", JsonValue::Bool(self.anim_ui)),
+            ("anim_player_osd", JsonValue::Bool(self.anim_player_osd)),
+            ("anim_subtitles", JsonValue::Bool(self.anim_subtitles)),
+            ("anim_panels", JsonValue::Bool(self.anim_panels)),
+            ("anim_focus", JsonValue::Bool(self.anim_focus)),
         ]);
         fs::write(path, root.to_json_string())
     }
