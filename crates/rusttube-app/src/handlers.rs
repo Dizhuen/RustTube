@@ -441,7 +441,7 @@ pub(crate) fn enqueue_video_items(
     if to_fetch.is_empty() {
         return;
     }
-    let workers = to_fetch.len().min(4);
+    let workers = to_fetch.len().min(2);
     let shared_q = Arc::new(std::sync::Mutex::new(to_fetch));
     for _ in 0..workers {
         let q = shared_q.clone();
