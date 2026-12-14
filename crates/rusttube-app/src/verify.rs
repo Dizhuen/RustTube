@@ -252,7 +252,130 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     build_frame(&mut dl, &nav_set, cfg, &feed, "", None, &extra);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("06_settings.png")).unwrap();
 
-    println!("Rendered 7 verification screens to {}", out_dir.display());
+    // 8. Account Picker with Device Code QR modal
+    let dc = DeviceCodePrompt {
+        device_code: "dev_code".into(),
+        user_code: "ABCD-EFGH".into(),
+        verification_url: "https://www.google.com/device".into(),
+        expires_in_secs: 1800,
+        interval_secs: 5,
+    };
+    let extra_qr = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        device_code: Some(&dc),
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        ..FrameExtra::default()
+    };
+    build_frame(&mut dl, &nav_acc, cfg, &feed, "", None, &extra_qr);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("07_device_code_qr.png")).unwrap();
+
+    // 9. Watch screen with Settings panel open
+    let panel_settings = PanelData {
+        panel: PlayerPanel::Settings,
+        selected_idx: 0,
+        speed: 1.0,
+        loop_mode: LoopMode::Off,
+        active_caption_idx: Some(0),
+        active_quality_height: 1080,
+        active_audio_idx: 0,
+        subtitles_enabled: true,
+        audio_quality_idx: 0,
+        comments: &[],
+        live_chat: &[],
+        show_up_next: false,
+        up_next_idx: 0,
+        autoplay_countdown: None,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        buffered_secs: 690.0,
+        is_liked: false,
+        is_watch_later: false,
+        is_subscribed: false,
+    };
+    let extra_panel = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        panel_data: Some(panel_settings),
+        ..FrameExtra::default()
+    };
+    build_frame(&mut dl, &nav_w, cfg, &feed, "", Some(&watch), &extra_panel);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("08_watch_settings_panel.png")).unwrap();
+
+    // 10. Settings screen — Animations tab
+    let mut nav_set_anim = NavigationState::default();
+    nav_set_anim.active_section = NavSection::Settings;
+    nav_set_anim.screen = ActiveScreen::Browse(NavSection::Settings);
+    nav_set_anim.settings_tab = 1;
+    nav_set_anim.focus = FocusZone::SettingsList { index: 0 };
+    build_frame(&mut dl, &nav_set_anim, cfg, &feed, "", None, &extra);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("09_settings_animations.png")).unwrap();
+
+    // 11. Channel screen
+    let mut nav_ch = NavigationState::default();
+    nav_ch.push_screen(ActiveScreen::Channel);
+    let sample_channel = ChannelPage {
+        channel_id: "UC_cosmos_prosto".into(),
+        title: "Космос Просто".into(),
+        handle: Some("@cosmosprosto".into()),
+        subscriber_count: Some("1,24 млн подписчиков".into()),
+        description: "Популярная астрономия и астрофизика понятным языком.".into(),
+        avatar_url: None,
+        banner_url: None,
+        is_subscribed: true,
+        shelves: feed.shelves.clone(),
+        tabs: vec![
+            ("Главная".into(), "home".into()),
+            ("Видео".into(), "videos".into()),
+            ("Плейлисты".into(), "playlists".into()),
+        ],
+    };
+    let extra_ch = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        channel: Some(&sample_channel),
+        channel_tab: 0,
+        is_channel_subscribed: true,
+        ..FrameExtra::default()
+    };
+    build_frame(&mut dl, &nav_ch, cfg, &feed, "", None, &extra_ch);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("10_channel.png")).unwrap();
+
+    // 12. Shorts player screen
+    let mut nav_sh = NavigationState::default();
+    nav_sh.push_screen(ActiveScreen::ShortsPlayer);
+    let sample_shorts = vec![VideoItem {
+        video_id: "short1".into(),
+        title: "Почему звёзды мерцают, а планеты — нет? #космос #shorts".into(),
+        channel_name: "Космос Просто".into(),
+        channel_id: Some("UC_cosmos_prosto".into()),
+        channel_avatar_url: None,
+        thumbnail_url: String::new(),
+        duration_text: Some("0:58".into()),
+        duration_secs: Some(58),
+        views_text: Some("420 тыс. просмотров".into()),
+        published_text: Some("1 день назад".into()),
+        is_live: false,
+        is_short: true,
+        is_mix: false,
+        playlist_id: None,
+        watched_progress: 0.0,
+        badges: vec![],
+    }];
+    let extra_sh = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        shorts_items: &sample_shorts,
+        shorts_idx: 0,
+        shorts_liked: true,
+        ..FrameExtra::default()
+    };
+    build_frame(&mut dl, &nav_sh, cfg, &feed, "", None, &extra_sh);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("11_shorts.png")).unwrap();
+
+    println!("Rendered 12 verification screens to {}", out_dir.display());
 }
 
 pub(crate) fn run_self_test(cfg: &AppConfig) {
