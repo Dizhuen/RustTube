@@ -77,6 +77,39 @@ im = Image.open(os.path.join(DIR, "06_settings.png"))
 set_focus = count_color(im, (156, 256, 1236, 344), (241, 241, 241), tol=10)
 check("Settings focused row highlight", set_focus > 60000, f"row_px={set_focus}")
 
+# 8. Device Code QR modal parity
+im = Image.open(os.path.join(DIR, "07_device_code_qr.png"))
+qr_white = count_color(im, (1060, 325, 1450, 715), (255, 255, 255), tol=15)
+qr_dark = count_color(im, (1080, 345, 1430, 695), (15, 15, 15), tol=25)
+check("QR modal white background box", qr_white > 50000, f"white_px={qr_white}")
+check("QR modal dark QR modules", qr_dark > 20000, f"dark_px={qr_dark}")
+
+# 9. Watch Settings panel parity
+im = Image.open(os.path.join(DIR, "08_watch_settings_panel.png"))
+panel_dark = count_color(im, (1322, 10, 1918, 1070), (24, 24, 24), tol=15)
+panel_focus = count_color(im, (1348, 148, 1892, 560), (241, 241, 241), tol=12)
+check("Watch Settings right dark panel", panel_dark > 200000, f"panel_px={panel_dark}")
+check("Watch Settings focused row highlight", panel_focus > 15000, f"focus_px={panel_focus}")
+
+# 10. Settings Animations tab parity
+im = Image.open(os.path.join(DIR, "09_settings_animations.png"))
+anim_tab = count_color(im, (370, 110, 575, 160), (241, 241, 241), tol=12)
+anim_toggles = count_color(im, (1140, 200, 1212, 680), (241, 241, 241), tol=20)
+check("Settings Animations active tab", anim_tab > 4000, f"tab_px={anim_tab}")
+check("Settings Animations toggle switches", anim_toggles > 1500, f"toggle_px={anim_toggles}")
+
+# 11. Channel screen parity
+im = Image.open(os.path.join(DIR, "10_channel.png"))
+chan_header = count_color(im, (0, 0, 1920, 120), (36, 36, 36), tol=15)
+chan_shelves = count_color(im, (144, 326, 1850, 1050), (255, 255, 255), tol=25)
+check("Channel top banner header", chan_header > 50000, f"header_px={chan_header}")
+check("Channel shelves content", chan_shelves > 3000, f"content_px={chan_shelves}")
+
+# 12. Shorts player parity
+im = Image.open(os.path.join(DIR, "11_shorts.png"))
+shorts_actions = count_color(im, (1740, 440, 1850, 830), (33, 33, 33), tol=18)
+check("Shorts right action buttons column", shorts_actions > 8000, f"actions_px={shorts_actions}")
+
 failed = [c for c in checks if c[0] == "FAIL"]
 print(f"\nVisual Parity Audit: {len(checks) - len(failed)}/{len(checks)} PASSED")
 sys.exit(1 if failed else 0)
