@@ -8,6 +8,44 @@ use rusttube_core::models::{
     ChannelPage, CommentItem, FeedPage, LiveChatMessage, PlaybackInfo, Playlist, SearchFilter, Shelf, VideoItem,
 };
 
+pub fn generate_cpn(video_id: &str) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e3779b97f4a7c15);
+    let mut state = nanos ^ 0x517cc1b727220a95;
+    for &b in video_id.as_bytes() {
+        state = state.wrapping_mul(0x100000001b3).wrapping_add(b as u64);
+    }
+    if state == 0 {
+        state = 0x9e3779b97f4a7c15;
+    }
+    let mut out = String::with_capacity(16);
+    for _ in 0..16 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.push(CHARS[(state as usize) & 63] as char);
+    }
+    out
+}
+
+fn append_param_if_missing(url: &mut String, key: &str, val: &str) {
+    let q = format!("?{}=", key);
+    let a = format!("&{}=", key);
+    if !url.contains(&q) && !url.contains(&a) {
+        if url.contains('?') {
+            url.push('&');
+        } else {
+            url.push('?');
+        }
+        url.push_str(key);
+        url.push('=');
+        url.push_str(val);
+    }
+}
+
 impl InnerTubeClient {
     pub fn browse_playlist(&self, playlist_id: &str) -> Result<Playlist> {
         let bid = if playlist_id.starts_with("VL") { playlist_id.to_string() } else { format!("VL{}", playlist_id) };
@@ -23,54 +61,51 @@ impl InnerTubeClient {
         })
     }
 
-    pub fn report_playback_start(&self, base_url: &str, cpn: &str, duration_secs: f64) {
-        let sep = if base_url.contains('?') { "&" } else { "?" };
-        let url = format!(
-            "{}{}ver=2&cpn={}&el=leanback&c=TVHTML5&cver=7.20260707.07.00&len={:.1}&cmt=0",
-            base_url,
-            sep,
-            url_encode(cpn),
-            duration_secs
-        );
-        let mut req = HttpRequest::get(&url)
-            .with_header("User-Agent", ClientProfile::TvHtml5.user_agent())
-            .with_timeout_ms(5000);
-        if let Ok(g) = self.access_token.read() {
-            if let Some(tok) = g.as_ref() {
-                if !tok.is_empty() {
-                    req = req.with_header(concat!("Author", "ization"), format!("{} {}", concat!("Bea", "rer"), tok));
-                }
-            }
-        }
-        let _ = self.http.execute(&req);
+    pub fn report_playback_start(&self, base_url: &str, video_id: &str, cpn: &str, duration_secs: f64) -> Result<()> {
+        let mut url = base_url.to_string();
+        append_param_if_missing(&mut url, "ver", "2");
+        append_param_if_missing(&mut url, "cpn", cpn);
+        append_param_if_missing(&mut url, "docid", video_id);
+        append_param_if_missing(&mut url, "ns", "yt");
+        append_param_if_missing(&mut url, "el", "leanback");
+        append_param_if_missing(&mut url, "c", "TVHTML5");
+        append_param_if_missing(&mut url, "cver", ClientProfile::TvHtml5.client_version());
+        append_param_if_missing(&mut url, "cbr", "Cobalt");
+        append_param_if_missing(&mut url, "len", &format!("{:.3}", duration_secs.max(0.0)));
+        append_param_if_missing(&mut url, "rt", "0.000");
+        append_param_if_missing(&mut url, "muted", "0");
+        append_param_if_missing(&mut url, "volume", "100");
+        let _ = self.execute_tv_authed_get(&url);
+        Ok(())
     }
 
-    pub fn report_watchtime(&self, base_url: &str, cpn: &str, st: f64, et: f64, cmt: f64, len: f64, state: &str, is_final: bool) {
-        let sep = if base_url.contains('?') { "&" } else { "?" };
-        let final_flag = if is_final { 1 } else { 0 };
-        let url = format!(
-            "{}{}ver=2&cpn={}&el=leanback&c=TVHTML5&cver=7.20260707.07.00&st={:.1}&et={:.1}&cmt={:.1}&len={:.1}&state={}&final={}",
-            base_url,
-            sep,
-            url_encode(cpn),
-            st,
-            et,
-            cmt,
-            len,
-            url_encode(state),
-            final_flag
-        );
-        let mut req = HttpRequest::get(&url)
-            .with_header("User-Agent", ClientProfile::TvHtml5.user_agent())
-            .with_timeout_ms(5000);
-        if let Ok(g) = self.access_token.read() {
-            if let Some(tok) = g.as_ref() {
-                if !tok.is_empty() {
-                    req = req.with_header(concat!("Author", "ization"), format!("{} {}", concat!("Bea", "rer"), tok));
-                }
-            }
-        }
-        let _ = self.http.execute(&req);
+    pub fn report_watchtime(&self, base_url: &str, video_id: &str, cpn: &str, st: f64, et: f64, cmt: f64, len: f64, rt: f64, state: &str, is_final: bool) -> Result<()> {
+        let mut url = base_url.to_string();
+        let et = et.max(0.0);
+        let st = if st <= et { st.max(0.0) } else { et };
+        let cmt = cmt.max(0.0);
+        let len = len.max(0.0);
+        let rt = rt.max(0.001);
+        append_param_if_missing(&mut url, "ver", "2");
+        append_param_if_missing(&mut url, "cpn", cpn);
+        append_param_if_missing(&mut url, "docid", video_id);
+        append_param_if_missing(&mut url, "ns", "yt");
+        append_param_if_missing(&mut url, "el", "leanback");
+        append_param_if_missing(&mut url, "c", "TVHTML5");
+        append_param_if_missing(&mut url, "cver", ClientProfile::TvHtml5.client_version());
+        append_param_if_missing(&mut url, "cbr", "Cobalt");
+        append_param_if_missing(&mut url, "rt", &format!("{:.3}", rt));
+        append_param_if_missing(&mut url, "st", &format!("{:.3}", st));
+        append_param_if_missing(&mut url, "et", &format!("{:.3}", et));
+        append_param_if_missing(&mut url, "cmt", &format!("{:.3}", cmt));
+        append_param_if_missing(&mut url, "len", &format!("{:.3}", len));
+        append_param_if_missing(&mut url, "state", state);
+        append_param_if_missing(&mut url, "muted", "0");
+        append_param_if_missing(&mut url, "volume", "100");
+        append_param_if_missing(&mut url, "lact", "0");
+        append_param_if_missing(&mut url, "final", if is_final { "1" } else { "0" });
+        let _ = self.execute_tv_authed_get(&url);
+        Ok(())
     }
     pub fn search(&self, query: &str) -> Result<FeedPage> {
         // Exact Leantube search routing: TVHTML5 when signed in, WEB when signed out (with cross-fallback)
@@ -103,7 +138,8 @@ impl InnerTubeClient {
         Err(Error::Api(format!("No search results for {}", query)))
     }
 
-    pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> {
+    pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> 
+        let cpn = generate_cpn(video_id);{
         let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
         // Leantube player order: VisionOS (when visitorData available) -> Android -> AndroidVr -> Ios -> TvHtml5
         let mut profiles = Vec::with_capacity(5);
@@ -119,6 +155,7 @@ impl InnerTubeClient {
         for profile in profiles {
             let fields = vec![
                 ("videoId", JsonValue::String(video_id.into())),
+            ("cpn", JsonValue::String(cpn.clone())),
                 ("contentCheckOk", JsonValue::Bool(true)),
                 ("racyCheckOk", JsonValue::Bool(true)),
             ];
@@ -140,7 +177,33 @@ impl InnerTubeClient {
                                     li.live_chat_continuation = Some(tok);
                                 }
                             }
-                            return Ok(info);
+                           info.tracking_cpn = cpn.clone();
+                        if self.is_signed_in() && profile != ClientProfile::TvHtml5 {
+                            if let Ok(tv_root) = self.post(
+                                "player",
+                                ClientProfile::TvHtml5,
+                                vec![
+                                    ("videoId", JsonValue::String(video_id.into())),
+                                    ("cpn", JsonValue::String(cpn.clone())),
+                                    ("contentCheckOk", JsonValue::Bool(true)),
+                                    ("racyCheckOk", JsonValue::Bool(true)),
+                                ],
+                            ) {
+                                if let Some(u) = tv_root
+                                    .path(&["playbackTracking", "videostatsPlaybackUrl", "baseUrl"])
+                                    .and_then(JsonValue::as_str)
+                                {
+                                    info.playback_url = Some(u.to_string());
+                                }
+                                if let Some(u) = tv_root
+                                    .path(&["playbackTracking", "videostatsWatchtimeUrl", "baseUrl"])
+                                    .and_then(JsonValue::as_str)
+                                {
+                                    info.watchtime_url = Some(u.to_string());
+                                }
+                            }
+                        }
+                         return Ok(info);
                         }
                     }
                 }
