@@ -201,6 +201,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     let mut nav_w = NavigationState::default();
     nav_w.push_screen(ActiveScreen::Watch);
     let info = PlaybackInfo {
+        stream_user_agent: String::new(),
         video_id: "vid1".into(),
         title: "Как устроен космос: путешествие к краю Вселенной в 4K".into(),
         channel_name: "Космос Просто".into(),
