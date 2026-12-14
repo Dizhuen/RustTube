@@ -22,6 +22,9 @@ pub enum PlayerPanel {
     LiveChat,
     Description,
     SponsorBlock,
+Settings,
+AudioQuality,
+Loop,
 }
 
 impl PlayerPanel {
@@ -37,6 +40,9 @@ impl PlayerPanel {
             PlayerPanel::LiveChat => "Чат трансляции",
             PlayerPanel::Description => "Описание и статистика",
             PlayerPanel::SponsorBlock => "SponsorBlock — категории",
+            PlayerPanel::Settings => "Настройки",
+            PlayerPanel::AudioQuality => "Аудио",
+            PlayerPanel::Loop => "Повтор",
         }
     }
 }
@@ -59,6 +65,8 @@ pub struct PanelData<'a> {
     pub is_liked: bool,
     pub is_watch_later: bool,
     pub is_subscribed: bool,
+    pub subtitles_enabled: bool,
+    pub audio_quality_idx: usize,
 }
 
 pub const SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -217,6 +225,67 @@ pub fn draw_player_panel(
                 let act = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
                 let label = format!("{}: {}", title, act.label_ru());
                 draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, act != rusttube_core::config::SponsorAction::Off, pd.selected_idx == i);
+            }
+        }
+        PlayerPanel::Settings => {
+            let qual_val = if pd.active_quality_height == 0 {
+                "Авто".to_string()
+            } else {
+                format!("{}p", pd.active_quality_height)
+            };
+            let cap_val = if !pd.subtitles_enabled {
+                "Выкл".to_string()
+            } else if let Some(idx) = pd.active_caption_idx {
+                info.captions
+                    .get(idx)
+                    .map(|t| truncate_str(&t.name, 18))
+                    .unwrap_or_else(|| "Выкл".to_string())
+            } else {
+                "Выкл".to_string()
+            };
+            let aq_val = match pd.audio_quality_idx {
+                1 => "Высокое",
+                2 => "Стандартное",
+                _ => "Авто",
+            };
+            let audio_track_val = info
+                .audio_streams
+                .get(pd.active_audio_idx)
+                .and_then(|a| a.language.as_deref())
+                .unwrap_or("Оригинал");
+            let speed_val = if (pd.speed - 1.0).abs() < 0.01 {
+                "Обычная".to_string()
+            } else {
+                format!("{:.2}x", pd.speed)
+            };
+            let loop_val = if matches!(pd.loop_mode, LoopMode::Off) {
+                "Выкл"
+            } else {
+                "Повтор видео"
+            };
+            let rows = [
+                format!("Качество: {}", qual_val),
+                format!("Субтитры: {}", cap_val),
+                format!("Аудио: {}", aq_val),
+                format!("Звуковая дорожка: {}", audio_track_val),
+                format!("Скорость воспроизведения: {}", speed_val),
+                format!("Повтор: {}", loop_val),
+            ];
+            for (i, label) in rows.iter().enumerate() {
+                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, label, false, pd.selected_idx == i);
+            }
+        }
+        PlayerPanel::AudioQuality => {
+            let opts = ["Авто (рекомендуется)", "Высокое качество", "Стандартное (экономия)"];
+            for (i, label) in opts.iter().enumerate() {
+                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, label, pd.audio_quality_idx == i, pd.selected_idx == i);
+            }
+        }
+        PlayerPanel::Loop => {
+            let off = matches!(pd.loop_mode, LoopMode::Off);
+            let opts = [("Выкл", off), ("Повтор видео", !off)];
+            for (i, &(label, active)) in opts.iter().enumerate() {
+                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, label, active, pd.selected_idx == i);
             }
         }
         PlayerPanel::None => {}
