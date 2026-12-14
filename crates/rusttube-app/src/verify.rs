@@ -220,6 +220,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         comments_continuation: None,
         playback_url: None,
         watchtime_url: None,
+        tracking_cpn: String::new(),
     };
     #[cfg(feature = "sponsorblock")]
     let segs = vec![
