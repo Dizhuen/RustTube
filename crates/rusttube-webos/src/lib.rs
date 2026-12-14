@@ -727,7 +727,7 @@ if sc[3] > 0 {
                     for ch in text.chars() {
                         let g = match find_glyph(ch, *bold) {
                             Some(g) => g,
-                            None ={
+                            None => {
     let fb = match ch {
         '\u{00A0}' | '\u{2009}' | '\u{202F}' => ' ',
         '\u{201C}' | '\u{201D}' | '\u{201E}' => '"',
