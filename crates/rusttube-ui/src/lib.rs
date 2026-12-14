@@ -1577,7 +1577,7 @@ pub mod screens {
                 }
                 let tx = bx + pad_x;
                 let ty = by + pad_y;
-                let max_w = bw - pad_x * 2.0;
+                let max_w = bw - pad_x * 2.0 + fs * 1.5;
                 match cfg.subtitles.edge_style {
                     0 => {
                         dl.text_clipped(tx + 2.5, ty + 2.5, fs, sh_col, false, *line, max_w);
