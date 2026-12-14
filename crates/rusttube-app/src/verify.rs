@@ -293,6 +293,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         buffered_secs: 690.0,
         is_liked: false,
         is_watch_later: false,
+       position_secs: 215.0,
         is_subscribed: false,
     };
     let extra_panel = FrameExtra {
