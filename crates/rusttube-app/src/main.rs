@@ -44,6 +44,7 @@ use verify::*;
 pub(crate) enum AsyncMsg {
     FeedLoaded(NavSection, Result<FeedPage, String>),
     ContinuationLoaded(Result<FeedPage, String>),
+    ShelfContinuationLoaded(usize, Result<FeedPage, String>),
     PlaybackReady(String, Result<PlaybackInfo, String>),
     #[cfg(feature = "sponsorblock")]
     SponsorSegments(String, Vec<SponsorSegment>),
@@ -161,6 +162,7 @@ fn main() {
     let mut feed_loading = true;
     let mut feed_error: Option<String> = None;
     let mut continuation_inflight = false;
+    let mut shelf_continuation_inflight: HashSet<usize> = HashSet::new();
 
     let mut search_query = String::new();
     let mut search_suggestions: Vec<String> = store.search_history.clone();
@@ -221,6 +223,8 @@ fn main() {
     let mut subtitles_data: Option<SubtitleTrackData> = None;
     let mut subtitles_enabled = cfg.subtitles.enabled_by_default;
     let mut last_osd_activity = Instant::now();
+    let mut osd_force_hidden = false;
+    let mut last_progress_save = Instant::now();
     let mut device_code_prompt: Option<DeviceCodePrompt> = None;
     let mut screensaver_disabled = false;
 
@@ -237,6 +241,7 @@ fn main() {
                     }
                     feed_loading = false;
                     continuation_inflight = false;
+                    shelf_continuation_inflight.clear();
                     match res {
                         Ok(mut loaded) => {
                             if sec == NavSection::Library {
@@ -293,6 +298,31 @@ fn main() {
                         }
                     }
                 }
+                AsyncMsg::ShelfContinuationLoaded(shelf_idx, res) => {
+                    shelf_continuation_inflight.remove(&shelf_idx);
+                    if let Ok(mut more) = res {
+                        apply_watched_progress(&store, &mut more);
+                        enqueue_thumbnails(&more, &mut queued_thumbs, &http, &thumb_tx);
+                        if let Some(target_shelf) = feed.shelves.get_mut(shelf_idx) {
+                            target_shelf.continuation_token = more.continuation_token.take();
+                            let mut existing: HashSet<String> = target_shelf
+                                .items
+                                .iter()
+                                .map(|v| v.video_id.clone())
+                                .collect();
+                            for s in more.shelves {
+                                if target_shelf.continuation_token.is_none() && s.continuation_token.is_some() {
+                                    target_shelf.continuation_token = s.continuation_token;
+                                }
+                                for item in s.items {
+                                    if existing.insert(item.video_id.clone()) {
+                                        target_shelf.items.push(item);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 AsyncMsg::PlaybackReady(vid, res) => {
                     if vid == active_video_id {
                         match res {
@@ -335,12 +365,14 @@ fn main() {
                                 active_audio_idx = 0;
                                 let resume_pos = store.resume_position(&vid);
                                 let _ = player.open_playback_with_audio(info.clone(), cfg.max_video_height, None);
-                                if resume_pos > 15.0 && resume_pos + 15.0 < info.length_secs {
+                                if resume_pos > 5.0 && resume_pos + 15.0 < info.length_secs {
                                     let _ = player.seek_absolute(resume_pos);
                                 }
                                 active_watch = Some(info);
                                 autoplay_started = None;
+                                osd_force_hidden = false;
                                 last_osd_activity = Instant::now();
+                                last_progress_save = Instant::now();
                             }
                             Err(e) => {
                                 sb_toast = Some((format!("Ошибка видео: {}", e), Instant::now()));
@@ -538,7 +570,16 @@ fn main() {
                 PlatformEvent::Key(k) => k,
             };
 
-            last_osd_activity = Instant::now();
+            let was_osd_visible = !osd_force_hidden
+                && (active_panel != PlayerPanel::None
+                    || show_up_next
+                    || autoplay_started.is_some()
+                    || player.state() != PlaybackState::Playing
+                    || last_osd_activity.elapsed() < Duration::from_secs(5));
+            if key != RemoteKey::Back {
+                osd_force_hidden = false;
+                last_osd_activity = Instant::now();
+            }
 
             // --- ACCOUNT PICKER («Кто смотрит?») ---
             if nav.screen == ActiveScreen::AccountPicker {
@@ -908,6 +949,26 @@ fn main() {
                         }
                         continue;
                     }
+                    RemoteKey::Up | RemoteKey::Down if !was_osd_visible => {
+                        osd_force_hidden = false;
+                        last_osd_activity = Instant::now();
+                        nav.focus = FocusZone::PlayerControls { button: 3 };
+                        continue;
+                    }
+                    RemoteKey::Left if !was_osd_visible => {
+                        osd_force_hidden = false;
+                        last_osd_activity = Instant::now();
+                        nav.focus = FocusZone::PlayerSeekbar;
+                        let _ = player.seek_relative(-10.0);
+                        continue;
+                    }
+                    RemoteKey::Right if !was_osd_visible => {
+                        osd_force_hidden = false;
+                        last_osd_activity = Instant::now();
+                        nav.focus = FocusZone::PlayerSeekbar;
+                        let _ = player.seek_relative(10.0);
+                        continue;
+                    }
                     RemoteKey::Left if matches!(nav.focus, FocusZone::PlayerSeekbar) => {
                         let _ = player.seek_relative(-10.0);
                         continue;
@@ -951,7 +1012,15 @@ fn main() {
                         }
                         continue;
                     }
+                    RemoteKey::Back if was_osd_visible => {
+                        osd_force_hidden = true;
+                        last_osd_activity = Instant::now()
+                            .checked_sub(Duration::from_secs(10))
+                            .unwrap_or_else(Instant::now);
+                        continue;
+                    }
                     RemoteKey::Back | RemoteKey::Stop => {
+                        osd_force_hidden = false;
                         save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                         let _ = player.stop();
                         active_watch = None;
@@ -1262,12 +1331,28 @@ fn main() {
                 feed.shelves.clear();
                 feed.chips.clear();
                 feed.continuation_token = None;
+                shelf_continuation_inflight.clear();
                 feed_loading = true;
                 feed_error = None;
                 spawn_browse_section(&innertube, nav.active_section, None, &msg_tx);
             }
-            if let FocusZone::ShelfCard { shelf, .. } = nav.focus {
-                if !continuation_inflight && shelf + 1 >= feed.shelves.len() {
+            if let FocusZone::ShelfCard { shelf, card } = nav.focus {
+                if !shelf_continuation_inflight.contains(&shelf) {
+                    if let Some(s) = feed.shelves.get_mut(shelf) {
+                        if card + 4 >= s.items.len() {
+                            if let Some(tok) = s.continuation_token.take() {
+                                shelf_continuation_inflight.insert(shelf);
+                                let it = innertube.clone();
+                                let tx = msg_tx.clone();
+                                std::thread::spawn(move || {
+                                    let res = it.browse_continuation(&tok).map_err(|e| e.to_string());
+                                    let _ = tx.send(AsyncMsg::ShelfContinuationLoaded(shelf, res));
+                                });
+                            }
+                        }
+                    }
+                }
+                if !continuation_inflight && shelf + 2 >= feed.shelves.len() {
                     if let Some(tok) = feed.continuation_token.take() {
                         continuation_inflight = true;
                         let it = innertube.clone();
@@ -1328,6 +1413,14 @@ fn main() {
         // End-of-video Loop, Shorts auto-loop & Autoplay Next countdown
         let pos_secs = player.position_secs();
         let pstate = player.state();
+        if nav.screen == ActiveScreen::Watch
+            && pstate == PlaybackState::Playing
+            && pos_secs > 5.0
+            && last_progress_save.elapsed() >= Duration::from_secs(10)
+        {
+            save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+            last_progress_save = Instant::now();
+        }
         if nav.screen == ActiveScreen::ShortsPlayer {
             if let Some(ref info) = active_watch {
                 let near_end = !info.is_live && info.length_secs > 2.0 && pos_secs >= info.length_secs - 0.4;
@@ -1376,15 +1469,16 @@ fn main() {
 
         let err_msg = player.last_error();
         let status_msg: Option<String> = match pstate {
-            PlaybackState::Buffering => Some("Буферизация видеопотока...".into()),
+            PlaybackState::Buffering => None,
             PlaybackState::Error => Some(err_msg.unwrap_or_else(|| "Ошибка воспроизведения потока".into())),
             _ => None,
         };
-        let show_osd = active_panel != PlayerPanel::None
-            || show_up_next
-            || autoplay_started.is_some()
-            || pstate != PlaybackState::Playing
-            || last_osd_activity.elapsed() < Duration::from_secs(5);
+        let show_osd = !osd_force_hidden
+            && (active_panel != PlayerPanel::None
+                || show_up_next
+                || autoplay_started.is_some()
+                || pstate != PlaybackState::Playing
+                || last_osd_activity.elapsed() < Duration::from_secs(5));
         let q_label = if cfg.max_video_height == 0 {
             "Авто".to_string()
         } else {
@@ -1462,15 +1556,20 @@ fn main() {
         let splash_active = nav.screen == ActiveScreen::Splash;
         let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
 
-        let mut sub_hash: u64 = 14695981039346656037u64;
-        for line in &active_sub_lines {
-            for b in line.as_bytes() {
-                sub_hash ^= *b as u64;
-                sub_hash = sub_hash.wrapping_mul(1099511628211u64);
+        let sub_hash: u64 = if active_sub_lines.is_empty() {
+            0
+        } else {
+            let mut h: u64 = 14695981039346656037u64;
+            for line in &active_sub_lines {
+                for b in line.as_bytes() {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(1099511628211u64);
+                }
+                h ^= 0xFF;
+                h = h.wrapping_mul(1099511628211u64);
             }
-            sub_hash ^= 0xFF;
-            sub_hash = sub_hash.wrapping_mul(1099511628211u64);
-        }
+            h
+        };
         let pos_q = (pos_secs * 4.0) as u64;
         let buf_q = (player.buffered_secs().max(pos_secs) * 2.0) as u64;
         let has_toast = sb_toast.is_some();
@@ -1500,6 +1599,7 @@ fn main() {
         last_rendered_pstate = pstate;
         last_rendered_toast = has_toast;
         last_rendered_prompt = has_prompt;
+        ui_anim.notify_subtitle_hash(sub_hash);
         ui_anim.step(frame_dt, &nav, watch_show_osd, show_up_next, has_panel);
         let extra = FrameExtra {
             feed_loading,
@@ -1538,9 +1638,12 @@ fn main() {
             gl.render(&dl, bg, 1920, 1080);
         }
         window.swap_buffers();
-        let rem = Duration::from_millis(16).saturating_sub(frame_start.elapsed());
-        if !rem.is_zero() {
-            std::thread::sleep(rem);
+        let elapsed = frame_start.elapsed();
+        if elapsed < Duration::from_millis(4) {
+            let rem = Duration::from_millis(16).saturating_sub(elapsed);
+            if !rem.is_zero() {
+                std::thread::sleep(rem);
+            }
         }
     }
 }
