@@ -218,7 +218,6 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         related_videos: vec![],
         mix_playlist_id: Some("RDvid1".into()),
         comments_continuation: None,
-         stream_user_agent: String::new(),
     };
     #[cfg(feature = "sponsorblock")]
     let segs = vec![
