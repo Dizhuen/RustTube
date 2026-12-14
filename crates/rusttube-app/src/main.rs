@@ -1144,7 +1144,7 @@ fn main() {
                     RemoteKey::Right if matches!(nav.focus, FocusZone::PlayerSeekbar) => {
                         let _ = player.seek_relative(10.0);
                         continue;
-                    }
+                    } RemoteKey::Up | RemoteKey::Select if matches!(nav.focus, FocusZone::PlayerSeekbar) => { if let Some(ref info) = active_watch { if !info.chapters.is_empty() { let pos_secs = player.position_secs(); active_panel = PlayerPanel::Chapters; panel_idx = info.chapters.iter().rposition(|c| pos_secs >= c.start_secs).unwrap_or(0); continue; } } }
                     RemoteKey::Down if matches!(nav.focus, FocusZone::PlayerControls { .. }) => {
                         if !watch_queue.is_empty() {
                             show_up_next = true;
@@ -1171,7 +1171,7 @@ fn main() {
                         loop_mode = loop_mode.next();
                         sb_toast = Some((format!("Режим повтора: {}", loop_mode.label_ru()), Instant::now()));
                         continue;
-                    }
+                    } RemoteKey::ChannelUp => { if let Some(ref info) = active_watch { if !info.chapters.is_empty() { let pos_secs = player.position_secs(); let total = info.chapters.len(); if let Some((idx, ch)) = info.chapters.iter().enumerate().find(|(_, c)| c.start_secs > pos_secs + 1.0) { let _ = player.seek_absolute(ch.start_secs); last_osd_activity = Instant::now(); osd_force_hidden = false; sb_toast = Some((format!("Глава {}/{}: {}", idx + 1, total, ch.title), Instant::now())); } } } continue; } RemoteKey::ChannelDown => { if let Some(ref info) = active_watch { if !info.chapters.is_empty() { let pos_secs = player.position_secs(); let chapters = &info.chapters; let total = chapters.len(); let cur = chapters.iter().rposition(|c| pos_secs >= c.start_secs).unwrap_or(0); let target = if pos_secs - chapters[cur].start_secs > 3.0 { cur } else { cur.saturating_sub(1) }; let ch = &chapters[target]; let _ = player.seek_absolute(ch.start_secs); last_osd_activity = Instant::now(); osd_force_hidden = false; sb_toast = Some((format!("Глава {}/{}: {}", target + 1, total, ch.title), Instant::now())); } } continue; }
                     #[cfg(feature = "sponsorblock")]
                     RemoteKey::Green => {
                         if let Some(prev_pos) = last_sb_skip_from.take() {
@@ -1843,7 +1843,7 @@ fn main() {
             buffered_secs: player.buffered_secs().max(pos_secs),
             is_liked,
             is_watch_later: is_wl,
-            is_subscribed: is_sub,
+            is_subscribed: is_sub, position_secs: pos_secs,
         };
 
         let now_frame = Instant::now();
