@@ -62,7 +62,7 @@ pub struct PanelData<'a> {
     pub up_next_idx: usize,
     pub autoplay_countdown: Option<u8>,
     pub backend_name: &'a str,
-    pub buffered_secs: f64,
+    pub buffered_secs: f64, pub position_secs: f64,
     pub is_liked: bool,
     pub is_watch_later: bool,
     pub is_subscribed: bool,
@@ -94,7 +94,7 @@ pub fn draw_player_panel(
     let pw = 600.0;
     dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x18, 0x18, 0x18, 0xF5], None);
     dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, DIVIDER, None);
-    dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, pd.panel.title_ru());
+    let header_title = if pd.panel == PlayerPanel::Chapters && !info.chapters.is_empty() { format!("Эпизоды ({})", info.chapters.len()) } else { pd.panel.title_ru().to_string() }; dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, header_title);
     dl.text(px + 36.0, 92.0, 18.0, TEXT_SECONDARY, false, "Вверх/Вниз выбор • OK применить • Назад закрыть");
 
     let start_y = 148.0;
@@ -154,12 +154,12 @@ pub fn draw_player_panel(
             if info.chapters.is_empty() {
                 dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Эпизоды (главы) не указаны автором видео.");
             } else {
-                let scroll = pd.selected_idx.saturating_sub(8);
-                for (vis, ch) in info.chapters.iter().enumerate().skip(scroll).take(12) {
-                    let y = start_y + (vis - scroll) as f32 * row_h;
-                    let ts = fmt_time(ch.start_secs);
-                    let label = format!("{}  {}", ts, truncate_str(&ch.title, 34));
-                    draw_panel_row(dl, px + 28.0, y, pw - 56.0, &label, false, pd.selected_idx == vis);
+                let playing_idx = info.chapters.iter().rposition(|ch| pd.position_secs >= ch.start_secs); let ch_step = 78.0; let ch_h = 72.0; let scroll = pd.selected_idx.saturating_sub(7);
+                for (vis_i, (idx, ch)) in info.chapters.iter().enumerate().skip(scroll).take(11).enumerate() {
+                    let y = start_y + vis_i as f32 * ch_step; let rx = px + 28.0; let rw = pw - 56.0; let is_foc = pd.selected_idx == idx; let is_playing = playing_idx == Some(idx);
+                    let bg = if is_foc { BG_CHIP_ACTIVE } else if is_playing { [0x28, 0x28, 0x28, 0xFF] } else { BG_SURFACE }; dl.rounded_rect(rx, y, rw, ch_h, 12.0, bg, None); if is_playing { dl.rounded_rect(rx + 10.0, y + (ch_h - 36.0) * 0.5, 4.0, 36.0, 2.0, YT_RED, None); }
+                    let text_x = rx + if is_playing { 26.0 } else { 18.0 }; let fg_title = if is_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; dl.text(text_x, y + 14.0, 21.0, fg_title, is_foc || is_playing, truncate_str(&ch.title, 36));
+                    let ts = fmt_time(ch.start_secs); let ts_w = measure_text(&ts, 16.0, false) + 14.0; let ts_bg = if is_foc { [0x00, 0x00, 0x00, 0x22] } else { [0xFF, 0xFF, 0xFF, 0x1A] }; let ts_fg = if is_foc { TEXT_ON_LIGHT } else { TEXT_SECONDARY }; dl.rounded_rect(text_x, y + 43.0, ts_w, 22.0, 6.0, ts_bg, None); dl.text(text_x + 7.0, y + 46.0, 16.0, ts_fg, false, ts); if is_playing { let now_txt = "Сейчас"; let nw = measure_text(now_txt, 17.0, true); dl.text(rx + rw - 18.0 - nw, y + 26.0, 17.0, YT_RED, true, now_txt); }
                 }
             }
         }
