@@ -755,7 +755,7 @@ if sc[3] > 0 {
                         }
                         };
                         let adv = (g.adv_16 as f32 / 16.0) * scale;
-                        if pen_x + adv > limit { break; }
+                        if pen_x + adv > limit + 2.0 { break; }
                         if g.w > 0 && g.h > 0 {
                             let gx = pen_x + g.xoff as f32 * scale;
                             let gy = *y + g.yoff as f32 * scale;
