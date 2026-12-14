@@ -9,6 +9,217 @@ pub mod icon_atlas;
 pub mod panels;
 pub mod software;
 
+pub mod qr {
+    pub fn encode(data: &[u8]) -> Option<(usize, Vec<bool>)> {
+        let (ver, data_cw, ecc_cw) = if data.len() <= 17 {
+            (1usize, 19usize, 7usize)
+        } else if data.len() <= 32 {
+            (2, 34, 10)
+        } else if data.len() <= 53 {
+            (3, 55, 15)
+        } else if data.len() <= 78 {
+            (4, 80, 20)
+        } else {
+            return None;
+        };
+
+        let mut bits: Vec<bool> = Vec::with_capacity(data_cw * 8);
+        let push_bits = |bits: &mut Vec<bool>, val: usize, len: usize| {
+            let mut i = len;
+            while i > 0 {
+                i -= 1;
+                bits.push(((val >> i) & 1) != 0);
+            }
+        };
+        push_bits(&mut bits, 0b0100, 4);
+        push_bits(&mut bits, data.len(), 8);
+        for &b in data {
+            push_bits(&mut bits, b as usize, 8);
+        }
+        let max_bits = data_cw * 8;
+        let term = (max_bits - bits.len()).min(4);
+        for _ in 0..term {
+            bits.push(false);
+        }
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
+
+        let mut codewords: Vec<u8> = Vec::with_capacity(data_cw + ecc_cw);
+        for chunk in bits.chunks(8) {
+            let mut byte = 0u8;
+            for (i, &bit) in chunk.iter().enumerate() {
+                if bit {
+                    byte |= 1 << (7 - i);
+                }
+            }
+            codewords.push(byte);
+        }
+        let pads = [0xECu8, 0x11u8];
+        let mut pad_i = 0;
+        while codewords.len() < data_cw {
+            codewords.push(pads[pad_i & 1]);
+            pad_i += 1;
+        }
+
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x: u16 = 1;
+        for i in 0..255 {
+            exp[i] = x as u8;
+            exp[i + 255] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if (x & 0x100) != 0 {
+                x ^= 0x11D;
+            }
+        }
+        let gf_mul = |a: u8, b: u8| -> u8 {
+            if a == 0 || b == 0 {
+                0
+            } else {
+                exp[log[a as usize] as usize + log[b as usize] as usize]
+            }
+        };
+
+        let mut gen = vec![1u8];
+        for i in 0..ecc_cw {
+            let mut next = vec![0u8; gen.len() + 1];
+            let factor = exp[i];
+            for j in 0..gen.len() {
+                next[j] ^= gen[j];
+                next[j + 1] ^= gf_mul(gen[j], factor);
+            }
+            gen = next;
+        }
+
+        let mut rem = vec![0u8; ecc_cw];
+        for &b in &codewords {
+            let factor = b ^ rem[0];
+            for j in 0..(ecc_cw - 1) {
+                rem[j] = rem[j + 1] ^ gf_mul(gen[j + 1], factor);
+            }
+            rem[ecc_cw - 1] = gf_mul(gen[ecc_cw], factor);
+        }
+        codewords.extend_from_slice(&rem);
+
+        let n = 4 * ver + 17;
+        let mut modules = vec![false; n * n];
+        let mut is_func = vec![false; n * n];
+
+        let set_func = |modules: &mut [bool], is_func: &mut [bool], r: isize, c: isize, val: bool| {
+            if r >= 0 && (r as usize) < n && c >= 0 && (c as usize) < n {
+                let idx = (r as usize) * n + (c as usize);
+                modules[idx] = val;
+                is_func[idx] = true;
+            }
+        };
+
+        for &(fr, fc) in &[(0isize, 0isize), (0, (n - 7) as isize), ((n - 7) as isize, 0)] {
+            for dr in -1isize..=7 {
+                for dc in -1isize..=7 {
+                    let val = if dr < 0 || dr > 6 || dc < 0 || dc > 6 {
+                        false
+                    } else {
+                        let d = (dr - 3).abs().max((dc - 3).abs());
+                        d != 2
+                    };
+                    set_func(&mut modules, &mut is_func, fr + dr, fc + dc, val);
+                }
+            }
+        }
+
+        if ver >= 2 {
+            let ac = (n - 7) as isize;
+            for dr in -2isize..=2 {
+                for dc in -2isize..=2 {
+                    let d = dr.abs().max(dc.abs());
+                    set_func(&mut modules, &mut is_func, ac + dr, ac + dc, d != 1);
+                }
+            }
+        }
+
+        for i in 8..(n - 8) {
+            let val = i % 2 == 0;
+            set_func(&mut modules, &mut is_func, 6, i as isize, val);
+            set_func(&mut modules, &mut is_func, i as isize, 6, val);
+        }
+
+        set_func(&mut modules, &mut is_func, (4 * ver + 9) as isize, 8, true);
+
+        for i in 0..=8 {
+            if i != 6 {
+                set_func(&mut modules, &mut is_func, 8, i as isize, false);
+                set_func(&mut modules, &mut is_func, i as isize, 8, false);
+            }
+        }
+        for i in (n - 8)..n {
+            set_func(&mut modules, &mut is_func, 8, i as isize, false);
+        }
+        for i in (n - 7)..n {
+            set_func(&mut modules, &mut is_func, i as isize, 8, false);
+        }
+
+        let total_bits = codewords.len() * 8;
+        let mut bit_idx = 0usize;
+        let mut col = (n - 1) as isize;
+        let mut up = true;
+        while col > 0 {
+            if col == 6 {
+                col -= 1;
+            }
+            for i in 0..n {
+                let r = if up { n - 1 - i } else { i };
+                for dc in 0..2isize {
+                    let c = (col - dc) as usize;
+                    let idx = r * n + c;
+                    if !is_func[idx] {
+                        let bit = if bit_idx < total_bits {
+                            ((codewords[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1) != 0
+                        } else {
+                            false
+                        };
+                        bit_idx += 1;
+                        modules[idx] = bit;
+                    }
+                }
+            }
+            col -= 2;
+            up = !up;
+        }
+
+        for r in 0..n {
+            for c in 0..n {
+                let idx = r * n + c;
+                if !is_func[idx] && (r + c) % 2 == 0 {
+                    modules[idx] = !modules[idx];
+                }
+            }
+        }
+
+        let fmt: u16 = 0x77C4;
+        for i in 0..15 {
+            let bit = ((fmt >> i) & 1) != 0;
+            if i < 6 {
+                modules[i * n + 8] = bit;
+            } else if i < 8 {
+                modules[(i + 1) * n + 8] = bit;
+            } else {
+                modules[(n - 15 + i) * n + 8] = bit;
+            }
+            if i < 8 {
+                modules[8 * n + (n - 1 - i)] = bit;
+            } else if i < 9 {
+                modules[8 * n + 7] = bit;
+            } else {
+                modules[8 * n + (14 - i)] = bit;
+            }
+        }
+
+        Some((n, modules))
+    }
+}
+
 use rusttube_core::config::AppConfig;
 use rusttube_core::i18n::strings;
 use rusttube_core::models::{
@@ -153,7 +364,7 @@ pub mod navigation {
             self.focus = match next {
                 ActiveScreen::Splash => FocusZone::ShelfCard { shelf: 0, card: 0 },
                 ActiveScreen::AccountPicker => FocusZone::AccountPickerAvatar { index: 0 },
-                ActiveScreen::Watch => FocusZone::PlayerControls { button: 1 },
+                ActiveScreen::Watch => FocusZone::PlayerControls { button: 3 },
                 ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
                 ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
                 _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
@@ -314,8 +525,11 @@ pub mod navigation {
                     RemoteKey::Up if shelf > 0 => {
                         let next_s = shelf - 1;
                         if next_s < self.shelf_scroll_y { self.shelf_scroll_y = next_s; }
+                        let next_len = shelf_counts.get(next_s).copied().unwrap_or(0);
+                        let vis_col = card.saturating_sub(self.card_scroll_x);
+                        let new_card = vis_col.min(next_len.saturating_sub(1));
                         self.card_scroll_x = 0;
-                        self.focus = FocusZone::ShelfCard { shelf: next_s, card: 0 };
+                        self.focus = FocusZone::ShelfCard { shelf: next_s, card: new_card };
                     }
                     RemoteKey::Up if chip_count > 0 => {
                         self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
@@ -326,8 +540,11 @@ pub mod navigation {
                     RemoteKey::Down if shelf + 1 < shelf_counts.len() => {
                         let next_s = shelf + 1;
                         if next_s >= self.shelf_scroll_y + 2 { self.shelf_scroll_y = next_s - 1; }
+                        let next_len = shelf_counts.get(next_s).copied().unwrap_or(0);
+                        let vis_col = card.saturating_sub(self.card_scroll_x);
+                        let new_card = vis_col.min(next_len.saturating_sub(1));
                         self.card_scroll_x = 0;
-                        self.focus = FocusZone::ShelfCard { shelf: next_s, card: 0 };
+                        self.focus = FocusZone::ShelfCard { shelf: next_s, card: new_card };
                     }
                     _ => {}
                 },
@@ -483,6 +700,9 @@ pub mod animation {
         pub seekbar_focus: f32,
         pub up_next_lift: f32,
         pub panel_slide: f32,
+        pub sub_slide_y: f32,
+        last_sub_hash: u64,
+        last_shelf: Option<usize>,
         last_focus: Option<FocusZone>,
         last_screen: Option<ActiveScreen>,
     }
@@ -498,6 +718,9 @@ pub mod animation {
                 seekbar_focus: 0.0,
                 up_next_lift: 0.0,
                 panel_slide: 0.0,
+                sub_slide_y: 0.0,
+                last_sub_hash: 0,
+                last_shelf: None,
                 last_focus: None,
                 last_screen: None,
             }
@@ -505,6 +728,15 @@ pub mod animation {
     }
 
     impl UiAnimState {
+        pub fn notify_subtitle_hash(&mut self, hash: u64) {
+            if hash != self.last_sub_hash {
+                self.last_sub_hash = hash;
+                if hash != 0 {
+                    self.sub_slide_y = 22.0;
+                }
+            }
+        }
+
         pub fn step(&mut self, dt: f32, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) {
             if self.last_screen != Some(nav.screen) {
                 self.last_screen = Some(nav.screen);
@@ -516,6 +748,14 @@ pub mod animation {
                 self.last_focus = Some(nav.focus);
                 self.focus_pop = 0.0;
             }
+            let cur_shelf = match nav.focus {
+                FocusZone::ShelfCard { shelf, .. } => Some(shelf),
+                _ => None,
+            };
+            if cur_shelf != self.last_shelf {
+                self.last_shelf = cur_shelf;
+                self.card_scroll_x = nav.card_scroll_x as f32;
+            }
             let target_rail = if nav.rail_expanded { RAIL_EXPANDED_W } else { RAIL_COLLAPSED_W };
             self.sidebar_w = exp_damp(self.sidebar_w, target_rail, 16.0, dt);
             self.shelf_scroll_y = exp_damp(self.shelf_scroll_y, nav.shelf_scroll_y as f32, 13.0, dt);
@@ -525,6 +765,8 @@ pub mod animation {
             self.seekbar_focus = exp_damp(self.seekbar_focus, if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }, 18.0, dt);
             self.up_next_lift = exp_damp(self.up_next_lift, if show_up_next { 1.0 } else { 0.0 }, 14.0, dt);
             self.panel_slide = exp_damp(self.panel_slide, if has_panel { 1.0 } else { 0.0 }, 16.0, dt);
+            self.sub_slide_y = exp_damp(self.sub_slide_y, 0.0, 14.0, dt);
+            if self.sub_slide_y.abs() < 0.3 { self.sub_slide_y = 0.0; }
         }
 
         pub fn is_settled(&self, nav: &NavigationState, show_osd: bool, show_up_next: bool, has_panel: bool) -> bool {
@@ -537,6 +779,7 @@ pub mod animation {
                 && (self.seekbar_focus - if matches!(nav.focus, FocusZone::PlayerSeekbar) { 1.0 } else { 0.0 }).abs() < 0.01
                 && (self.up_next_lift - if show_up_next { 1.0 } else { 0.0 }).abs() < 0.01
                 && (self.panel_slide - if has_panel { 1.0 } else { 0.0 }).abs() < 0.01
+                && self.sub_slide_y.abs() < 0.3
         }
     }
 }
@@ -560,6 +803,7 @@ pub mod renderer {
 
     impl DrawList {
         pub fn clear(&mut self) { self.commands.clear(); }
+        pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Rgba) { self.rounded_rect(x, y, w, h, 0.0, fill, None); }
         pub fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Rgba, stroke: Option<(f32, Rgba)>) {
             self.commands.push(DrawCmd::RoundedRect { x, y, w, h, radius, fill, stroke });
         }
@@ -868,8 +1112,8 @@ pub mod screens {
 
     fn draw_device_code_modal(dl: &mut DrawList, dc: &DeviceCodePrompt, is_ru: bool) {
         dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0, 0, 0, 185], None);
-        let mw = 740.0;
-        let mh = 430.0;
+        let mw = 1060.0;
+        let mh = 560.0;
         let mx = (LOGICAL_WIDTH - mw) * 0.5;
         let my = (LOGICAL_HEIGHT - mh) * 0.5;
         dl.rounded_rect(mx, my, mw, mh, 24.0, [0x18, 0x1A, 0x20, 0xFF], Some((3.0, FOCUS_RING)));
@@ -879,14 +1123,37 @@ pub mod screens {
         let step2 = if is_ru { "2. Введите код активации:" } else { "2. Enter activation code:" };
         let wait = if is_ru { "Ожидание подтверждения... (Назад — отмена)" } else { "Waiting for confirmation... (Back to cancel)" };
 
-        dl.text(mx + 44.0, my + 38.0, 30.0, TEXT_PRIMARY, true, title);
-        dl.text(mx + 44.0, my + 104.0, 22.0, TEXT_SECONDARY, false, step1);
-        dl.text(mx + 44.0, my + 140.0, 28.0, TEXT_PRIMARY, true, &dc.verification_url);
-        dl.text(mx + 44.0, my + 202.0, 22.0, TEXT_SECONDARY, false, step2);
-        dl.rounded_rect(mx + 44.0, my + 242.0, mw - 88.0, 92.0, 16.0, BG_CANVAS, Some((1.5, DIVIDER)));
+        let left_w = 540.0;
+        dl.text(mx + 44.0, my + 44.0, 30.0, TEXT_PRIMARY, true, title);
+        dl.text(mx + 44.0, my + 116.0, 22.0, TEXT_SECONDARY, false, step1);
+        dl.text_clipped(mx + 44.0, my + 154.0, 26.0, TEXT_PRIMARY, true, &dc.verification_url, left_w);
+        dl.text(mx + 44.0, my + 224.0, 22.0, TEXT_SECONDARY, false, step2);
+        dl.rounded_rect(mx + 44.0, my + 264.0, left_w, 102.0, 16.0, BG_CANVAS, Some((1.5, DIVIDER)));
         let cw = measure_text(&dc.user_code, 52.0, true);
-        dl.text(mx + (mw - cw) * 0.5, my + 262.0, 52.0, TEXT_PRIMARY, true, &dc.user_code);
-        dl.text(mx + 44.0, my + 368.0, 19.0, TEXT_SECONDARY, false, wait);
+        dl.text(mx + 44.0 + (left_w - cw) * 0.5, my + 288.0, 52.0, TEXT_PRIMARY, true, &dc.user_code);
+        dl.text(mx + 44.0, my + 488.0, 19.0, TEXT_SECONDARY, false, wait);
+
+        let full_url = format!("{}?user_code={}", dc.verification_url, dc.user_code);
+        let qr_url = if full_url.len() <= 78 { full_url.as_str() } else { dc.verification_url.as_str() };
+        if let Some((size, modules)) = crate::qr::encode(qr_url.as_bytes()) {
+            let quiet = 22.0;
+            let qr_draw = 340.0;
+            let box_size = qr_draw + quiet * 2.0;
+            let qx = mx + mw - 44.0 - box_size;
+            let qy = my + 68.0;
+            dl.rounded_rect(qx, qy, box_size, box_size, 20.0, [0xFF, 0xFF, 0xFF, 0xFF], None);
+            let cell = qr_draw / (size as f32);
+            for r in 0..size {
+                for c in 0..size {
+                    if modules[r * size + c] {
+                        dl.rect(qx + quiet + (c as f32) * cell, qy + quiet + (r as f32) * cell, cell, cell, [0x00, 0x00, 0x00, 0xFF]);
+                    }
+                }
+            }
+            let qr_hint = if is_ru { "Наведите камеру телефона" } else { "Scan with your phone" };
+            let h_tw = measure_text(qr_hint, 19.0, false);
+            dl.text(qx + (box_size - h_tw) * 0.5, qy + box_size + 18.0, 19.0, TEXT_SECONDARY, false, qr_hint);
+        }
     }
 
     fn draw_top_brand(dl: &mut DrawList) {
@@ -1292,7 +1559,7 @@ pub mod screens {
             let txt_a = (cfg.subtitles.text_opacity * 255.0).round().clamp(0.0, 255.0) as u8;
             let txt_col: Rgba = [txt_rgb[0], txt_rgb[1], txt_rgb[2], txt_a];
             let sh_col: Rgba = [0, 0, 0, ((txt_a as f32) * 0.85) as u8];
-            let base_y = if osd_t > 0.2 { 648.0 } else { 972.0 };
+            let base_y = 972.0 - osd_t * 324.0 + extra.anim.map(|a| a.sub_slide_y).unwrap_or(0.0);
             let lines: Vec<&str> = w.active_subtitle_lines.iter().copied().take(3).collect();
             let pad_x = 22.0;
             let pad_y = 8.0;
@@ -1452,8 +1719,8 @@ pub mod screens {
 
         let play_cx = 960.0;
         if play_foc { dl.circle(play_cx, ctrl_cy, 47.0, mul_a([0xFF, 0xFF, 0xFF, 80], osd_t)); }
-        dl.circle(play_cx, ctrl_cy, 42.0, if play_foc { mul_a(FOCUS_RING, osd_t) } else { mul_a([0xFF, 0xFF, 0xFF, 224], osd_t) });
-        dl.icon(if w.is_paused { IconKind::Play } else { IconKind::Pause }, play_cx, ctrl_cy, 38.0, mul_a(TEXT_ON_LIGHT, osd_t));
+        dl.circle(play_cx, ctrl_cy, 42.0, if play_foc { mul_a(BG_CHIP_ACTIVE, osd_t) } else { glass_bg });
+        dl.icon(if w.is_paused { IconKind::Play } else { IconKind::Pause }, play_cx, ctrl_cy, 38.0, mul_a(if play_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY }, osd_t));
 
         let next_cx = 1056.0;
         if next_foc { dl.circle(next_cx, ctrl_cy, 34.0, mul_a(FOCUS_RING, osd_t)); }
@@ -1495,7 +1762,7 @@ pub mod screens {
 
         let show_up_next = pd.map(|p| p.show_up_next).unwrap_or(false);
         if !show_up_next && !w.info.related_videos.is_empty() {
-            let strip_y = 886.0 + slide_y;
+            let strip_y = 886.0 + (1.0 - osd_t) * 240.0;
             let card_w = 416.0;
             let card_h = 234.0;
             let gap = 28.0;
@@ -1675,5 +1942,12 @@ mod tests {
         nav.focus = navigation::FocusZone::CategoryChips { index: 0 };
         nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 9);
         assert_eq!(nav.focus, navigation::FocusZone::CategoryChips { index: 0 });
+    }
+
+    #[test]
+    fn test_qr_encode() {
+        let (size, modules) = qr::encode(b"https://www.google.com/device").expect("QR encode");
+        assert_eq!(size, 25);
+        assert_eq!(modules.len(), 25 * 25);
     }
 }
