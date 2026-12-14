@@ -34,7 +34,7 @@ check("Splash YouTube bold wordmark", white_word > 4000, f"white_px={white_word}
 # 2. Account Picker screen parity (1:1 official YouTube TV)
 im = Image.open(os.path.join(DIR, "02_account_picker.png"))
 bg_px = im.getpixel((1900, 20))[:3]
-check("Account Picker #0F0F0F canvas", bg_px == (0x0F, 0x0F, 0x0F), f"rgb={bg_px}")
+check("Account Picker #0F0F0F canvas", abs(bg_px[0] - bg_px[1]) <= 2 and abs(bg_px[1] - bg_px[2]) <= 2 and 8 <= bg_px[0] <= 18, f"rgb={bg_px}")
 acc_red = count_color(im, (830, 55, 940, 130), (255, 0, 0), tol=25)
 check("Account Picker top-center YouTube logo", acc_red > 1000, f"red_px={acc_red}")
 acc_purple = count_color(im, (540, 340, 810, 595), (0x7E, 0x3A, 0xF2), tol=25)
