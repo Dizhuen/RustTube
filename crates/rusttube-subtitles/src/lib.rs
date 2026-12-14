@@ -1,5 +1,5 @@
 //! `rusttube-subtitles`: TimedText (`json3` with ASR `aAppend`/`tOffsetMs`/`wWinId` & `WebVTT`)
-//! parser, track switcher, and cue engine.
+//! parser, overlap-clamping cue engine, and track switcher.
 
 use rusttube_core::error::Result;
 use rusttube_core::json::JsonValue;
@@ -39,10 +39,12 @@ impl SubtitleTrackData {
                 }
                 if is_append {
                     if let Some(last) = cues.last_mut() {
-                        if !last.text.ends_with('\n') && !normalized.starts_with('\n') {
-                            last.text.push('\n');
+                        if !last.text.ends_with(&normalized) {
+                            if !last.text.ends_with('\n') && !normalized.starts_with('\n') {
+                                last.text.push('\n');
+                            }
+                            last.text.push_str(&normalized);
                         }
-                        last.text.push_str(&normalized);
                         last.end_ms = last.end_ms.max(start_ms.saturating_add(dur_ms));
                         continue;
                     }
@@ -55,6 +57,12 @@ impl SubtitleTrackData {
             }
         }
         cues.sort_by_key(|c| c.start_ms);
+        for i in 0..cues.len().saturating_sub(1) {
+            let next_start = cues[i + 1].start_ms;
+            if next_start > cues[i].start_ms && cues[i].end_ms >= next_start {
+                cues[i].end_ms = next_start.saturating_sub(1);
+            }
+        }
         Ok(Self { language_code: language_code.into(), cues })
     }
 
@@ -85,20 +93,30 @@ impl SubtitleTrackData {
             }
         }
         cues.sort_by_key(|c| c.start_ms);
+        for i in 0..cues.len().saturating_sub(1) {
+            let next_start = cues[i + 1].start_ms;
+            if next_start > cues[i].start_ms && cues[i].end_ms >= next_start {
+                cues[i].end_ms = next_start.saturating_sub(1);
+            }
+        }
         Self { language_code: language_code.into(), cues }
     }
 
     pub fn active_lines(&self, position_ms: u64) -> Vec<&str> {
-        let mut out = Vec::new();
+        let mut out: Vec<&str> = Vec::new();
         for c in &self.cues {
             if position_ms >= c.start_ms && position_ms <= c.end_ms {
                 for line in c.text.lines() {
                     let l = line.trim();
-                    if !l.is_empty() {
+                    if !l.is_empty() && out.last().copied() != Some(l) {
                         out.push(l);
                     }
                 }
             }
+        }
+        if out.len() > 2 {
+            let keep_from = out.len() - 2;
+            out.drain(0..keep_from);
         }
         out
     }
@@ -152,9 +170,10 @@ mod tests {
     use super::*;
     #[test]
     fn test_json3_and_vtt_parsing() {
-        let json3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Привет, "},{"utf8":"мир!"}]},{"tStartMs":1500,"dDurationMs":2000,"aAppend":1,"segs":[{"utf8":"Вторая строка"}]}]}"#;
+        let json3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":4000,"segs":[{"utf8":"Привет, "},{"utf8":"мир!"}]},{"tStartMs":1500,"dDurationMs":2000,"aAppend":1,"segs":[{"utf8":"Вторая строка"}]},{"tStartMs":3000,"dDurationMs":2500,"segs":[{"utf8":"Новая фраза"}]}]}"#;
         let parsed = SubtitleTrackData::parse_json3("ru", json3).unwrap();
         assert_eq!(parsed.active_lines(1800), vec!["Привет, мир!", "Вторая строка"]);
+        assert_eq!(parsed.active_lines(3200), vec!["Новая фраза"]);
         let vtt = "WEBVTT\n\n00:00:05.000 --> 00:00:08.500\n<c>Тест субтитров</c>\n";
         assert_eq!(SubtitleTrackData::parse_vtt("ru", vtt).active_lines(6000), vec!["Тест субтитров"]);
     }
