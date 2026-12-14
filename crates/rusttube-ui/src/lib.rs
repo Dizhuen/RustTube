@@ -1105,7 +1105,7 @@ pub mod screens {
         dl.text(gx + (gw - tw) * 0.5, gy + 17.0, 21.0, g_fg, true, guest_lbl);
 
         // OAuth2 TV Device Code activation modal overlay
-        } else { let anim_items: [(&str, bool); 5] = [("Все анимации интерфейса", cfg.anim_ui), ("Появление интерфейса плеера (OSD)", cfg.anim_player_osd), ("Анимация субтитров", cfg.anim_subtitles), ("Анимация боковых панелей", cfg.anim_panels), ("Плавная прокрутка и фокус", cfg.anim_focus)]; let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None }; for (i, (title, on)) in anim_items.iter().enumerate() { let y = 176.0 + (i as f32) * 108.0; let focused = focused_idx == Some(i); let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE }; let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY }; let state_str = if *on { "Вкл" } else { "Выкл" }; dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None); dl.text(left + 28.0, y + 28.0, 26.0, fg1, true, title); dl.text(left + 960.0, y + 28.0, 26.0, fg2, true, state_str); } } if let Some(dc) = extra.device_code {
+        if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
         }
     }
@@ -1880,6 +1880,7 @@ pub mod screens {
         }
         (l1, l2)
     }
+}
 
 #[cfg(test)]
 mod tests {
