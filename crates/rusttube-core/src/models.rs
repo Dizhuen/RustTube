@@ -219,6 +219,7 @@ pub struct PlaybackInfo {
     pub related_videos: Vec<VideoItem>,
     pub mix_playlist_id: Option<String>,
     pub comments_continuation: Option<String>,
+    pub stream_user_agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
