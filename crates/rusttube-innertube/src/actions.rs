@@ -398,30 +398,7 @@ impl InnerTubeClient {
                 info.stream_user_agent = profile.user_agent().to_string();
                 info.stream_profile = profile.profile_key().to_string();
 
-                if info.video_streams.is_empty() && has_hls {
-                    if let Some(hls_url) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_deref()) {
-                        if let ProbeOutcome::Forbidden(code) = self.probe_url_range(hls_url, profile) {
-                            rusttube_core::rt_warn!(
-                                "innertube",
-                                "HLS probe HTTP {} for video_id={} via {} — rotating client",
-                                code,
-                                video_id,
-                                profile.profile_key()
-                            );
-                            return Err((
-                                Some(code),
-                                Error::HttpStatus {
-                                    status: code,
-                                    body: format!("HTTP {} при проверке HLS потока ({})", code, profile.profile_key()),
-                                },
-                                None,
-                            ));
-                        }
-                    }
-                    return Ok((cpn, info));
-                }
-
-                if !has_hls && !info.video_streams.is_empty() {
+                if !info.video_streams.is_empty() {
                     match self.probe_selected_streams(&info, profile) {
                         ProbeOutcome::Ok => {
                             rusttube_core::rt_info!(
@@ -432,6 +409,24 @@ impl InnerTubeClient {
                             );
                         }
                         ProbeOutcome::Forbidden(code) => {
+                            // If direct MP4 streams returned 403/410 but an HLS manifest is also present,
+                            // probe HLS and drop broken MP4 streams so Starfish plays the working HLS manifest.
+                            if has_hls {
+                                if let Some(hls_url) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_deref()) {
+                                    if self.probe_url_range(hls_url, profile) == ProbeOutcome::Ok {
+                                        rusttube_core::rt_warn!(
+                                            "innertube",
+                                            "MP4 probe HTTP {} for video_id={} via {} — falling back to verified HLS manifest",
+                                            code,
+                                            video_id,
+                                            profile.profile_key()
+                                        );
+                                        info.video_streams.clear();
+                                        info.audio_streams.clear();
+                                        return Ok((cpn, info));
+                                    }
+                                }
+                            }
                             rusttube_core::rt_warn!(
                                 "innertube",
                                 "probe HTTP {} for video_id={} via {} — rotating client",
@@ -476,6 +471,26 @@ impl InnerTubeClient {
                                 None,
                                 Error::Network(format!("Сетевая ошибка при проверке потока ({})", profile.profile_key())),
                                 Some((cpn, info)),
+                            ));
+                        }
+                    }
+                } else if has_hls {
+                    if let Some(hls_url) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_deref()) {
+                        if let ProbeOutcome::Forbidden(code) = self.probe_url_range(hls_url, profile) {
+                            rusttube_core::rt_warn!(
+                                "innertube",
+                                "HLS probe HTTP {} for video_id={} via {} — rotating client",
+                                code,
+                                video_id,
+                                profile.profile_key()
+                            );
+                            return Err((
+                                Some(code),
+                                Error::HttpStatus {
+                                    status: code,
+                                    body: format!("HTTP {} при проверке HLS потока ({})", code, profile.profile_key()),
+                                },
+                                None,
                             ));
                         }
                     }
@@ -566,32 +581,46 @@ impl InnerTubeClient {
             }
         }
 
-        // Targeted single refresh if a JS-deciphered profile hit HTTP 403 (stale base.js or visitorData).
-        if saw_js_403 {
-            let retry_prof = ClientProfile::TvDowngraded;
-            if !excluded_profiles.iter().any(|&ex| ex == retry_prof.profile_key() || ex == retry_prof.client_name()) {
-                rusttube_core::rt_warn!(
-                    "innertube",
-                    "video_id={} JS profile hit HTTP 403 — invalidating base.js cache + visitorData and retrying {}",
-                    video_id,
-                    retry_prof.profile_key()
-                );
-                self.clear_visitor_data();
-                self.invalidate_decipherer();
-                match self.try_playback_profile(video_id, retry_prof, "pass=refresh") {
-                    Ok((cpn, mut info)) => {
-                        if let Some(idx) = profiles.iter().position(|&p| p == retry_prof) {
-                            self.set_active_playback_profile_idx(idx);
-                        }
-                        self.hydrate_playback_info(video_id, &cpn, retry_prof, &mut info);
-                        return Ok(info);
+        // Targeted refresh with fresh visitorData (and stale base.js invalidation if needed)
+        // when pass=0 exhausted all profiles (e.g. visitorData flagged or stale player JS).
+        let invalidated_js = if saw_js_403 {
+            self.invalidate_decipherer_if_stale(std::time::Duration::from_secs(300))
+        } else {
+            false
+        };
+        rusttube_core::rt_warn!(
+            "innertube",
+            "video_id={} pass=0 exhausted — clearing visitorData (js_invalidated={}) and retrying primary profiles",
+            video_id,
+            invalidated_js
+        );
+        self.clear_visitor_data();
+
+        let mut retry_candidates: Vec<ClientProfile> = Vec::with_capacity(3);
+        for cand in [profiles[0], ClientProfile::TvDowngraded, ClientProfile::IosProducer] {
+            if !retry_candidates.contains(&cand)
+                && !excluded_profiles
+                    .iter()
+                    .any(|&ex| ex == cand.profile_key() || ex == cand.client_name())
+            {
+                retry_candidates.push(cand);
+            }
+        }
+
+        for retry_prof in retry_candidates {
+            match self.try_playback_profile(video_id, retry_prof, "pass=refresh") {
+                Ok((cpn, mut info)) => {
+                    if let Some(idx) = profiles.iter().position(|&p| p == retry_prof) {
+                        self.set_active_playback_profile_idx(idx);
                     }
-                    Err((_, err, fb)) => {
-                        last_err = err;
-                        if fallback_info.is_none() {
-                            if let Some((cpn, info)) = fb {
-                                fallback_info = Some((retry_prof, cpn, info));
-                            }
+                    self.hydrate_playback_info(video_id, &cpn, retry_prof, &mut info);
+                    return Ok(info);
+                }
+                Err((_, err, fb)) => {
+                    last_err = err;
+                    if fallback_info.is_none() {
+                        if let Some((cpn, info)) = fb {
+                            fallback_info = Some((retry_prof, cpn, info));
                         }
                     }
                 }

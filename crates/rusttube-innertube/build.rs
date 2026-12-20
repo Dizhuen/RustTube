@@ -4,68 +4,73 @@ use std::process::Command;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let vendor_dir = manifest_dir.join("vendor").join("quickjs");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap_or_default();
-    let qjs_dir = manifest_dir.join("vendor").join("quickjs");
 
-    let sources = ["quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c", "shim.c"];
+    let sources = [
+        "quickjs.c",
+        "dtoa.c",
+        "libregexp.c",
+        "libunicode.c",
+        "shim.c",
+    ];
+
+    println!("cargo:rerun-if-changed={}", vendor_dir.display());
     for src in &sources {
-        println!("cargo:rerun-if-changed={}", qjs_dir.join(src).display());
+        println!("cargo:rerun-if-changed={}", vendor_dir.join(src).display());
     }
-    println!("cargo:rerun-if-changed={}", qjs_dir.join("quickjs.h").display());
-    println!("cargo:rerun-if-env-changed=CC");
-    println!("cargo:rerun-if-env-changed=AR");
-    println!("cargo:rerun-if-env-changed=CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER");
 
-    let (cc, ar) = resolve_toolchain(&target);
+    let cc = resolve_c_compiler(&target);
+    let ar = resolve_archiver(&cc, &target);
 
-    let mut objs = Vec::new();
+    let mut objs = Vec::with_capacity(sources.len());
     for src in &sources {
-        let src_path = qjs_dir.join(src);
-        let obj_name = format!("{}.o", src.trim_end_matches(".c"));
-        let obj_path = out_dir.join(&obj_name);
-
+        let src_path = vendor_dir.join(src);
+        let obj_path = out_dir.join(format!("{}.o", src.trim_end_matches(".c")));
         let mut cmd = Command::new(&cc);
         cmd.arg("-c")
             .arg(&src_path)
             .arg("-o")
             .arg(&obj_path)
-            .arg("-I")
-            .arg(&qjs_dir)
-            .arg("-Os")
-            .arg("-std=c11")
+            .arg("-O2")
             .arg("-fPIC")
             .arg("-D_GNU_SOURCE")
-            .arg("-DCONFIG_VERSION=\"quickjs-ng\"")
-            .arg("-fno-asynchronous-unwind-tables")
-            .arg("-ffunction-sections")
-            .arg("-fdata-sections")
+            .arg("-DCONFIG_VERSION=\"2026-11-01\"")
+            .arg("-I")
+            .arg(&vendor_dir)
             .arg("-Wno-unused-parameter")
+            .arg("-Wno-unused-function")
             .arg("-Wno-sign-compare")
             .arg("-Wno-implicit-fallthrough")
-            .arg("-Wno-array-bounds");
-
+            .arg("-Wno-array-bounds")
+            .arg("-Wno-format-truncation");
+        if target.starts_with("armv7") {
+            cmd.arg("-march=armv7-a");
+        }
         let status = cmd
             .status()
-            .unwrap_or_else(|e| panic!("Failed to invoke C compiler `{}` for {}: {}", cc, src, e));
+            .unwrap_or_else(|e| panic!("failed to invoke C compiler `{}` for {}: {}", cc, src, e));
         if !status.success() {
-            panic!("C compiler `{}` failed compiling {} (status {:?})", cc, src, status.code());
+            panic!("C compiler `{}` failed compiling {}", cc, src);
         }
         objs.push(obj_path);
     }
 
     let lib_path = out_dir.join("librt_quickjs.a");
-    let _ = std::fs::remove_file(&lib_path);
+    if lib_path.exists() {
+        let _ = std::fs::remove_file(&lib_path);
+    }
     let mut ar_cmd = Command::new(&ar);
-    ar_cmd.arg("rcs").arg(&lib_path);
+    ar_cmd.arg("crus").arg(&lib_path);
     for obj in &objs {
         ar_cmd.arg(obj);
     }
-    let ar_status = ar_cmd
+    let status = ar_cmd
         .status()
-        .unwrap_or_else(|e| panic!("Failed to invoke archiver `{}`: {}", ar, e));
-    if !ar_status.success() {
-        panic!("Archiver `{}` failed (status {:?})", ar, ar_status.code());
+        .unwrap_or_else(|e| panic!("failed to invoke archiver `{}`: {}", ar, e));
+    if !status.success() {
+        panic!("archiver `{}` failed creating librt_quickjs.a", ar);
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
@@ -77,23 +82,45 @@ fn main() {
     }
 }
 
-fn resolve_toolchain(target: &str) -> (String, String) {
-    if target == "armv7-unknown-linux-gnueabi" {
-        let cc = env::var("CC_armv7_unknown_linux_gnueabi")
-            .or_else(|_| env::var("CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER"))
-            .unwrap_or_else(|_| "arm-webos-linux-gnueabi-gcc".to_string());
-        let ar = env::var("AR_armv7_unknown_linux_gnueabi").unwrap_or_else(|_| {
-            if let Some(parent) = Path::new(&cc).parent() {
-                let candidate = parent.join("arm-webos-linux-gnueabi-ar");
-                if candidate.exists() {
-                    return candidate.to_string_lossy().into_owned();
-                }
+fn resolve_c_compiler(target: &str) -> String {
+    let target_underscored = target.replace('-', "_");
+    let target_upper = target_underscored.to_uppercase();
+    for var in [
+        format!("CC_{}", target_underscored),
+        format!("CARGO_TARGET_{}_LINKER", target_upper),
+        "CC".to_string(),
+    ] {
+        if let Ok(val) = env::var(&var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
             }
-            "arm-webos-linux-gnueabi-ar".to_string()
-        });
-        return (cc, ar);
+        }
     }
-    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
-    (cc, ar)
+    if target == "armv7-unknown-linux-gnueabi" {
+        return "arm-linux-gnueabi-gcc".to_string();
+    }
+    "cc".to_string()
+}
+
+fn resolve_archiver(cc: &str, target: &str) -> String {
+    let target_underscored = target.replace('-', "_");
+    for var in [format!("AR_{}", target_underscored), "AR".to_string()] {
+        if let Ok(val) = env::var(&var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let cc_path = Path::new(cc);
+    if let Some(fname) = cc_path.file_name().and_then(|s| s.to_str()) {
+        if let Some(prefix) = fname.strip_suffix("gcc") {
+            let candidate = cc_path.with_file_name(format!("{}ar", prefix));
+            if candidate.exists() || !prefix.is_empty() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "ar".to_string()
 }

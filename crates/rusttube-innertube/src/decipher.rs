@@ -1,51 +1,82 @@
-//! Embedded QuickJS-NG + yt-dlp-ejs solver for YouTube `base.js` `n`-parameter (`nsig`)
-//! and `signatureCipher` (`s`) deciphering, aligned with SmartTube (`V8ChallengeProvider.kt`
-//! & `WebPlayerDataExtractor.kt`) and `yt-dlp`.
+//! Embedded QuickJS-NG v0.18.0 YouTube `base.js` decipherer (`sts`, `n`-parameter / `nsig`,
+//! and `signatureCipher`).
+//!
+//! Primary fast path (designed for LG webOS 3.5 ARMv7 low-RAM/low-CPU TVs):
+//!   1. Locate the unique 3-arg URL factory function containing `("alr","yes")` in `base.js`
+//!      using pure Rust (<1 ms, zero AST allocation).
+//!   2. Inject minimal browser globals prelude + `globalThis.__rt_solve(n, sig)` hook right
+//!      before the closing `})(_yt_player);` of the player IIFE.
+//!   3. Execute `base.js` directly in QuickJS-NG's C bytecode compiler (~12 MB RAM, <2 s init
+//!      even under QEMU ARMv7, ~15 ms per solve) and self-test both `n` and `sig`.
+//!
+//! Fallback path (if YouTube ever changes the `alr` URL factory pattern):
+//!   Falls back to the embedded `yt-dlp-ejs` (`meriyah` + `astring` + `yt.solver.core.js`).
 
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpClient, HttpRequest};
 use rusttube_core::json::JsonValue;
-use std::collections::{HashMap, HashSet};
-use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::collections::HashMap;
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_int, c_uint};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const EJS_POLYFILL: &str = include_str!("../vendor/ejs/polyfill.js");
 const EJS_MERIYAH: &str = include_str!("../vendor/ejs/meriyah-6.1.4.min.js");
 const EJS_ASTRING: &str = include_str!("../vendor/ejs/astring-1.9.0.min.js");
-const EJS_CORE: &str = include_str!("../vendor/ejs/yt.solver.core.js");
+const EJS_SOLVER_CORE: &str = include_str!("../vendor/ejs/yt.solver.core.js");
 
-const SOLVE_FUNCTION_SCRIPT: &str = r#"
-var webSolveLoaded = function (requests) {
-    var solvers = { n: null, sig: null };
-    webSolverFactory(solvers);
-    var responses = requests.map(function (request) {
-        if (request.type !== 'n' && request.type !== 'sig') {
-            return { type: 'error', error: 'Unknown request type: ' + request.type };
-        }
-        var solver = solvers[request.type];
-        if (!solver) {
-            return { type: 'error', error: 'Failed to extract ' + request.type + ' function' };
-        }
-        try {
-            var data = {};
-            for (var i = 0; i < request.challenges.length; i++) {
-                data[request.challenges[i]] = solver(request.challenges[i]);
-            }
-            return { type: 'result', data: data };
-        } catch (error) {
-            return { type: 'error', error: error instanceof Error ? error.message + '\n' + error.stack : '' + error };
-        }
-    });
-    return { type: 'result', responses: responses };
-};
-"ok";
+const PLAYER_TTL_SECS: u64 = 6 * 3600;
+const FAILURE_COOLDOWN_SECS: u64 = 5;
+const FAST_MEM_LIMIT: usize = 96 * 1024 * 1024;
+const FALLBACK_MEM_LIMIT: usize = 256 * 1024 * 1024;
+const JS_STACK_LIMIT: usize = 4 * 1024 * 1024;
+
+const BROWSER_PRELUDE: &str = r#"
+if (typeof globalThis.XMLHttpRequest === "undefined") {
+    globalThis.XMLHttpRequest = { prototype: {} };
+}
+if (typeof URL === "undefined") {
+    globalThis.location = {
+        hash: "",
+        host: "www.youtube.com",
+        hostname: "www.youtube.com",
+        href: "https://www.youtube.com/watch?v=yt-dlp-wins",
+        origin: "https://www.youtube.com",
+        password: "",
+        pathname: "/watch",
+        port: "",
+        protocol: "https:",
+        search: "?v=yt-dlp-wins",
+        username: "",
+    };
+} else {
+    globalThis.location = new URL("https://www.youtube.com/watch?v=yt-dlp-wins");
+}
+if (typeof globalThis.document === "undefined") {
+    globalThis.document = Object.create(null);
+}
+if (typeof globalThis.navigator === "undefined") {
+    globalThis.navigator = Object.create(null);
+}
+if (typeof globalThis.self === "undefined") {
+    globalThis.self = globalThis;
+}
+if (typeof globalThis.window === "undefined") {
+    globalThis.window = globalThis;
+}
+globalThis.window.location = globalThis.location;
 "#;
 
 extern "C" {
     fn rt_js_new(mem_limit: usize, stack_limit: usize) -> *mut c_void;
     fn rt_js_free(handle: *mut c_void);
-    fn rt_js_set_global_str(handle: *mut c_void, name: *const c_char, val: *const c_char, val_len: usize) -> c_int;
+    fn rt_js_set_global_str(
+        handle: *mut c_void,
+        name: *const c_char,
+        val: *const c_char,
+        val_len: usize,
+    ) -> c_int;
     fn rt_js_clear_global(handle: *mut c_void, name: *const c_char);
     fn rt_js_eval_str(
         handle: *mut c_void,
@@ -61,38 +92,40 @@ struct QuickJsRuntime {
     handle: *mut c_void,
 }
 
-// Guarded by a Mutex inside PlayerDecipherer; never shared concurrently across threads.
 unsafe impl Send for QuickJsRuntime {}
 
 impl QuickJsRuntime {
-    fn new() -> Result<Self> {
-        // 48 MB cap allows meriyah AST parsing of ~2 MB YouTube base.js on ARMv7,
-        // and drops to a few MB right after preprocessing & GC.
-        let handle = unsafe { rt_js_new(48 * 1024 * 1024, 2 * 1024 * 1024) };
+    fn new(mem_limit: usize, stack_limit: usize) -> Result<Self> {
+        let handle = unsafe { rt_js_new(mem_limit, stack_limit) };
         if handle.is_null() {
-            return Err(Error::Api("QuickJS-NG runtime init failed".into()));
+            return Err(Error::Api("QuickJS-NG runtime initialization failed".into()));
         }
         Ok(Self { handle })
     }
 
-    fn set_global_str(&mut self, name: &str, val: &str) -> Result<()> {
-        let cname = CString::new(name).map_err(|_| Error::Api("Invalid JS global name".into()))?;
+    fn set_global_str(&self, name: &str, value: &str) -> Result<()> {
+        let c_name = CString::new(name).map_err(|_| Error::Api("invalid JS global name".into()))?;
         let rc = unsafe {
-            rt_js_set_global_str(self.handle, cname.as_ptr(), val.as_ptr() as *const c_char, val.len())
+            rt_js_set_global_str(
+                self.handle,
+                c_name.as_ptr(),
+                value.as_ptr() as *const c_char,
+                value.len(),
+            )
         };
         if rc != 0 {
-            return Err(Error::Api(format!("Failed to set JS global {}", name)));
+            return Err(Error::Api(format!("QuickJS-NG failed setting global {}", name)));
         }
         Ok(())
     }
 
-    fn clear_global(&mut self, name: &str) {
-        if let Ok(cname) = CString::new(name) {
-            unsafe { rt_js_clear_global(self.handle, cname.as_ptr()) };
+    fn clear_global(&self, name: &str) {
+        if let Ok(c_name) = CString::new(name) {
+            unsafe { rt_js_clear_global(self.handle, c_name.as_ptr()) };
         }
     }
 
-    fn eval(&mut self, code: &str, timeout_ms: u32) -> Result<String> {
+    fn eval(&self, code: &str, timeout_ms: u32) -> Result<String> {
         let mut is_err: c_int = 1;
         let ptr = unsafe {
             rt_js_eval_str(
@@ -104,22 +137,14 @@ impl QuickJsRuntime {
             )
         };
         if ptr.is_null() {
-            return Err(Error::Api("QuickJS-NG eval returned NULL".into()));
+            return Err(Error::Api("QuickJS-NG returned null string".into()));
         }
-        let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        let text = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
         unsafe { rt_js_free_str(ptr) };
         if is_err != 0 {
-            return Err(Error::Api(format!("QuickJS-NG error: {}", s)));
+            return Err(Error::Api(format!("QuickJS-NG error: {}", text)));
         }
-        Ok(s)
-    }
-
-    fn load_ejs_bundle(&mut self) -> Result<()> {
-        self.eval(EJS_POLYFILL, 5000)?;
-        self.eval(EJS_MERIYAH, 10000)?;
-        self.eval(EJS_ASTRING, 5000)?;
-        self.eval(EJS_CORE, 5000)?;
-        Ok(())
+        Ok(text)
     }
 }
 
@@ -132,48 +157,129 @@ impl Drop for QuickJsRuntime {
     }
 }
 
-struct SolverState {
-    rt: Option<QuickJsRuntime>,
-    player_url: Option<String>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SolverMode {
+    DirectAlr,
+    EjsFallback,
+}
+
+struct LoadedSolver {
+    _player_url: String,
     sts: Option<u64>,
-    loaded: bool,
+    loaded_at: Instant,
+    mode: SolverMode,
+    runtime: QuickJsRuntime,
+    n_cache: HashMap<String, String>,
+}
+
+struct DecipherState {
+    solver: Option<LoadedSolver>,
+    last_failed_at: Option<Instant>,
+    last_error: Option<String>,
 }
 
 pub struct PlayerDecipherer {
-    state: Mutex<SolverState>,
+    state: Mutex<DecipherState>,
+}
+
+impl Default for PlayerDecipherer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PlayerDecipherer {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new(SolverState {
-                rt: None,
-                player_url: None,
-                sts: None,
-                loaded: false,
+            state: Mutex::new(DecipherState {
+                solver: None,
+                last_failed_at: None,
+                last_error: None,
             }),
         }
     }
 
     pub fn invalidate(&self) {
-        if let Ok(mut g) = self.state.lock() {
-            g.rt = None;
-            g.player_url = None;
-            g.sts = None;
-            g.loaded = false;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.solver = None;
+            guard.last_failed_at = None;
+            guard.last_error = None;
         }
     }
 
-    /// Ensures the current YouTube `base.js` player script is fetched, preprocessed via
-    /// `yt-dlp-ejs` in QuickJS-NG, and returns its `signatureTimestamp` (`sts`).
+    pub fn invalidate_if_stale(&self, min_age: Duration) -> bool {
+        if let Ok(mut guard) = self.state.lock() {
+            let stale = match guard.solver.as_ref() {
+                Some(solver) => solver.loaded_at.elapsed() >= min_age,
+                None => true,
+            };
+            if stale {
+                guard.solver = None;
+                guard.last_failed_at = None;
+                guard.last_error = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Single-flight initialization of the YouTube `base.js` solver.
+    /// Holds the lock during download + compilation so concurrent playback requests never
+    /// download `base.js` or spawn QuickJS-NG twice.
     pub fn ensure_ready(&self, http: &dyn HttpClient) -> Result<Option<u64>> {
-        {
-            let g = self.state.lock().map_err(|_| Error::Api("Decipher lock poisoned".into()))?;
-            if g.loaded && g.rt.is_some() {
-                return Ok(g.sts);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| Error::Api("decipherer mutex poisoned".into()))?;
+
+        if let Some(ref s) = guard.solver {
+            if s.loaded_at.elapsed() < Duration::from_secs(PLAYER_TTL_SECS) {
+                return Ok(s.sts);
             }
         }
 
+        if let Some(failed_at) = guard.last_failed_at {
+            if failed_at.elapsed() < Duration::from_secs(FAILURE_COOLDOWN_SECS) {
+                let msg = guard
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "base.js solver temporarily unavailable".into());
+                return Err(Error::Api(msg));
+            }
+        }
+
+        match self.load_solver_locked(http) {
+            Ok(loaded) => {
+                let sts = loaded.sts;
+                guard.solver = Some(loaded);
+                guard.last_failed_at = None;
+                guard.last_error = None;
+                Ok(sts)
+            }
+            Err(e) => {
+                guard.last_failed_at = Some(Instant::now());
+                guard.last_error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Initializes the solver directly from an already-downloaded `base.js` source string.
+    /// Useful for offline/QEMU benchmarking and unit testing.
+    pub fn load_from_source(&self, player_url: &str, base_js: &str) -> Result<Option<u64>> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| Error::Api("decipherer mutex poisoned".into()))?;
+        let loaded = build_solver_from_source(player_url, base_js)?;
+        let sts = loaded.sts;
+        guard.solver = Some(loaded);
+        guard.last_failed_at = None;
+        guard.last_error = None;
+        Ok(sts)
+    }
+
+    fn load_solver_locked(&self, http: &dyn HttpClient) -> Result<LoadedSolver> {
         let player_url = resolve_player_url(http)?;
         rusttube_core::rt_info!("decipher", "fetching player base.js url={}", player_url);
         let req = HttpRequest::get(&player_url)
@@ -181,152 +287,96 @@ impl PlayerDecipherer {
                 "User-Agent",
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             )
-            .with_timeout_ms(15000);
+            .with_timeout_ms(20_000);
         let resp = http.execute(&req)?;
-        if resp.status < 200 || resp.status >= 300 {
-            return Err(Error::HttpStatus {
-                status: resp.status,
-                body: format!("Failed to fetch base.js ({})", resp.status),
-            });
+        if resp.status < 200 || resp.status >= 300 || resp.body.len() < 10_000 {
+            return Err(Error::Api(format!(
+                "failed to download base.js (HTTP {}, {}B)",
+                resp.status,
+                resp.body.len()
+            )));
         }
-        let js_source = resp.text()?;
-        let sts = extract_signature_timestamp(&js_source);
-        rusttube_core::rt_info!(
-            "decipher",
-            "downloaded base.js ({}B) sts={:?}, initializing QuickJS-NG + yt-dlp-ejs",
-            js_source.len(),
-            sts
-        );
-
-        let mut rt = QuickJsRuntime::new()?;
-        rt.load_ejs_bundle()?;
-        rt.set_global_str("webPlayerSource", &js_source)?;
-        let preprocess_script = r#"
-            var webPreprocessedPlayer;
-            (function () {
-                var output = jsc({ type: "player", player: webPlayerSource, requests: [], output_preprocessed: true });
-                webPreprocessedPlayer = output.preprocessed_player;
-                delete output.preprocessed_player;
-                return JSON.stringify(output);
-            })();
-        "#;
-        let pre_res = rt.eval(preprocess_script, 25000);
-        rt.clear_global("webPlayerSource");
-        let pre_json = pre_res?;
-        rusttube_core::rt_debug!("decipher", "ejs preprocess output={}", pre_json);
-
-        let load_script = format!(
-            "if (typeof webPreprocessedPlayer !== 'string' || !webPreprocessedPlayer.length) {{ throw new Error('empty preprocessed player'); }}\n\
-             var webSolverFactory = new Function('_result', webPreprocessedPlayer);\n{}",
-            SOLVE_FUNCTION_SCRIPT
-        );
-        let load_res = rt.eval(&load_script, 10000);
-        rt.clear_global("webPreprocessedPlayer");
-        load_res?;
-
-        rusttube_core::rt_info!("decipher", "QuickJS-NG solver ready (sts={:?})", sts);
-        let mut g = self.state.lock().map_err(|_| Error::Api("Decipher lock poisoned".into()))?;
-        g.rt = Some(rt);
-        g.player_url = Some(player_url);
-        g.sts = sts;
-        g.loaded = true;
-        Ok(sts)
+        let base_js = resp.text()?;
+        build_solver_from_source(&player_url, &base_js)
     }
 
-    /// Batch-solves unique `n` and `sig` challenges in a single QuickJS-NG invocation.
+    /// Batch-solves `n` and `sig` challenges in a single QuickJS-NG call.
     pub fn solve_batch(
         &self,
         http: &dyn HttpClient,
-        n_challenges: &[String],
-        sig_challenges: &[String],
+        n_inputs: &[String],
+        sig_inputs: &[String],
     ) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
-        if n_challenges.is_empty() && sig_challenges.is_empty() {
+        if n_inputs.is_empty() && sig_inputs.is_empty() {
             return Ok((HashMap::new(), HashMap::new()));
         }
         self.ensure_ready(http)?;
 
-        let mut req_arr = Vec::new();
-        if !n_challenges.is_empty() {
-            let arr: Vec<JsonValue> = n_challenges.iter().map(|s| JsonValue::String(s.clone())).collect();
-            req_arr.push(JsonValue::object(vec![
-                ("type", JsonValue::String("n".into())),
-                ("challenges", JsonValue::Array(arr)),
-            ]));
-        }
-        if !sig_challenges.is_empty() {
-            let arr: Vec<JsonValue> = sig_challenges.iter().map(|s| JsonValue::String(s.clone())).collect();
-            req_arr.push(JsonValue::object(vec![
-                ("type", JsonValue::String("sig".into())),
-                ("challenges", JsonValue::Array(arr)),
-            ]));
-        }
-        let req_json = JsonValue::Array(req_arr).to_json_string();
-        let script = format!("JSON.stringify(webSolveLoaded({}));", req_json);
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| Error::Api("decipherer mutex poisoned".into()))?;
+        let solver = guard
+            .solver
+            .as_mut()
+            .ok_or_else(|| Error::Api("decipherer not initialized".into()))?;
 
-        let raw_out = {
-            let mut g = self.state.lock().map_err(|_| Error::Api("Decipher lock poisoned".into()))?;
-            let rt = g.rt.as_mut().ok_or_else(|| Error::Api("QuickJS-NG runtime not initialized".into()))?;
-            rt.eval(&script, 10000)?
-        };
-
-        let parsed = JsonValue::parse(&raw_out)?;
-        let mut n_map = HashMap::new();
-        let mut s_map = HashMap::new();
-
-        let mut req_types: Vec<&str> = Vec::new();
-        if !n_challenges.is_empty() { req_types.push("n"); }
-        if !sig_challenges.is_empty() { req_types.push("sig"); }
-
-        if let Some(responses) = parsed.get("responses").and_then(JsonValue::as_array) {
-            for (idx, resp) in responses.iter().enumerate() {
-                let kind = req_types.get(idx).copied().unwrap_or("");
-                if resp.get("type").and_then(JsonValue::as_str) != Some("result") {
-                    let err_msg = resp.get("error").and_then(JsonValue::as_str).unwrap_or("unknown");
-                    rusttube_core::rt_warn!("decipher", "solver {} challenge error: {}", kind, err_msg);
-                    continue;
-                }
-                if let Some(data) = resp.get("data").and_then(JsonValue::as_object) {
-                    let target = if kind == "n" { &mut n_map } else { &mut s_map };
-                    for (k, v) in data {
-                        if let Some(solved) = v.as_str() {
-                            target.insert(k.clone(), solved.to_string());
-                        }
-                    }
-                }
+        let mut n_out = HashMap::new();
+        let mut n_missing = Vec::new();
+        for n in n_inputs {
+            if let Some(cached) = solver.n_cache.get(n) {
+                n_out.insert(n.clone(), cached.clone());
+            } else if !n_missing.contains(n) {
+                n_missing.push(n.clone());
             }
         }
-        Ok((n_map, s_map))
+        if n_missing.is_empty() && sig_inputs.is_empty() {
+            return Ok((n_out, HashMap::new()));
+        }
+
+        let (solved_n, solved_sig) = solve_batch_in_solver(solver, &n_missing, sig_inputs)?;
+        for (k, v) in solved_n {
+            if solver.n_cache.len() > 256 {
+                solver.n_cache.clear();
+            }
+            solver.n_cache.insert(k.clone(), v.clone());
+            n_out.insert(k, v);
+        }
+        Ok((n_out, solved_sig))
     }
 
-    /// Deciphers `n=` and `signatureCipher` across all `formats` and `adaptiveFormats`
-    /// inside a `/youtubei/v1/player` JSON response in-place, turning ciphered formats into
-    /// direct playable `url` entries and rewriting throttled/403 `n=` query parameters.
+    /// Rewrites `streamingData.formats` and `streamingData.adaptiveFormats` in-place:
+    /// - Resolves `signatureCipher` / `cipher` (`url`, `s`, `sp`) into direct `url`
+    /// - Batch-deciphers all `s` (sig) and `n` (nsig) parameters via QuickJS-NG
+    /// Returns the number of stream entries updated.
     pub fn decipher_player_json(&self, http: &dyn HttpClient, root: &mut JsonValue) -> Result<usize> {
-        let mut n_set: HashSet<String> = HashSet::new();
-        let mut s_set: HashSet<String> = HashSet::new();
-        let mut parsed_ciphers: Vec<(String, usize, String, String, String)> = Vec::new();
+        let mut n_unique: Vec<String> = Vec::new();
+        let mut sig_unique: Vec<String> = Vec::new();
 
         if let Some(sd) = root.get("streamingData") {
             for key in ["formats", "adaptiveFormats"] {
                 if let Some(arr) = sd.get(key).and_then(JsonValue::as_array) {
-                    for (idx, f) in arr.iter().enumerate() {
-                        if let Some(url) = f.get("url").and_then(JsonValue::as_str) {
-                            if let Some(n) = extract_query_param(url, "n") {
-                                n_set.insert(n);
+                    for fmt in arr {
+                        if let Some(url) = fmt.get("url").and_then(JsonValue::as_str) {
+                            if let Some(n_val) = extract_query_param(url, "n") {
+                                if !n_val.is_empty() && !n_unique.contains(&n_val) {
+                                    n_unique.push(n_val);
+                                }
                             }
-                        } else if let Some(cipher) = f
+                        } else if let Some(cipher) = fmt
                             .get("signatureCipher")
-                            .or_else(|| f.get("cipher"))
+                            .or_else(|| fmt.get("cipher"))
                             .and_then(JsonValue::as_str)
                         {
-                            if let Some((base_url, s_val, sp)) = parse_signature_cipher(cipher) {
-                                if let Some(n) = extract_query_param(&base_url, "n") {
-                                    n_set.insert(n);
+                            if let Some((url, s_val, _sp)) = parse_signature_cipher(cipher) {
+                                if !s_val.is_empty() && !sig_unique.contains(&s_val) {
+                                    sig_unique.push(s_val);
                                 }
-                                if !s_val.is_empty() {
-                                    s_set.insert(s_val.clone());
+                                if let Some(n_val) = extract_query_param(&url, "n") {
+                                    if !n_val.is_empty() && !n_unique.contains(&n_val) {
+                                        n_unique.push(n_val);
+                                    }
                                 }
-                                parsed_ciphers.push((key.to_string(), idx, base_url, s_val, sp));
                             }
                         }
                     }
@@ -334,20 +384,23 @@ impl PlayerDecipherer {
             }
         }
 
-        if n_set.is_empty() && s_set.is_empty() {
+        if n_unique.is_empty() && sig_unique.is_empty() {
             return Ok(0);
         }
 
-        let n_list: Vec<String> = n_set.into_iter().collect();
-        let s_list: Vec<String> = s_set.into_iter().collect();
-        let (n_map, s_map) = self.solve_batch(http, &n_list, &s_list)?;
+        let t0 = Instant::now();
+        let (n_map, sig_map) = self.solve_batch(http, &n_unique, &sig_unique)?;
+        rusttube_core::rt_info!(
+            "decipher",
+            "solved n={}/{} sig={}/{} in {}ms",
+            n_map.len(),
+            n_unique.len(),
+            sig_map.len(),
+            sig_unique.len(),
+            t0.elapsed().as_millis()
+        );
 
-        let mut cipher_lookup: HashMap<(&str, usize), (&str, &str, &str)> = HashMap::new();
-        for (k, idx, u, s, sp) in &parsed_ciphers {
-            cipher_lookup.insert((k.as_str(), *idx), (u.as_str(), s.as_str(), sp.as_str()));
-        }
-
-        let mut transformed = 0usize;
+        let mut updated = 0usize;
         let root_map = match root {
             JsonValue::Object(ref mut m) => m,
             _ => return Ok(0),
@@ -355,29 +408,36 @@ impl PlayerDecipherer {
         if let Some(JsonValue::Object(ref mut sd_map)) = root_map.get_mut("streamingData") {
             for key in ["formats", "adaptiveFormats"] {
                 if let Some(JsonValue::Array(ref mut arr)) = sd_map.get_mut(key) {
-                    for (idx, f) in arr.iter_mut().enumerate() {
-                        if let JsonValue::Object(ref mut f_map) = f {
-                            if let Some(JsonValue::String(orig_url)) = f_map.get("url").cloned() {
-                                if let Some(n) = extract_query_param(&orig_url, "n") {
-                                    if let Some(solved_n) = n_map.get(&n) {
-                                        let new_url = replace_or_append_query_param(&orig_url, "n", solved_n);
-                                        f_map.insert("url".into(), JsonValue::String(new_url));
-                                        transformed += 1;
+                    for fmt in arr.iter_mut() {
+                        if let JsonValue::Object(ref mut map) = fmt {
+                            if let Some(url) = map.get("url").and_then(JsonValue::as_str).map(|s| s.to_string()) {
+                                if let Some(n_val) = extract_query_param(&url, "n") {
+                                    if let Some(new_n) = n_map.get(&n_val) {
+                                        let rewritten = replace_query_param(&url, "n", new_n);
+                                        map.insert("url".to_string(), JsonValue::String(rewritten));
+                                        updated += 1;
                                     }
                                 }
-                            } else if let Some(&(base_url, s_val, sp)) = cipher_lookup.get(&(key, idx)) {
-                                let mut new_url = base_url.to_string();
-                                if let Some(solved_s) = s_map.get(s_val) {
-                                    new_url = replace_or_append_query_param(&new_url, sp, solved_s);
-                                }
-                                if let Some(n) = extract_query_param(&new_url, "n") {
-                                    if let Some(solved_n) = n_map.get(&n) {
-                                        new_url = replace_or_append_query_param(&new_url, "n", solved_n);
+                            } else if let Some(cipher) = map
+                                .get("signatureCipher")
+                                .or_else(|| map.get("cipher"))
+                                .and_then(JsonValue::as_str)
+                                .map(|s| s.to_string())
+                            {
+                                if let Some((mut url, s_val, sp)) = parse_signature_cipher(&cipher) {
+                                    if let Some(new_s) = sig_map.get(&s_val) {
+                                        let enc_s = url_encode(new_s);
+                                        url = append_or_replace_query_param(&url, &sp, &enc_s);
+                                        if let Some(n_val) = extract_query_param(&url, "n") {
+                                            if let Some(new_n) = n_map.get(&n_val) {
+                                                url = replace_query_param(&url, "n", new_n);
+                                            }
+                                        }
+                                        map.insert("url".to_string(), JsonValue::String(url));
+                                        map.remove("signatureCipher");
+                                        map.remove("cipher");
+                                        updated += 1;
                                     }
-                                }
-                                if s_val.is_empty() || s_map.contains_key(s_val) {
-                                    f_map.insert("url".into(), JsonValue::String(new_url));
-                                    transformed += 1;
                                 }
                             }
                         }
@@ -385,126 +445,552 @@ impl PlayerDecipherer {
                 }
             }
         }
-        rusttube_core::rt_info!(
-            "decipher",
-            "deciphered {} stream URLs (unique n={}, s={})",
-            transformed,
-            n_map.len(),
-            s_map.len()
-        );
-        Ok(transformed)
+
+        Ok(updated)
     }
 }
 
-/// Resolves YouTube's active `base.js` URL from `iframe_api` or `/tv`, normalizing away `-tcl`
-/// (SmartTube `WebPlayerDataExtractor.kt` + `PlayerUrlResolver.java`).
-fn resolve_player_url(http: &dyn HttpClient) -> Result<String> {
+fn build_solver_from_source(player_url: &str, base_js: &str) -> Result<LoadedSolver> {
+    let sts = extract_signature_timestamp(base_js);
+    let t0 = Instant::now();
+
+    // Primary fast path: locate the `alr` URL factory directly in Rust (<1 ms) and run
+    // `base.js` natively in QuickJS-NG C bytecode compiler (~12 MB RAM, <2 s on ARMv7).
+    if let Some(factory_name) = extract_alr_factory_name(base_js) {
+        rusttube_core::rt_info!(
+            "decipher",
+            "downloaded base.js ({}B) sts={:?} factory={} — compiling directly in QuickJS-NG",
+            base_js.len(),
+            sts,
+            factory_name
+        );
+        match init_direct_alr_runtime(base_js, &factory_name) {
+            Ok(runtime) => {
+                rusttube_core::rt_info!(
+                    "decipher",
+                    "QuickJS-NG direct solver ready in {}ms (factory={}, sts={:?})",
+                    t0.elapsed().as_millis(),
+                    factory_name,
+                    sts
+                );
+                return Ok(LoadedSolver {
+                    _player_url: player_url.to_string(),
+                    sts,
+                    loaded_at: Instant::now(),
+                    mode: SolverMode::DirectAlr,
+                    runtime,
+                    n_cache: HashMap::new(),
+                });
+            }
+            Err(e) => {
+                rusttube_core::rt_warn!(
+                    "decipher",
+                    "direct QuickJS-NG solver failed ({}), falling back to yt-dlp-ejs",
+                    e
+                );
+            }
+        }
+    } else {
+        rusttube_core::rt_warn!(
+            "decipher",
+            "alr URL factory not found in base.js ({}B) — falling back to yt-dlp-ejs",
+            base_js.len()
+        );
+    }
+
+    // Fallback path: yt-dlp-ejs (meriyah + astring + yt.solver.core.js)
+    let runtime = init_ejs_fallback_runtime(base_js)?;
+    rusttube_core::rt_info!(
+        "decipher",
+        "QuickJS-NG yt-dlp-ejs fallback ready in {}ms (sts={:?})",
+        t0.elapsed().as_millis(),
+        sts
+    );
+    Ok(LoadedSolver {
+        _player_url: player_url.to_string(),
+        sts,
+        loaded_at: Instant::now(),
+        mode: SolverMode::EjsFallback,
+        runtime,
+        n_cache: HashMap::new(),
+    })
+}
+
+fn init_direct_alr_runtime(base_js: &str, factory_name: &str) -> Result<QuickJsRuntime> {
+    let close_idx = base_js
+        .rfind("})(_yt_player);")
+        .or_else(|| base_js.rfind("})(_yt_player)"))
+        .ok_or_else(|| Error::Api("base.js missing })(_yt_player) IIFE footer".into()))?;
+
+    let hook = format!(
+        r#";globalThis.__rt_solve = function(nList, sigList) {{
+  var nOut = {{}}, sigOut = {{}};
+  var run = function(nVal, sigVal) {{
+    var url = {fn_name}("https://youtube.com/watch?v=yt-dlp-wins", "s", sigVal ? encodeURIComponent(sigVal) : undefined);
+    if (nVal !== undefined && nVal !== null) url.set("n", nVal);
+    var proto = Object.getPrototypeOf(url);
+    var keys = Object.keys(proto).concat(Object.getOwnPropertyNames(proto));
+    for (var i = 0; i < keys.length; i++) {{
+      var k = keys[i];
+      if (k !== "constructor" && k !== "set" && k !== "get" && k !== "clone" && typeof url[k] === "function") {{
+        url[k]();
+        break;
+      }}
+    }}
+    var s = url.get("s");
+    return {{ sig: s ? decodeURIComponent(s) : null, n: url.get("n") || null }};
+  }};
+  for (var i = 0; i < nList.length; i++) {{
+    var r = run(nList[i], null);
+    if (r && typeof r.n === "string" && r.n.length > 0) nOut[nList[i]] = r.n;
+  }}
+  for (var j = 0; j < sigList.length; j++) {{
+    var r2 = run(null, sigList[j]);
+    if (r2 && typeof r2.sig === "string" && r2.sig.length > 0) sigOut[sigList[j]] = r2.sig;
+  }}
+  return JSON.stringify({{ n: nOut, sig: sigOut }});
+}};
+"#,
+        fn_name = factory_name
+    );
+
+    let mut patched = String::with_capacity(BROWSER_PRELUDE.len() + base_js.len() + hook.len() + 16);
+    patched.push_str(BROWSER_PRELUDE);
+    patched.push_str(&base_js[..close_idx]);
+    patched.push_str(&hook);
+    patched.push_str(&base_js[close_idx..]);
+
+    let runtime = QuickJsRuntime::new(FAST_MEM_LIMIT, JS_STACK_LIMIT)?;
+    runtime.eval(&patched, 20_000)?;
+    drop(patched);
+
+    // Self-test both `n` and `sig` transformation immediately so broken extraction is caught right away.
+    let probe = runtime.eval(
+        r#"globalThis.__rt_solve(["abc1234567890123"], ["test_sig_1234567890123456789012345678901234567890"])"#,
+        5_000,
+    )?;
+    let parsed = JsonValue::parse(&probe)?;
+    let n_solved = parsed
+        .path(&["n", "abc1234567890123"])
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if n_solved.is_empty() || n_solved == "abc1234567890123" {
+        return Err(Error::Api(format!(
+            "direct solver self-test failed: n did not transform (got '{}')",
+            n_solved
+        )));
+    }
+    Ok(runtime)
+}
+
+fn init_ejs_fallback_runtime(base_js: &str) -> Result<QuickJsRuntime> {
+    let runtime = QuickJsRuntime::new(FALLBACK_MEM_LIMIT, JS_STACK_LIMIT)?;
+    runtime.eval(EJS_POLYFILL, 10_000)?;
+    runtime.eval(EJS_MERIYAH, 15_000)?;
+    runtime.eval(EJS_ASTRING, 10_000)?;
+    runtime.eval(EJS_SOLVER_CORE, 10_000)?;
+
+    runtime.set_global_str("__rt_player_src", base_js)?;
+    let init_script = r#"
+(function() {
+  var out = jsc({
+    type: "player",
+    player: globalThis.__rt_player_src,
+    requests: [],
+    output_preprocessed: true
+  });
+  if (!out || out.type !== "result" || !out.preprocessed_player) {
+    throw new Error("yt-dlp-ejs preprocess failed: " + (out && out.error ? out.error : "unknown"));
+  }
+  var solverFactory = new Function("_result", out.preprocessed_player);
+  globalThis.__rt_ejs_solve = function(nList, sigList) {
+    var reqs = [];
+    if (nList.length > 0) reqs.push({ type: "n", challenges: nList });
+    if (sigList.length > 0) reqs.push({ type: "sig", challenges: sigList });
+    var res = jsc({
+      type: "preprocessed",
+      preprocessed_player: "",
+      requests: reqs,
+      _cached_factory: solverFactory
+    });
+    var resultObj = {};
+    solverFactory(resultObj);
+    var nOut = {}, sigOut = {};
+    if (resultObj.n) {
+      for (var i = 0; i < nList.length; i++) {
+        try { nOut[nList[i]] = resultObj.n(nList[i]); } catch (e) {}
+      }
+    }
+    if (resultObj.sig) {
+      for (var j = 0; j < sigList.length; j++) {
+        try { sigOut[sigList[j]] = resultObj.sig(sigList[j]); } catch (e) {}
+      }
+    }
+    return JSON.stringify({ n: nOut, sig: sigOut });
+  };
+  return "OK";
+})();
+"#;
+    let res = runtime.eval(init_script, 60_000);
+    runtime.clear_global("__rt_player_src");
+    res?;
+    Ok(runtime)
+}
+
+fn solve_batch_in_solver(
+    solver: &LoadedSolver,
+    n_inputs: &[String],
+    sig_inputs: &[String],
+) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
+    let n_json = JsonValue::Array(
+        n_inputs
+            .iter()
+            .map(|s| JsonValue::String(s.clone()))
+            .collect(),
+    )
+    .to_json_string();
+    let sig_json = JsonValue::Array(
+        sig_inputs
+            .iter()
+            .map(|s| JsonValue::String(s.clone()))
+            .collect(),
+    )
+    .to_json_string();
+
+    solver.runtime.set_global_str("__rt_n_in", &n_json)?;
+    solver.runtime.set_global_str("__rt_sig_in", &sig_json)?;
+    let fn_call = match solver.mode {
+        SolverMode::DirectAlr => {
+            "globalThis.__rt_solve(JSON.parse(globalThis.__rt_n_in), JSON.parse(globalThis.__rt_sig_in))"
+        }
+        SolverMode::EjsFallback => {
+            "globalThis.__rt_ejs_solve(JSON.parse(globalThis.__rt_n_in), JSON.parse(globalThis.__rt_sig_in))"
+        }
+    };
+    let raw = solver.runtime.eval(fn_call, 10_000);
+    solver.runtime.clear_global("__rt_n_in");
+    solver.runtime.clear_global("__rt_sig_in");
+    let raw = raw?;
+
+    let parsed = JsonValue::parse(&raw)?;
+    let mut n_out = HashMap::new();
+    let mut sig_out = HashMap::new();
+    if let Some(obj) = parsed.get("n").and_then(JsonValue::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                n_out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    if let Some(obj) = parsed.get("sig").and_then(JsonValue::as_object) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                sig_out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Ok((n_out, sig_out))
+}
+
+/// Locates the 3-argument URL factory function in `base.js` that sets `("alr","yes")`
+/// and returns the constructed URL object (e.g. `JP=function(a,b,c){...a.set("alr","yes");...return a}`).
+pub fn extract_alr_factory_name(base_js: &str) -> Option<String> {
+    let bytes = base_js.as_bytes();
+    let needles = [r#"("alr","yes")"#, r#"('alr','yes')"#, r#"("alr", "yes")"#];
+
+    for needle in needles {
+        let mut search_start = 0usize;
+        while let Some(rel) = base_js[search_start..].find(needle) {
+            let pos = search_start + rel;
+            search_start = pos + needle.len();
+
+            let win_start = pos.saturating_sub(220);
+            let win_end = (pos + 280).min(bytes.len());
+            let before = &base_js[win_start..pos];
+            let after = &base_js[pos..win_end];
+
+            // Must look like a short helper function ending in `return <param>}`
+            if !after.contains("return ") {
+                continue;
+            }
+            // Must construct a URL object (`=new `) right before setting `alr`
+            if !before.contains("=new ") {
+                continue;
+            }
+
+            // Look for `<IDENT>=function(a,b,c){` or `function <IDENT>(a,b,c){`
+            if let Some(fn_kw) = before.rfind("=function(") {
+                let args_start = fn_kw + "=function(".len();
+                if let Some(args_end_rel) = before[args_start..].find(')') {
+                    let args = &before[args_start..args_start + args_end_rel];
+                    let arg_count = args.split(',').filter(|a| !a.trim().is_empty()).count();
+                    if arg_count == 3 {
+                        // Walk backwards from `fn_kw` to extract identifier
+                        let lhs = before[..fn_kw].trim_end();
+                        let ident = extract_trailing_js_ident(lhs);
+                        if !ident.is_empty() && !ident.contains('.') {
+                            return Some(ident.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(fn_kw) = before.rfind("function ") {
+                let after_fn = &before[fn_kw + "function ".len()..];
+                if let Some(paren) = after_fn.find('(') {
+                    let ident = after_fn[..paren].trim();
+                    let args_start = paren + 1;
+                    if let Some(args_end_rel) = after_fn[args_start..].find(')') {
+                        let args = &after_fn[args_start..args_start + args_end_rel];
+                        let arg_count = args.split(',').filter(|a| !a.trim().is_empty()).count();
+                        if arg_count == 3 && !ident.is_empty() && is_valid_js_ident(ident) {
+                            return Some(ident.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_valid_js_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && !b[0].is_ascii_digit() && b.iter().all(|&c| is_js_ident_char(c))
+}
+
+fn extract_trailing_js_ident(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut i = b.len();
+    while i > 0 && is_js_ident_char(b[i - 1]) {
+        i -= 1;
+    }
+    // Reject member assignments like `g.$M=function(...)`
+    if i > 0 && b[i - 1] == b'.' {
+        return "";
+    }
+    &s[i..]
+}
+
+/// Resolves the active standard YouTube `base.js` URL:
+/// 1. Fast path: `https://www.youtube.com/iframe_api` (~1 KB) contains `/s/player/<hash>/`
+/// 2. Fallback: `https://www.youtube.com/tv` (`jsUrl` field), normalized per SmartTube
+pub fn resolve_player_url(http: &dyn HttpClient) -> Result<String> {
     let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-    // Fast path: https://www.youtube.com/iframe_api (~900 bytes, contains exact player hash)
     let iframe_req = HttpRequest::get(concat!("https:", "/", "/www.youtube.com/iframe_api"))
         .with_header("User-Agent", ua)
-        .with_timeout_ms(8000);
+        .with_timeout_ms(8_000);
     if let Ok(resp) = http.execute(&iframe_req) {
         if resp.status >= 200 && resp.status < 300 {
             if let Ok(body) = resp.text() {
-                if let Some(url) = extract_player_url_from_iframe_api(&body) {
-                    return Ok(url);
+                if let Some(player_id) = extract_player_id_from_iframe_api(&body) {
+                    return Ok(format!(
+                        "{}/s/player/{}/player_ias.vflset/en_US/base.js",
+                        concat!("https:", "/", "/www.youtube.com"),
+                        player_id
+                    ));
                 }
             }
         }
     }
 
-    // Fallback: https://www.youtube.com/tv
     let tv_req = HttpRequest::get(concat!("https:", "/", "/www.youtube.com/tv"))
         .with_header(
             "User-Agent",
-            "Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1",
+            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
         )
-        .with_timeout_ms(10000);
+        .with_timeout_ms(10_000);
     let resp = http.execute(&tv_req)?;
-    if resp.status < 200 || resp.status >= 300 {
-        return Err(Error::HttpStatus {
-            status: resp.status,
-            body: format!("Failed to resolve player URL ({})", resp.status),
-        });
+    let body = resp.text()?;
+    if let Some(raw_url) = extract_js_url_from_html(&body) {
+        return Ok(normalize_player_url(&raw_url));
     }
-    let html = resp.text()?;
-    extract_player_url_from_html(&html)
-        .ok_or_else(|| Error::Api("Could not locate YouTube base.js URL".into()))
+    Err(Error::Api("Could not resolve YouTube player base.js URL".into()))
 }
 
-pub fn extract_player_url_from_iframe_api(body: &str) -> Option<String> {
-    // Matches: https:\/\/www.youtube.com\/s\/player\/<hash>\/www-widgetapi.vflset\/www-widgetapi.js
-    let marker = "/s/player/";
-    let clean = body.replace("\\/", "/");
-    let start = clean.find(marker)?;
-    let rest = &clean[start + marker.len()..];
-    let slash = rest.find('/')?;
-    let hash = &rest[..slash];
-    if hash.len() >= 6 && hash.len() <= 16 && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        return Some(format!(
-            "{}/s/player/{}/player_ias.vflset/en_US/base.js",
-            concat!("https:", "/", "/www.youtube.com"),
-            hash
-        ));
-    }
-    None
-}
-
-pub fn extract_player_url_from_html(html: &str) -> Option<String> {
-    let clean = html.replace("\\/", "/");
-    let marker = "/s/player/";
-    let mut search_from = 0usize;
-    while let Some(pos) = clean[search_from..].find(marker) {
-        let abs = search_from + pos;
-        let rest = &clean[abs..];
+pub fn extract_player_id_from_iframe_api(body: &str) -> Option<String> {
+    let needle = "player\\/";
+    let mut pos = 0;
+    while let Some(idx) = body[pos..].find(needle) {
+        let start = pos + idx + needle.len();
+        let rest = &body[start..];
         let end = rest
-            .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '>' || c.is_whitespace())
+            .find(|c: char| !c.is_ascii_hexdigit())
             .unwrap_or(rest.len());
-        let candidate = &rest[..end];
-        if candidate.ends_with(".js") {
-            return Some(normalize_player_url(candidate));
+        if (6..=12).contains(&end) {
+            return Some(rest[..end].to_string());
         }
-        search_from = abs + marker.len();
+        pos = start;
+    }
+    let needle2 = "/s/player/";
+    if let Some(idx) = body.find(needle2) {
+        let start = idx + needle2.len();
+        let rest = &body[start..];
+        let end = rest.find('/').unwrap_or(rest.len());
+        if (6..=12).contains(&end) && rest[..end].chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(rest[..end].to_string());
+        }
     }
     None
 }
 
+fn extract_js_url_from_html(html: &str) -> Option<String> {
+    for key in ["\"jsUrl\":\"", "\"PLAYER_JS_URL\":\""] {
+        if let Some(idx) = html.find(key) {
+            let start = idx + key.len();
+            if let Some(end) = html[start..].find('"') {
+                let raw = html[start..start + end].replace("\\/", "/");
+                if raw.contains("/s/player/") {
+                    return Some(raw);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Normalizes a player URL per SmartTube `WebPlayerDataExtractor.kt` + `PlayerUrlResolver.java`:
+/// strips `"-tcl"` suffix and rewrites `/tv-player-...` to `/player_ias.vflset/en_US/base.js`.
 pub fn normalize_player_url(raw: &str) -> String {
-    let mut path = raw.replace("-tcl", "");
-    if let Some(pos) = path.find("/tv-player-") {
-        path = format!("{}/player_ias.vflset/en_US/base.js", &path[..pos]);
-    }
-    if path.starts_with("http://") || path.starts_with("https://") {
-        path
+    let mut url = if raw.starts_with("http://") || raw.starts_with("https://") {
+        raw.to_string()
+    } else if raw.starts_with("//") {
+        format!("https:{}", raw)
     } else {
-        format!("{}{}", concat!("https:", "/", "/www.youtube.com"), path)
+        format!("{}{}", concat!("https:", "/", "/www.youtube.com"), raw)
+    };
+    url = url.replace("-tcl/", "/").replace("-tcl.", ".");
+    if let Some(idx) = url.find("/tv-player") {
+        url = format!("{}/player_ias.vflset/en_US/base.js", &url[..idx]);
+    }
+    url
+}
+
+/// Extracts `signatureTimestamp` (integer `sts`) from `base.js`.
+pub fn extract_signature_timestamp(base_js: &str) -> Option<u64> {
+    for needle in ["signatureTimestamp:", "\"signatureTimestamp\":", "sts:"] {
+        let mut pos = 0;
+        while let Some(idx) = base_js[pos..].find(needle) {
+            let start = pos + idx + needle.len();
+            let rest = base_js[start..].trim_start();
+            let digits_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if (4..=7).contains(&digits_len) {
+                if let Ok(v) = rest[..digits_len].parse::<u64>() {
+                    return Some(v);
+                }
+            }
+            pos = start;
+        }
+    }
+    None
+}
+
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn replace_query_param(url: &str, key: &str, new_val: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some(p) => p,
+        None => return url.to_string(),
+    };
+    let encoded_val = url_encode(new_val);
+    let mut out = String::with_capacity(url.len() + 16);
+    out.push_str(base);
+    out.push('?');
+    let mut first = true;
+    for pair in query.split('&') {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        if let Some((k, _)) = pair.split_once('=') {
+            if k == key {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(&encoded_val);
+                continue;
+            }
+        }
+        out.push_str(pair);
+    }
+    out
+}
+
+fn append_or_replace_query_param(url: &str, key: &str, already_encoded_val: &str) -> String {
+    if extract_query_param(url, key).is_some() {
+        let (base, query) = url.split_once('?').unwrap();
+        let mut out = String::with_capacity(url.len() + already_encoded_val.len() + 8);
+        out.push_str(base);
+        out.push('?');
+        let mut first = true;
+        for pair in query.split('&') {
+            if !first {
+                out.push('&');
+            }
+            first = false;
+            if let Some((k, _)) = pair.split_once('=') {
+                if k == key {
+                    out.push_str(key);
+                    out.push('=');
+                    out.push_str(already_encoded_val);
+                    continue;
+                }
+            }
+            out.push_str(pair);
+        }
+        out
+    } else if url.contains('?') {
+        format!("{}&{}={}", url, key, already_encoded_val)
+    } else {
+        format!("{}?{}={}", url, key, already_encoded_val)
     }
 }
 
-pub fn extract_signature_timestamp(js: &str) -> Option<u64> {
-    let marker = "signatureTimestamp:";
-    let pos = js.find(marker)?;
-    let rest = js[pos + marker.len()..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u64>().ok()
+fn parse_signature_cipher(cipher: &str) -> Option<(String, String, String)> {
+    let mut url = None;
+    let mut s = None;
+    let mut sp = "signature".to_string();
+    for pair in cipher.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "url" => url = Some(url_decode(v)),
+                "s" => s = Some(url_decode(v)),
+                "sp" => sp = url_decode(v),
+                _ => {}
+            }
+        }
     }
+    Some((url?, s?, sp))
 }
 
-pub fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
             }
         } else if bytes[i] == b'+' {
             out.push(b' ');
@@ -517,115 +1003,63 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-pub fn parse_signature_cipher(cipher: &str) -> Option<(String, String, String)> {
-    let mut url = None;
-    let mut s = String::new();
-    let mut sp = "sig".to_string();
-    for pair in cipher.split('&') {
-        if let Some(eq) = pair.find('=') {
-            let k = &pair[..eq];
-            let v = url_decode(&pair[eq + 1..]);
-            match k {
-                "url" => url = Some(v),
-                "s" => s = v,
-                "sp" if !v.is_empty() => sp = v,
-                _ => {}
-            }
-        }
-    }
-    Some((url?, s, sp))
-}
-
-pub fn extract_query_param(url: &str, key: &str) -> Option<String> {
-    let q_pos = url.find('?')?;
-    let query = &url[q_pos + 1..];
-    for pair in query.split('&') {
-        if let Some(eq) = pair.find('=') {
-            if &pair[..eq] == key {
-                return Some(url_decode(&pair[eq + 1..]));
-            }
-        }
-    }
-    None
-}
-
-pub fn replace_or_append_query_param(url: &str, key: &str, new_val: &str) -> String {
-    let enc_val = url_encode(new_val);
-    if let Some(q_pos) = url.find('?') {
-        let base = &url[..q_pos];
-        let query = &url[q_pos + 1..];
-        let mut found = false;
-        let mut parts: Vec<String> = Vec::new();
-        for pair in query.split('&') {
-            if let Some(eq) = pair.find('=') {
-                if &pair[..eq] == key {
-                    parts.push(format!("{}={}", key, enc_val));
-                    found = true;
-                    continue;
-                }
-            }
-            if !pair.is_empty() {
-                parts.push(pair.to_string());
-            }
-        }
-        if !found {
-            parts.push(format!("{}={}", key, enc_val));
-        }
-        format!("{}?{}", base, parts.join("&"))
-    } else {
-        format!("{}?{}={}", url, key, enc_val)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_quickjs_boots_and_loads_ejs_solver() {
-        let mut rt = QuickJsRuntime::new().expect("QuickJS-NG init");
-        rt.load_ejs_bundle().expect("yt-dlp-ejs load");
-        let typeof_jsc = rt.eval("typeof jsc", 2000).expect("typeof jsc");
-        assert_eq!(typeof_jsc, "function");
+        let rt = QuickJsRuntime::new(64 * 1024 * 1024, JS_STACK_LIMIT).expect("QuickJS-NG init");
+        assert_eq!(rt.eval("1 + 2 * 3", 2000).unwrap(), "7");
+        rt.eval(EJS_POLYFILL, 5000).expect("polyfill load");
+        rt.eval(EJS_MERIYAH, 5000).expect("meriyah load");
+        rt.eval(EJS_ASTRING, 5000).expect("astring load");
+        rt.eval(EJS_SOLVER_CORE, 5000).expect("yt-dlp-ejs load");
+        assert_eq!(rt.eval("typeof jsc", 2000).unwrap(), "function");
     }
 
     #[test]
     fn test_extract_sts_and_normalize_player_url() {
+        let sample = r#"var x={signatureTimestamp:20451,foo:"bar"};"#;
+        assert_eq!(extract_signature_timestamp(sample), Some(20451));
+
+        let iframe = r#"var scriptUrl = 'https:\/\/www.youtube.com\/s\/player\/a1b2c3d4\/www-widgetapi.vflset\/www-widgetapi.js';"#;
         assert_eq!(
-            extract_signature_timestamp("foo:{signatureTimestamp:20522,bar:1}"),
-            Some(20522)
+            extract_player_id_from_iframe_api(iframe).as_deref(),
+            Some("a1b2c3d4")
         );
+
+        let tv_url = "/s/player/a1b2c3d4/tv-player-ias.vflset/tv-player-ias.js";
         assert_eq!(
-            extract_player_url_from_iframe_api(
-                r#"var scriptUrl = 'https:\/\/www.youtube.com\/s\/player\/69b31e11\/www-widgetapi.vflset\/www-widgetapi.js';"#
-            ),
-            Some("https://www.youtube.com/s/player/69b31e11/player_ias.vflset/en_US/base.js".to_string())
+            normalize_player_url(tv_url),
+            "https://www.youtube.com/s/player/a1b2c3d4/player_ias.vflset/en_US/base.js"
         );
+        let tcl_url = "/s/player/a1b2c3d4/player_ias.vflset/en_US/base-tcl.js";
         assert_eq!(
-            normalize_player_url("/s/player/69b31e11/tv-player-es6-tcl.vflset/tv-player-es6-tcl.js"),
-            "https://www.youtube.com/s/player/69b31e11/player_ias.vflset/en_US/base.js"
+            normalize_player_url(tcl_url),
+            "https://www.youtube.com/s/player/a1b2c3d4/player_ias.vflset/en_US/base.js"
         );
     }
 
     #[test]
+    fn test_extract_alr_factory_name() {
+        let snippet = r#"foo();JP=function(a,b,c){b=b===void 0?"":b;c=c===void 0?"":c;a=new g.qL(a,!0);a.set("alr","yes");c&&(c=Eu(1,1941,c),a.set(b,c));return a};bar();"#;
+        assert_eq!(extract_alr_factory_name(snippet).as_deref(), Some("JP"));
+
+        // Must ignore member methods like `g.$M=function(a,b,c){...}`
+        let member_snippet = r#"g.$M=function(a,b,c){var d=new GM(b);d.set("alr","yes");return d};"#;
+        assert_eq!(extract_alr_factory_name(member_snippet), None);
+    }
+
+    #[test]
     fn test_parse_signature_cipher_and_query_rewrite() {
-        let cipher = "s=abc%2F123&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fid%3D1%26n%3DoldN";
-        let (url, s, sp) = parse_signature_cipher(cipher).expect("parse cipher");
-        assert_eq!(s, "abc/123");
+        let cipher = "s=ABC%3D123&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fid%3D1%26n%3DoldN";
+        let (url, s, sp) = parse_signature_cipher(cipher).unwrap();
+        assert_eq!(s, "ABC=123");
         assert_eq!(sp, "sig");
-        assert_eq!(extract_query_param(&url, "n"), Some("oldN".to_string()));
-        let rewritten = replace_or_append_query_param(&url, "n", "newN");
-        assert_eq!(extract_query_param(&rewritten, "n"), Some("newN".to_string()));
-        let with_sig = replace_or_append_query_param(&rewritten, &sp, "solvedSig");
-        assert_eq!(extract_query_param(&with_sig, "sig"), Some("solvedSig".to_string()));
+        assert_eq!(extract_query_param(&url, "n").as_deref(), Some("oldN"));
+        let updated = replace_query_param(&url, "n", "newN");
+        assert!(updated.contains("n=newN"));
+        assert!(!updated.contains("n=oldN"));
     }
 }

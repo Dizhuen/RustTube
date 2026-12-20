@@ -300,6 +300,16 @@ impl InnerTubeClient {
         self.decipherer.invalidate();
     }
 
+    pub fn invalidate_decipherer_if_stale(&self, min_age: std::time::Duration) -> bool {
+        self.decipherer.invalidate_if_stale(min_age)
+    }
+
+    pub fn warmup_decipherer(&self) {
+        if let Err(e) = self.decipherer.ensure_ready(self.http.as_ref()) {
+            rusttube_core::rt_warn!("decipher", "background warmup deferred: {}", e);
+        }
+    }
+
     pub fn playback_profiles(&self) -> &'static [ClientProfile] {
         if self.is_signed_in() {
             &AUTHED_PLAYBACK_PROFILES

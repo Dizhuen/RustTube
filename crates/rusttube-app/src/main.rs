@@ -107,6 +107,12 @@ fn main() {
         Err(_) => Arc::new(MockHttpClient::new()),
     };
     let innertube = Arc::new(InnerTubeClient::new(http.clone(), cfg.language, &cfg.region_code));
+    {
+        let it_warm = innertube.clone();
+        std::thread::spawn(move || {
+            it_warm.warmup_decipherer();
+        });
+    }
     let mut startup_refresh_token: Option<(String, Option<String>, Option<String>, Option<String>)> = None;
     if let Some(ref tok) = store.auth_tokens {
         innertube.set_access_token(Some(tok.access_token.clone()));
