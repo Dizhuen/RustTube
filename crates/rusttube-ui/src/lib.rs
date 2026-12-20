@@ -320,6 +320,8 @@ pub mod navigation {
         pub selected_chip: usize,
         pub shelf_scroll_y: usize,
         pub card_scroll_x: usize,
+        pub shelf_scrolls_x: Vec<usize>,
+        pub last_shelf_focus: (usize, usize),
         pub search_cyrillic: bool,
         pub search_layout: u8,
         pub splash_progress: f32,
@@ -336,6 +338,8 @@ pub mod navigation {
                 selected_chip: 0,
                 shelf_scroll_y: 0,
                 card_scroll_x: 0,
+                shelf_scrolls_x: Vec::new(),
+                last_shelf_focus: (0, 0),
                 search_cyrillic: true,
                 search_layout: 0,
                 splash_progress: 1.0,
@@ -361,12 +365,65 @@ pub mod navigation {
             };
         }
 
+        pub fn shelf_scroll_x(&self, shelf: usize) -> usize {
+            self.shelf_scrolls_x.get(shelf).copied().unwrap_or(0)
+        }
+
+        fn set_shelf_scroll_x(&mut self, shelf: usize, val: usize) {
+            if self.shelf_scrolls_x.len() <= shelf {
+                self.shelf_scrolls_x.resize(shelf + 1, 0);
+            }
+            self.shelf_scrolls_x[shelf] = val;
+            self.card_scroll_x = val;
+        }
+
+        pub fn reset_feed_scroll(&mut self) {
+            self.shelf_scroll_y = 0;
+            self.card_scroll_x = 0;
+            self.shelf_scrolls_x.clear();
+            self.last_shelf_focus = (0, 0);
+        }
+
+        fn sync_vertical_scroll(&mut self, shelf: usize) {
+            if shelf < self.shelf_scroll_y {
+                self.shelf_scroll_y = shelf;
+            } else if shelf >= self.shelf_scroll_y + 2 {
+                self.shelf_scroll_y = shelf - 1;
+            }
+        }
+
+        fn restore_shelf_focus(&mut self, shelf_counts: &[usize]) -> FocusZone {
+            if shelf_counts.is_empty() {
+                self.shelf_scroll_y = 0;
+                self.card_scroll_x = 0;
+                return FocusZone::ShelfCard { shelf: 0, card: 0 };
+            }
+            let (saved_s, saved_c) = self.last_shelf_focus;
+            let s = saved_s.min(shelf_counts.len() - 1);
+            let len = shelf_counts[s];
+            let c = if len > 0 { saved_c.min(len - 1) } else { 0 };
+            let mut scroll = self.shelf_scroll_x(s);
+            if c < scroll {
+                scroll = c;
+            } else if c >= scroll + 3 {
+                scroll = c - 2;
+            }
+            self.set_shelf_scroll_x(s, scroll);
+            self.sync_vertical_scroll(s);
+            self.last_shelf_focus = (s, c);
+            FocusZone::ShelfCard { shelf: s, card: c }
+        }
+
         pub fn push_screen(&mut self, next: ActiveScreen) {
+            if let FocusZone::ShelfCard { shelf, card } = self.focus {
+                self.last_shelf_focus = (shelf, card);
+            }
             if self.screen != ActiveScreen::Splash { self.history.push(self.screen); }
             self.screen = next;
             self.rail_expanded = false;
-            self.shelf_scroll_y = 0;
-            self.card_scroll_x = 0;
+            if matches!(next, ActiveScreen::Channel | ActiveScreen::Browse(_)) {
+                self.reset_feed_scroll();
+            }
             self.focus = match next {
                 ActiveScreen::Splash => FocusZone::ShelfCard { shelf: 0, card: 0 },
                 ActiveScreen::AccountPicker => FocusZone::AccountPickerAvatar { index: 0 },
@@ -384,7 +441,12 @@ pub mod navigation {
                     ActiveScreen::AccountPicker => FocusZone::AccountPickerAvatar { index: 0 },
                     ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
                     ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
-                    _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
+                    _ => {
+                        let (s, c) = self.last_shelf_focus;
+                        self.card_scroll_x = self.shelf_scroll_x(s);
+                        self.sync_vertical_scroll(s);
+                        FocusZone::ShelfCard { shelf: s, card: c }
+                    }
                 };
                 true
             } else {
@@ -439,7 +501,7 @@ pub mod navigation {
             }
         }
 
-        pub fn handle_key(&mut self, key: RemoteKey, chip_count: usize, shelf_counts: &[usize], settings_count: usize) {
+        pub fn handle_key(&mut self, key: RemoteKey, chip_count: usize, shelf_counts: &[usize], _settings_count: usize) {
             if self.screen == ActiveScreen::Splash {
                 self.splash_progress = 1.0;
                 self.screen = ActiveScreen::Browse(NavSection::Home);
@@ -464,8 +526,7 @@ pub mod navigation {
                             self.active_section = sec;
                             self.screen = ActiveScreen::Browse(sec);
                             self.rail_expanded = false;
-                            self.shelf_scroll_y = 0;
-                            self.card_scroll_x = 0;
+                            self.reset_feed_scroll();
                             self.focus = match sec {
                                 NavSection::Search => FocusZone::SearchKeyboard { row: 0, col: 0 },
                                 NavSection::Settings => FocusZone::SettingsList { index: 0 },
@@ -478,7 +539,7 @@ pub mod navigation {
                         self.focus = match self.screen {
                             ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
                             ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
-                            _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
+                            _ => self.restore_shelf_focus(shelf_counts),
                         };
                     }
                     _ => {}
@@ -492,7 +553,13 @@ pub mod navigation {
                         if chip_count > 0 {
                             self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
                         } else {
-                            self.focus = FocusZone::ShelfCard { shelf: 0, card: 0 };
+                            let s0_scroll = self.shelf_scroll_x(0);
+                            let s0_len = shelf_counts.first().copied().unwrap_or(0);
+                            let c = if s0_len > 0 { s0_scroll.min(s0_len - 1) } else { 0 };
+                            self.shelf_scroll_y = 0;
+                            self.set_shelf_scroll_x(0, c.min(s0_scroll));
+                            self.last_shelf_focus = (0, c);
+                            self.focus = FocusZone::ShelfCard { shelf: 0, card: c };
                         }
                     }
                     RemoteKey::Select => {
@@ -509,47 +576,96 @@ pub mod navigation {
                     }
                     RemoteKey::Right if index + 1 < chip_count => self.focus = FocusZone::CategoryChips { index: index + 1 },
                     RemoteKey::Up if self.screen != ActiveScreen::Channel => self.focus = FocusZone::SearchBar,
-                    RemoteKey::Down if !shelf_counts.is_empty() => self.focus = FocusZone::ShelfCard { shelf: 0, card: 0 },
+                    RemoteKey::Down if !shelf_counts.is_empty() => {
+                        let s0_scroll = self.shelf_scroll_x(0);
+                        let s0_len = shelf_counts.first().copied().unwrap_or(0);
+                        let c = if s0_len > 0 { s0_scroll.min(s0_len - 1) } else { 0 };
+                        self.shelf_scroll_y = 0;
+                        self.set_shelf_scroll_x(0, c.min(s0_scroll));
+                        self.last_shelf_focus = (0, c);
+                        self.focus = FocusZone::ShelfCard { shelf: 0, card: c };
+                    }
                     RemoteKey::Select => self.selected_chip = index,
                     _ => {}
                 },
                 FocusZone::ShelfCard { shelf, card } => match key {
                     RemoteKey::Left if card > 0 => {
                         let next_c = card - 1;
-                        if next_c < self.card_scroll_x { self.card_scroll_x = next_c; }
+                        let mut scroll = self.shelf_scroll_x(shelf);
+                        if next_c < scroll {
+                            scroll = next_c;
+                        }
+                        self.set_shelf_scroll_x(shelf, scroll);
+                        self.last_shelf_focus = (shelf, next_c);
                         self.focus = FocusZone::ShelfCard { shelf, card: next_c };
                     }
                     RemoteKey::Left | RemoteKey::Back => {
+                        self.last_shelf_focus = (shelf, card);
                         self.rail_expanded = true;
                         self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
                     }
                     RemoteKey::Right if card + 1 < shelf_counts.get(shelf).copied().unwrap_or(0) => {
                         let next_c = card + 1;
-                        if next_c >= self.card_scroll_x + 3 { self.card_scroll_x = next_c - 2; }
+                        let mut scroll = self.shelf_scroll_x(shelf);
+                        if next_c >= scroll + 3 {
+                            scroll = next_c - 2;
+                        }
+                        self.set_shelf_scroll_x(shelf, scroll);
+                        self.last_shelf_focus = (shelf, next_c);
                         self.focus = FocusZone::ShelfCard { shelf, card: next_c };
                     }
                     RemoteKey::Up if shelf > 0 => {
+                        let cur_scroll = self.shelf_scroll_x(shelf);
+                        let visual_slot = card.saturating_sub(cur_scroll);
                         let next_s = shelf - 1;
-                        if next_s < self.shelf_scroll_y { self.shelf_scroll_y = next_s; }
                         let next_len = shelf_counts.get(next_s).copied().unwrap_or(0);
-                        let vis_col = card.saturating_sub(self.card_scroll_x);
-                        let new_card = vis_col.min(next_len.saturating_sub(1));
-                        self.card_scroll_x = 0;
+                        let mut next_scroll = self.shelf_scroll_x(next_s);
+                        let new_card = if next_len > 0 {
+                            next_scroll = next_scroll.min(next_len - 1);
+                            (next_scroll + visual_slot).min(next_len - 1)
+                        } else {
+                            next_scroll = 0;
+                            0
+                        };
+                        if new_card < next_scroll {
+                            next_scroll = new_card;
+                        } else if new_card >= next_scroll + 3 {
+                            next_scroll = new_card - 2;
+                        }
+                        self.set_shelf_scroll_x(next_s, next_scroll);
+                        self.sync_vertical_scroll(next_s);
+                        self.last_shelf_focus = (next_s, new_card);
                         self.focus = FocusZone::ShelfCard { shelf: next_s, card: new_card };
                     }
                     RemoteKey::Up if chip_count > 0 => {
+                        self.last_shelf_focus = (shelf, card);
                         self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
                     }
                     RemoteKey::Up => {
+                        self.last_shelf_focus = (shelf, card);
                         self.focus = FocusZone::SearchBar;
                     }
                     RemoteKey::Down if shelf + 1 < shelf_counts.len() => {
+                        let cur_scroll = self.shelf_scroll_x(shelf);
+                        let visual_slot = card.saturating_sub(cur_scroll);
                         let next_s = shelf + 1;
-                        if next_s >= self.shelf_scroll_y + 2 { self.shelf_scroll_y = next_s - 1; }
                         let next_len = shelf_counts.get(next_s).copied().unwrap_or(0);
-                        let vis_col = card.saturating_sub(self.card_scroll_x);
-                        let new_card = vis_col.min(next_len.saturating_sub(1));
-                        self.card_scroll_x = 0;
+                        let mut next_scroll = self.shelf_scroll_x(next_s);
+                        let new_card = if next_len > 0 {
+                            next_scroll = next_scroll.min(next_len - 1);
+                            (next_scroll + visual_slot).min(next_len - 1)
+                        } else {
+                            next_scroll = 0;
+                            0
+                        };
+                        if new_card < next_scroll {
+                            next_scroll = new_card;
+                        } else if new_card >= next_scroll + 3 {
+                            next_scroll = new_card - 2;
+                        }
+                        self.set_shelf_scroll_x(next_s, next_scroll);
+                        self.sync_vertical_scroll(next_s);
+                        self.last_shelf_focus = (next_s, new_card);
                         self.focus = FocusZone::ShelfCard { shelf: next_s, card: new_card };
                     }
                     _ => {}
@@ -1277,11 +1393,7 @@ pub mod screens {
         let sy = shelf_base_y + ((vis_idx as f32) - anim_y_frac) * SHELF_STEP_Y;
             if sy > LOGICAL_HEIGHT { break; }
             dl.text(left, sy, 36.0, TEXT_PRIMARY, true, &shelf.title);
-            let scroll_c = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) {
-                nav.card_scroll_x
-            } else {
-                0
-            };
+            let scroll_c = nav.shelf_scroll_x(si);
             for (vis_c, (ci, item)) in shelf.items.iter().enumerate().skip(scroll_c).take(4).enumerate() {
                 let anim_x_frac = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) { extra.anim.map(|a| a.card_scroll_x - (nav.card_scroll_x as f32)).unwrap_or(0.0) } else { 0.0 };
             let card_x = left + ((vis_c as f32) - anim_x_frac) * (CARD_W + CARD_GAP);
@@ -2059,5 +2171,41 @@ mod tests {
         let (size, modules) = qr::encode(b"https://www.google.com/device").expect("QR encode");
         assert_eq!(size, 25);
         assert_eq!(modules.len(), 25 * 25);
+    }
+
+    #[test]
+    fn test_independent_shelf_scroll_and_visual_slot_alignment() {
+        use crate::navigation::{ActiveScreen, FocusZone, NavigationState, RemoteKey};
+        let mut nav = NavigationState::default();
+        let counts = [6usize, 6, 6];
+        // Scroll right 4 times on shelf 0 -> card=4, scroll_x[0]=2 (visual slot 2)
+        for _ in 0..4 {
+            nav.handle_key(RemoteKey::Right, 0, &counts, 0);
+        }
+        assert_eq!(nav.focus, FocusZone::ShelfCard { shelf: 0, card: 4 });
+        assert_eq!(nav.shelf_scroll_x(0), 2);
+
+        // Move Down to shelf 1 (which has scroll_x[1]=0): visual slot 2 -> card=2, while shelf 0 keeps scroll_x[0]=2!
+        nav.handle_key(RemoteKey::Down, 0, &counts, 0);
+        assert_eq!(nav.focus, FocusZone::ShelfCard { shelf: 1, card: 2 });
+        assert_eq!(nav.shelf_scroll_x(0), 2);
+        assert_eq!(nav.shelf_scroll_x(1), 0);
+
+        // Move Up back to shelf 0: visual slot 2 on shelf 0 (scroll_x[0]=2) -> restores card=4!
+        nav.handle_key(RemoteKey::Up, 0, &counts, 0);
+        assert_eq!(nav.focus, FocusZone::ShelfCard { shelf: 0, card: 4 });
+        assert_eq!(nav.shelf_scroll_x(0), 2);
+
+        // Open sidebar via Back and close via Right -> restores exact shelf 0, card 4!
+        nav.handle_key(RemoteKey::Back, 0, &counts, 0);
+        assert!(nav.rail_expanded);
+        nav.handle_key(RemoteKey::Right, 0, &counts, 0);
+        assert!(!nav.rail_expanded);
+        assert_eq!(nav.focus, FocusZone::ShelfCard { shelf: 0, card: 4 });
+
+        // Open Watch screen and pop back -> restores exact shelf 0, card 4!
+        nav.push_screen(ActiveScreen::Watch);
+        assert!(nav.pop_screen());
+        assert_eq!(nav.focus, FocusZone::ShelfCard { shelf: 0, card: 4 });
     }
 }

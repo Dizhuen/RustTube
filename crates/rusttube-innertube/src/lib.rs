@@ -153,6 +153,15 @@ impl InnerTubeClient {
         self.visitor_data.read().ok().and_then(|g| g.as_ref().map(|s| !s.is_empty())).unwrap_or(false)
     }
 
+    /// Clears cached visitorData and flushes pooled HTTP/TLS connections.
+    /// Called automatically when YouTube rejects playback streams with HTTP 403.
+    pub fn clear_visitor_data(&self) {
+        if let Ok(mut g) = self.visitor_data.write() {
+            *g = None;
+        }
+        self.http.reset_connections();
+    }
+
     pub fn is_signed_in(&self) -> bool {
         self.access_token.read().map(|g| g.is_some()).unwrap_or(false)
     }
@@ -612,5 +621,21 @@ mod tests {
 
         assert!(TV_OAUTH_CLIENT_ID.ends_with(".apps.googleusercontent.com"));
         assert!(!TV_OAUTH_CLIENT_SECRET.is_empty());
+    }
+
+    #[test]
+    fn test_fetch_playback_403_triggers_connection_reset_and_rejects_broken_stream() {
+        use rusttube_core::http::MockHttpClient;
+        let mock = Arc::new(MockHttpClient::new());
+        mock.stub(
+            "/youtubei/v1/player",
+            200,
+            br#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"dQw4w9WgXcQ","title":"Test","author":"Ch","lengthSeconds":"120"},"streamingData":{"adaptiveFormats":[{"itag":137,"url":"https://rr1.googlevideo.com/videoplayback?id=1","mimeType":"video/mp4; codecs=\"avc1.640028\"","width":1920,"height":1080,"bitrate":2500000},{"itag":140,"url":"https://rr1.googlevideo.com/videoplayback?id=2","mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000}]}}"#.to_vec(),
+        );
+        mock.stub("googlevideo.com/videoplayback", 403, Vec::new());
+        let client = InnerTubeClient::new(mock.clone(), Language::Ru, "RU");
+        let res = client.fetch_playback("dQw4w9WgXcQ");
+        assert!(res.is_err(), "403 streams must not be returned as playable");
+        assert!(mock.reset_count() >= 1, "clear_visitor_data must flush pooled HTTP connections on 403");
     }
 }

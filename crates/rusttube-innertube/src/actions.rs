@@ -46,6 +46,14 @@ fn append_param_if_missing(url: &mut String, key: &str, val: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Ok,
+    Forbidden(u16),
+    OtherError(u16),
+    NetworkError,
+}
+
 impl InnerTubeClient {
     pub fn browse_playlist(&self, playlist_id: &str) -> Result<Playlist> {
         let bid = if playlist_id.starts_with("VL") { playlist_id.to_string() } else { format!("VL{}", playlist_id) };
@@ -138,79 +146,197 @@ impl InnerTubeClient {
         Err(Error::Api(format!("No search results for {}", query)))
     }
 
+    fn probe_url_range(&self, url: &str, ua: &str) -> ProbeOutcome {
+        let probe = HttpRequest::get(url)
+            .with_header("Range", "bytes=0-0")
+            .with_header("User-Agent", ua)
+            .with_timeout_ms(4000);
+        match self.http.execute(&probe) {
+            Ok(r) if r.status == 200 || r.status == 206 => ProbeOutcome::Ok,
+            Ok(r) if r.status == 403 || r.status == 410 || r.status == 429 => {
+                ProbeOutcome::Forbidden(r.status)
+            }
+            Ok(r) => ProbeOutcome::OtherError(r.status),
+            Err(_) => ProbeOutcome::NetworkError,
+        }
+    }
+
+    fn probe_selected_streams(&self, info: &PlaybackInfo) -> ProbeOutcome {
+        // Pick the preferred hardware-decodable H.264 video stream (matching selector priority).
+        let target_video = info
+            .video_streams
+            .iter()
+            .filter(|s| {
+                s.codec.starts_with("avc1")
+                    || s.mime_type.contains("avc1")
+                    || s.itag == 137
+                    || s.itag == 136
+                    || s.itag == 22
+                    || s.itag == 18
+            })
+            .max_by_key(|s| (s.height as u64) * 10_000_000 + (s.fps as u64) * 10_000 + s.bitrate / 1000)
+            .or_else(|| info.video_streams.first());
+
+        let v = match target_video {
+            Some(v) => v,
+            None => return ProbeOutcome::Ok,
+        };
+        let v_res = self.probe_url_range(&v.url, &info.stream_user_agent);
+        if v_res != ProbeOutcome::Ok {
+            return v_res;
+        }
+        if !v.has_audio {
+            let target_audio = info
+                .audio_streams
+                .iter()
+                .filter(|a| {
+                    a.codec.starts_with("mp4a")
+                        || a.mime_type.contains("mp4a")
+                        || a.itag == 140
+                        || a.itag == 139
+                })
+                .max_by_key(|a| (if a.is_default { 10_000_000 } else { 0 }) + a.bitrate)
+                .or_else(|| info.audio_streams.first());
+            if let Some(a) = target_audio {
+                let a_res = self.probe_url_range(&a.url, &info.stream_user_agent);
+                if a_res != ProbeOutcome::Ok {
+                    return a_res;
+                }
+            }
+        }
+        ProbeOutcome::Ok
+    }
+
+    fn hydrate_playback_info(
+        &self,
+        video_id: &str,
+        cpn: &str,
+        profile: ClientProfile,
+        info: &mut PlaybackInfo,
+    ) {
+        if let Ok(next) = self.fetch_next_details(video_id, info.mix_playlist_id.as_deref()) {
+            info.related_videos = next.related;
+            if !next.chapters.is_empty() {
+                info.chapters = next.chapters;
+            }
+            info.comments_continuation = next.comments_token;
+            if let (Some(tok), Some(li)) = (next.live_chat_token, info.live_info.as_mut()) {
+                li.live_chat_continuation = Some(tok);
+            }
+        }
+        info.tracking_cpn = cpn.to_string();
+        if self.is_signed_in() && profile != ClientProfile::TvHtml5 {
+            if let Ok(tv_root) = self.post(
+                "player",
+                ClientProfile::TvHtml5,
+                vec![
+                    ("videoId", JsonValue::String(video_id.into())),
+                    ("cpn", JsonValue::String(cpn.into())),
+                    ("contentCheckOk", JsonValue::Bool(true)),
+                    ("racyCheckOk", JsonValue::Bool(true)),
+                ],
+            ) {
+                if let Some(u) = tv_root
+                    .path(&["playbackTracking", "videostatsPlaybackUrl", "baseUrl"])
+                    .and_then(JsonValue::as_str)
+                {
+                    info.playback_url = Some(u.to_string());
+                }
+                if let Some(u) = tv_root
+                    .path(&["playbackTracking", "videostatsWatchtimeUrl", "baseUrl"])
+                    .and_then(JsonValue::as_str)
+                {
+                    info.watchtime_url = Some(u.to_string());
+                }
+            }
+        }
+    }
+
     pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> {
         let cpn = generate_cpn(video_id);
         let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
-        // Leantube player order: VisionOS (when visitorData available) -> Android -> AndroidVr -> Ios -> TvHtml5
-        let mut profiles = Vec::with_capacity(5);
-        let mut fallback_info: Option<PlaybackInfo> = None;
-        profiles.push(ClientProfile::AndroidVr);
-        if self.has_visitor_data() {
-            profiles.push(ClientProfile::VisionOs);
-        }
-        profiles.push(ClientProfile::Ios);
-        profiles.push(ClientProfile::TvHtml5);
-        profiles.push(ClientProfile::Android);
+        let mut fallback_info: Option<(ClientProfile, PlaybackInfo)> = None;
+        let mut saw_403 = false;
 
-        for profile in profiles {
-            let fields = vec![
-                ("videoId", JsonValue::String(video_id.into())),
-            ("cpn", JsonValue::String(cpn.clone())),
-                ("contentCheckOk", JsonValue::Bool(true)),
-                ("racyCheckOk", JsonValue::Bool(true)),
-            ];
-            match self.post("player", profile, fields) {
-                Ok(mut json) => {
-                    ad_filter::strip_player_ads(&mut json);
-                    if let Ok(mut info) = parse_player_response(video_id, &json) {
-                        let has_hls = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_ref()).is_some();
-                        if !info.video_streams.is_empty() || info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_ref()).is_some() {
-                            info.stream_user_agent = profile.user_agent().to_string();
-                            if !has_hls && !info.video_streams.is_empty() {
-                                let probe = HttpRequest::get(&info.video_streams[0].url).with_header("Range", "bytes=0-0").with_header("User-Agent", &info.stream_user_agent).with_timeout_ms(4000);
-                                let ok = match self.http.execute(&probe) { Ok(r) => r.status == 200 || r.status == 206, Err(_) => false }; if !ok { if fallback_info.is_none() { fallback_info = Some(info); } continue; } }
-                            if let Ok(next) = self.fetch_next_details(video_id, info.mix_playlist_id.as_deref()) {
-                                info.related_videos = next.related;
-                                if !next.chapters.is_empty() { info.chapters = next.chapters; }
-                                info.comments_continuation = next.comments_token;
-                                if let (Some(tok), Some(li)) = (next.live_chat_token, info.live_info.as_mut()) {
-                                    li.live_chat_continuation = Some(tok);
+        // Pass 0: AndroidVr-first (Invariant #1) with current visitorData.
+        // Pass 1 (only if Pass 0 hit HTTP 403): clear visitorData + flush libcurl pool and retry cleanly.
+        for pass in 0..2 {
+            if pass == 1 {
+                if !saw_403 {
+                    break;
+                }
+                self.clear_visitor_data();
+            }
+            let mut profiles = Vec::with_capacity(5);
+            profiles.push(ClientProfile::AndroidVr);
+            if pass == 0 && self.has_visitor_data() {
+                profiles.push(ClientProfile::VisionOs);
+            }
+            profiles.push(ClientProfile::Ios);
+            profiles.push(ClientProfile::TvHtml5);
+            profiles.push(ClientProfile::Android);
+
+            for profile in profiles {
+                let fields = vec![
+                    ("videoId", JsonValue::String(video_id.into())),
+                    ("cpn", JsonValue::String(cpn.clone())),
+                    ("contentCheckOk", JsonValue::Bool(true)),
+                    ("racyCheckOk", JsonValue::Bool(true)),
+                ];
+                match self.post("player", profile, fields) {
+                    Ok(mut json) => {
+                        ad_filter::strip_player_ads(&mut json);
+                        if let Ok(mut info) = parse_player_response(video_id, &json) {
+                            let has_hls = info
+                                .live_info
+                                .as_ref()
+                                .and_then(|l| l.hls_manifest_url.as_ref())
+                                .is_some();
+                            if !info.video_streams.is_empty() || has_hls {
+                                info.stream_user_agent = profile.user_agent().to_string();
+                                if !has_hls && !info.video_streams.is_empty() {
+                                    match self.probe_selected_streams(&info) {
+                                        ProbeOutcome::Ok => {}
+                                        ProbeOutcome::Forbidden(code) => {
+                                            saw_403 = true;
+                                            last_err = Error::HttpStatus {
+                                                status: code,
+                                                body: format!("HTTP {} при проверке потока ({})", code, profile.client_name()),
+                                            };
+                                            continue;
+                                        }
+                                        ProbeOutcome::OtherError(code) => {
+                                            last_err = Error::HttpStatus {
+                                                status: code,
+                                                body: format!("HTTP {} при проверке потока", code),
+                                            };
+                                            if fallback_info.is_none() {
+                                                fallback_info = Some((profile, info));
+                                            }
+                                            continue;
+                                        }
+                                        ProbeOutcome::NetworkError => {
+                                            if fallback_info.is_none() {
+                                                fallback_info = Some((profile, info));
+                                            }
+                                            continue;
+                                        }
+                                    }
                                 }
+                                self.hydrate_playback_info(video_id, &cpn, profile, &mut info);
+                                return Ok(info);
                             }
-                           info.tracking_cpn = cpn.clone();
-                        if self.is_signed_in() && profile != ClientProfile::TvHtml5 {
-                            if let Ok(tv_root) = self.post(
-                                "player",
-                                ClientProfile::TvHtml5,
-                                vec![
-                                    ("videoId", JsonValue::String(video_id.into())),
-                                    ("cpn", JsonValue::String(cpn.clone())),
-                                    ("contentCheckOk", JsonValue::Bool(true)),
-                                    ("racyCheckOk", JsonValue::Bool(true)),
-                                ],
-                            ) {
-                                if let Some(u) = tv_root
-                                    .path(&["playbackTracking", "videostatsPlaybackUrl", "baseUrl"])
-                                    .and_then(JsonValue::as_str)
-                                {
-                                    info.playback_url = Some(u.to_string());
-                                }
-                                if let Some(u) = tv_root
-                                    .path(&["playbackTracking", "videostatsWatchtimeUrl", "baseUrl"])
-                                    .and_then(JsonValue::as_str)
-                                {
-                                    info.watchtime_url = Some(u.to_string());
-                                }
-                            }
-                        }
-                         return Ok(info);
                         }
                     }
+                    Err(e) => last_err = e,
                 }
-                Err(e) => last_err = e,
             }
         }
-        if let Some(mut fallback) = fallback_info { if let Ok(next) = self.fetch_next_details(video_id, fallback.mix_playlist_id.as_deref()) { fallback.related_videos = next.related; if !next.chapters.is_empty() { fallback.chapters = next.chapters; } fallback.comments_continuation = next.comments_token; if let (Some(tok), Some(li)) = (next.live_chat_token, fallback.live_info.as_mut()) { li.live_chat_continuation = Some(tok); } } return Ok(fallback); }
+
+        if let Some((profile, mut fallback)) = fallback_info {
+            self.hydrate_playback_info(video_id, &cpn, profile, &mut fallback);
+            return Ok(fallback);
+        }
         Err(last_err)
     }
 

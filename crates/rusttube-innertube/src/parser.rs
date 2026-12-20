@@ -9,6 +9,7 @@ use rusttube_core::models::{
     LiveChatMessage, PlaybackInfo, Shelf, VideoItem, VideoStream,
 };
 
+#[allow(dead_code)]
 pub(crate) fn ensure_default_chips(feed: &mut FeedPage, lang: Language) {
     if !feed.chips.is_empty() { return; }
     let s = rusttube_core::i18n::strings(lang);

@@ -51,30 +51,25 @@ pub(crate) fn apply_watched_progress(store: &UserStore, feed: &mut FeedPage) {
             let p = store.watched_progress(&item.video_id);
             if p > 0.0 {
                 item.watched_progress = p;
+                continue;
             }
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn apply_local_watch_progress(feed: &mut FeedPage, store: &UserStore) {
-    for shelf in &mut feed.shelves {
-        for item in &mut shelf.items {
             if item.watched_progress <= 0.0 {
                 let pos = store.resume_position(&item.video_id);
-                let duration = item
-                    .duration_secs
-                    .or_else(|| {
-                        store
-                            .history
-                            .iter()
-                            .find(|h| h.video.video_id == item.video_id)
-                            .and_then(|h| h.video.duration_secs)
-                    })
-                    .map(|d| d as f64)
-                    .unwrap_or(0.0);
-                if pos > 5.0 && duration > 0.0 {
-                    item.watched_progress = (pos / duration).clamp(0.02, 1.0) as f32;
+                if pos > 5.0 {
+                    let duration = item
+                        .duration_secs
+                        .or_else(|| {
+                            store
+                                .history
+                                .iter()
+                                .find(|h| h.video.video_id == item.video_id)
+                                .and_then(|h| h.video.duration_secs)
+                        })
+                        .map(|d| d as f64)
+                        .unwrap_or(0.0);
+                    if duration > 0.0 {
+                        item.watched_progress = (pos / duration).clamp(0.02, 1.0) as f32;
+                    }
                 }
             }
         }
@@ -511,79 +506,182 @@ fn round_image_corners(img: &mut RgbaImage, radius: f32) {
     }
 }
 
-pub(crate) fn enqueue_video_items(
-    items: &[VideoItem],
-    queued: &mut HashSet<String>,
-    http: &Arc<dyn HttpClient>,
-    tx: &mpsc::Sender<(String, RgbaImage)>,
-) {
-    let mut to_fetch = std::collections::VecDeque::new();
-    for item in items {
-        if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
-            to_fetch.push_back((item.video_id.clone(), optimize_thumb_url(&item.thumbnail_url)));
-        }
-    }
-    if to_fetch.is_empty() {
-        return;
-    }
-    let workers = to_fetch.len().min(2);
-    let shared_q = Arc::new(std::sync::Mutex::new(to_fetch));
-    for _ in 0..workers {
-        let q = shared_q.clone();
-        let http = http.clone();
-        let tx = tx.clone();
-        std::thread::spawn(move || loop {
-            let next = { q.lock().ok().and_then(|mut g| g.pop_front()) };
-            let (vid, url) = match next { Some(v) => v, None => break };
-            if let Ok(resp) = http.execute(&HttpRequest::get(&url).with_timeout_ms(6000)) {
-                if resp.status == 200 {
-                    if let Some(mut img) = decode_image_rgba(&resp.body, 320, 180) {
-                        round_image_corners(&mut img, 10.0);
-                        let _ = tx.send((vid, img));
-                    }
-                }
-            }
-        });
-    }
-}
-
-pub(crate) fn enqueue_thumbnails(
-    feed: &FeedPage,
-    queued: &mut HashSet<String>,
-    http: &Arc<dyn HttpClient>,
-    tx: &mpsc::Sender<(String, RgbaImage)>,
-) {
-    let mut items = Vec::new();
-    for shelf in &feed.shelves {
-        for item in &shelf.items {
-            items.push(item.clone());
-        }
-    }
-    enqueue_video_items(&items, queued, http, tx);
-}
-
-
-pub(crate) fn enqueue_image_url(
+struct ThumbJob {
     key: String,
     url: String,
     max_w: u32,
     max_h: u32,
-    queued: &mut HashSet<String>,
-    http: &Arc<dyn HttpClient>,
-    tx: &mpsc::Sender<(String, RgbaImage)>,
-) {
-    if url.is_empty() || !queued.insert(key.clone()) {
-        return;
-    }
-    let http = http.clone();
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        if let Ok(resp) = http.execute(&HttpRequest::get(&url)) {
-            if resp.status == 200 {
-                if let Some(img) = decode_image_rgba(&resp.body, max_w, max_h) {
-                    let _ = tx.send((key, img));
+    round_corners: bool,
+}
+
+/// Persistent 2-worker thumbnail & avatar decoder pool (Invariant #3: max 2 decoder workers).
+/// Eliminates per-batch OS thread spawning and supports priority ordering & pending cancellation.
+pub(crate) struct ThumbnailLoader {
+    state: Arc<(std::sync::Mutex<std::collections::VecDeque<ThumbJob>>, std::sync::Condvar)>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ThumbnailLoader {
+    pub(crate) fn new(http: Arc<dyn HttpClient>, tx: mpsc::Sender<(String, RgbaImage)>) -> Self {
+        let state = Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::<ThumbJob>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let st = state.clone();
+            let sd = shutdown.clone();
+            let http_c = http.clone();
+            let tx_c = tx.clone();
+            workers.push(std::thread::spawn(move || loop {
+                let job = {
+                    let mut q = match st.0.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    while q.is_empty() && !sd.load(std::sync::atomic::Ordering::Relaxed) {
+                        q = match st.1.wait(q) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if sd.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    q.pop_front()
+                };
+                if let Some(j) = job {
+                    if let Ok(resp) = http_c.execute(&HttpRequest::get(&j.url).with_timeout_ms(6000)) {
+                        if resp.status == 200 {
+                            if let Some(mut img) = decode_image_rgba(&resp.body, j.max_w, j.max_h) {
+                                if j.round_corners {
+                                    round_image_corners(&mut img, 10.0);
+                                }
+                                let _ = tx_c.send((j.key, img));
+                            }
+                        }
+                    }
                 }
+            }));
+        }
+        Self { state, shutdown, workers }
+    }
+
+    pub(crate) fn clear_pending(&self, queued: &mut HashSet<String>) {
+        if let Ok(mut q) = self.state.0.lock() {
+            while let Some(job) = q.pop_front() {
+                queued.remove(&job.key);
             }
         }
-    });
+    }
+
+    pub(crate) fn enqueue_video_items(&self, items: &[VideoItem], queued: &mut HashSet<String>) {
+        let mut jobs = Vec::new();
+        for item in items {
+            if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
+                jobs.push(ThumbJob {
+                    key: item.video_id.clone(),
+                    url: optimize_thumb_url(&item.thumbnail_url),
+                    max_w: 320,
+                    max_h: 180,
+                    round_corners: true,
+                });
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.state.0.lock() {
+            for j in jobs {
+                if q.len() >= 96 {
+                    queued.remove(&j.key);
+                    break;
+                }
+                q.push_back(j);
+            }
+            self.state.1.notify_all();
+        }
+    }
+
+    pub(crate) fn enqueue_thumbnails(&self, feed: &FeedPage, queued: &mut HashSet<String>) {
+        // Prioritize first 6 cards of top 2 visible shelves so the initial screen populates immediately.
+        let mut ordered: Vec<&VideoItem> = Vec::new();
+        for shelf in feed.shelves.iter().take(2) {
+            for item in shelf.items.iter().take(6) {
+                ordered.push(item);
+            }
+        }
+        for (si, shelf) in feed.shelves.iter().enumerate() {
+            let skip = if si < 2 { 6 } else { 0 };
+            for item in shelf.items.iter().skip(skip) {
+                ordered.push(item);
+            }
+        }
+        let mut jobs = Vec::with_capacity(ordered.len().min(96));
+        for item in ordered {
+            if jobs.len() >= 96 {
+                break;
+            }
+            if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
+                jobs.push(ThumbJob {
+                    key: item.video_id.clone(),
+                    url: optimize_thumb_url(&item.thumbnail_url),
+                    max_w: 320,
+                    max_h: 180,
+                    round_corners: true,
+                });
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = self.state.0.lock() {
+            for j in jobs {
+                if q.len() >= 96 {
+                    queued.remove(&j.key);
+                    break;
+                }
+                q.push_back(j);
+            }
+            self.state.1.notify_all();
+        }
+    }
+
+    pub(crate) fn enqueue_image_url(
+        &self,
+        key: String,
+        url: String,
+        max_w: u32,
+        max_h: u32,
+        queued: &mut HashSet<String>,
+    ) {
+        if url.is_empty() || !queued.insert(key.clone()) {
+            return;
+        }
+        if let Ok(mut q) = self.state.0.lock() {
+            q.push_front(ThumbJob {
+                key,
+                url,
+                max_w,
+                max_h,
+                round_corners: false,
+            });
+            self.state.1.notify_all();
+        }
+    }
+}
+
+impl Drop for ThumbnailLoader {
+    fn drop(&mut self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut q) = self.state.0.lock() {
+            q.clear();
+        }
+        self.state.1.notify_all();
+        while let Some(h) = self.workers.pop() {
+            let _ = h.join();
+        }
+    }
 }

@@ -392,7 +392,7 @@ pub fn draw_channel_screen(
     for (vis_row, (s_idx, shelf)) in channel.shelves.iter().enumerate().skip(nav.shelf_scroll_y).take(2).enumerate() {
         let sy = 326.0 + vis_row as f32 * 410.0;
         dl.text(left, sy, 26.0, TEXT_PRIMARY, true, &shelf.title);
-        let scroll = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == s_idx) { nav.card_scroll_x } else { 0 };
+        let scroll = nav.shelf_scroll_x(s_idx);
         for (idx, item) in shelf.items.iter().enumerate().skip(scroll).take(3) {
             let col = idx - scroll;
             let cx = left + col as f32 * (CARD_W + CARD_GAP);

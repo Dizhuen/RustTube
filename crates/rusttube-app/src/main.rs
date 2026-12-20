@@ -30,7 +30,7 @@ use rusttube_webos::{is_webos_runtime, Gles2Renderer, PlatformEvent, WebOsWindow
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "sponsorblock")]
 use rusttube_sponsorblock::{SkipDirective, SponsorBlockClient, SponsorBlockEngine, SponsorSegment};
@@ -138,10 +138,11 @@ fn main() {
     let (msg_tx, msg_rx) = mpsc::channel::<AsyncMsg>();
     let (thumb_tx, thumb_rx) = mpsc::channel::<(String, RgbaImage)>();
     let mut queued_thumbs: HashSet<String> = HashSet::new();
+    let thumb_loader = ThumbnailLoader::new(http.clone(), thumb_tx.clone());
 
     for (i, acc) in store.accounts.iter().enumerate() {
         if let Some(ref url) = acc.account_avatar_url {
-            enqueue_image_url(format!("acc:{}", i), url.clone(), 220, 220, &mut queued_thumbs, &http, &thumb_tx);
+            thumb_loader.enqueue_image_url(format!("acc:{}", i), url.clone(), 220, 220, &mut queued_thumbs);
         }
     }
     if let Some((rt, prev_name, prev_handle, prev_av)) = startup_refresh_token {
@@ -249,8 +250,13 @@ fn main() {
     let mut last_watchtime_pos: f64 = 0.0;
     let mut last_watchtime_sent = Instant::now();
     let mut is_disliked = false;
+    let mut stream_403_retries: u8 = 0;
+    let mut stream_403_resume_secs: Option<f64> = None;
+    let mut stream_403_refresh_inflight = false;
+    let mut stream_playing_since: Option<Instant> = None;
+    let mut last_tracked_vid = String::new();
 
-    let mut devmode_server: Option<devmode::LocalPairingServer> = None;
+    let mut _devmode_server: Option<devmode::LocalPairingServer> = None;
     let mut devmode_modal_info: Option<DevModeModalInfo> = None;
     let mut last_devmode_renew = Instant::now();
 
@@ -283,12 +289,10 @@ fn main() {
                                         .collect();
                                 }
                                 feed = loaded;
-                                apply_local_watch_progress(&mut feed, &store);
                                 feed_error = None;
-                                enqueue_thumbnails(&feed, &mut queued_thumbs, &http, &thumb_tx);
+                                thumb_loader.enqueue_thumbnails(&feed, &mut queued_thumbs);
                             } else if matches!(sec, NavSection::Subscriptions | NavSection::Library) && store.auth_tokens.is_none() {
                                 feed = loaded;
-                                apply_local_watch_progress(&mut feed, &store);
                                 feed_error = None;
                             } else {
                                 feed_error = Some("YouTube вернул пустую ленту".into());
@@ -304,9 +308,8 @@ fn main() {
                                 prepend_local_library_shelves(&store, &mut local);
                                 if !local.shelves.is_empty() {
                                     feed = local;
-                                    apply_local_watch_progress(&mut feed, &store);
-                                    feed_error = None;
-                                    enqueue_thumbnails(&feed, &mut queued_thumbs, &http, &thumb_tx);
+                                        feed_error = None;
+                                    thumb_loader.enqueue_thumbnails(&feed, &mut queued_thumbs);
                                 } else {
                                     feed_error = Some(e);
                                 }
@@ -322,9 +325,8 @@ fn main() {
                         apply_watched_progress(&store, &mut more);
                         feed.continuation_token = more.continuation_token.take();
                         if !more.shelves.is_empty() {
-                            enqueue_thumbnails(&more, &mut queued_thumbs, &http, &thumb_tx);
+                            thumb_loader.enqueue_thumbnails(&more, &mut queued_thumbs);
                             feed.shelves.extend(more.shelves);
-                            apply_local_watch_progress(&mut feed, &store);
                         }
                     }
                 }
@@ -332,7 +334,7 @@ fn main() {
                     shelf_continuation_inflight.remove(&shelf_idx);
                     if let Ok(mut more) = res {
                         apply_watched_progress(&store, &mut more);
-                        enqueue_thumbnails(&more, &mut queued_thumbs, &http, &thumb_tx);
+                        thumb_loader.enqueue_thumbnails(&more, &mut queued_thumbs);
                         if let Some(target_shelf) = feed.shelves.get_mut(shelf_idx) {
                             target_shelf.continuation_token = more.continuation_token.take();
                             let mut existing: HashSet<String> = target_shelf
@@ -351,15 +353,15 @@ fn main() {
                         }
                     }
                         }
-                        apply_local_watch_progress(&mut feed, &store);
                     }
                 }
                 AsyncMsg::PlaybackReady(vid, res) => {
                     if vid == active_video_id {
+                        stream_403_refresh_inflight = false;
                         match res {
                             Ok(mut info) => {
                                 if !info.related_videos.is_empty() {
-                                    enqueue_video_items(&info.related_videos, &mut queued_thumbs, &http, &thumb_tx);
+                                    thumb_loader.enqueue_video_items(&info.related_videos, &mut queued_thumbs);
                                     if watch_queue.is_empty() {
                                         watch_queue = info.related_videos.clone();
                                         watch_queue_idx = 0;
@@ -411,7 +413,9 @@ fn main() {
                                         }
                                     })
                                     .unwrap_or(0.0);
-                                let resume_pos = if local_resume > server_resume { local_resume } else { server_resume };
+                                let refresh_resume = stream_403_resume_secs.take().unwrap_or(0.0);
+                                let base_resume = if local_resume > server_resume { local_resume } else { server_resume };
+                                let resume_pos = if refresh_resume > 1.0 { refresh_resume } else { base_resume };
                                 let _ = player.open_playback_with_audio(info.clone(), cfg.max_video_height, None);
                                 let will_resume = resume_pos > 5.0 && (info.length_secs <= 0.0 || resume_pos + 15.0 < info.length_secs);
                                 if will_resume {
@@ -462,7 +466,7 @@ fn main() {
                 }
                 AsyncMsg::PlaylistLoaded(res) => match res {
                     Ok(pl) if !pl.items.is_empty() => {
-                        enqueue_video_items(&pl.items, &mut queued_thumbs, &http, &thumb_tx);
+                        thumb_loader.enqueue_video_items(&pl.items, &mut queued_thumbs);
                         watch_queue = pl.items.clone();
                         watch_queue_idx = 0;
                         active_playlist = Some(pl);
@@ -476,10 +480,10 @@ fn main() {
                 AsyncMsg::ChannelLoaded(res) => match res {
                     Ok(ch) => {
                         if let Some(ref av) = ch.avatar_url {
-                            enqueue_image_url(format!("av:{}", ch.channel_id), av.clone(), 160, 160, &mut queued_thumbs, &http, &thumb_tx);
+                            thumb_loader.enqueue_image_url(format!("av:{}", ch.channel_id), av.clone(), 160, 160, &mut queued_thumbs);
                         }
                         for sh in &ch.shelves {
-                            enqueue_video_items(&sh.items, &mut queued_thumbs, &http, &thumb_tx);
+                            thumb_loader.enqueue_video_items(&sh.items, &mut queued_thumbs);
                         }
                         active_channel = Some(ch);
                         if nav.screen != ActiveScreen::Channel {
@@ -552,7 +556,7 @@ fn main() {
                     store.add_or_update_account(tokens);
                     for (i, acc) in store.accounts.iter().enumerate() {
                         if let Some(ref url) = acc.account_avatar_url {
-                            enqueue_image_url(format!("acc:{}", i), url.clone(), 220, 220, &mut queued_thumbs, &http, &thumb_tx);
+                            thumb_loader.enqueue_image_url(format!("acc:{}", i), url.clone(), 220, 220, &mut queued_thumbs);
                         }
                     }
                     device_code_prompt = None;
@@ -567,7 +571,7 @@ fn main() {
                 AsyncMsg::DevModeUrlReceived(url) => {
                     cfg.devmode_renew_url = url.clone();
                     let _ = cfg.save(&cfg_path);
-                    devmode_server = None;
+                    _devmode_server = None;
                     devmode_modal_info = None;
                     last_devmode_renew = Instant::now();
                     let http_dm = http.clone();
@@ -591,7 +595,9 @@ fn main() {
             match thumb_rx.try_recv() {
                 Ok((vid, img)) => {
                     if let Some(ref mut gl) = gles {
-                        gl.upload_image(&vid, &img);
+                        for evicted_key in gl.upload_image(&vid, &img) {
+                            queued_thumbs.remove(&evicted_key);
+                        }
                     }
                     uploaded_this_frame += 1;
                     needs_redraw = true;
@@ -658,7 +664,7 @@ fn main() {
                             }
                         }
                     }
-                    apply_local_watch_progress(&mut feed, &store);
+                    apply_watched_progress(&store, &mut feed);
                     let _ = player.stop();
                     break 'main_loop;
                 }
@@ -708,7 +714,7 @@ fn main() {
             }
 
             if key == RemoteKey::Back && devmode_modal_info.is_some() {
-                devmode_server = None;
+                _devmode_server = None;
                 devmode_modal_info = None;
                 continue;
             }
@@ -862,7 +868,6 @@ fn main() {
                                 }
                             }
                         }
-                        apply_local_watch_progress(&mut feed, &store);
                         let _ = player.stop();
                         let _ = player.set_video_area(0, 0, 1920, 1080);
                         active_watch = None;
@@ -1274,7 +1279,6 @@ fn main() {
                                 }
                             }
                         }
-                        apply_local_watch_progress(&mut feed, &store);
                         let _ = player.stop();
                         active_watch = None;
                         active_video_id.clear();
@@ -1502,6 +1506,7 @@ fn main() {
                     }
                     FocusZone::CategoryChips { index } => {
                         nav.selected_chip = index;
+                        nav.reset_feed_scroll();
                         if let Some(chip) = feed.chips.get(index).cloned() {
                             feed_loading = true;
                             feed_error = None;
@@ -1625,7 +1630,7 @@ fn main() {
                                             local_url: srv.local_url.clone(),
                                             status_text,
                                         });
-                                        devmode_server = Some(srv);
+                                        _devmode_server = Some(srv);
                                         if !cfg.devmode_renew_url.is_empty() {
                                             let http_dm = http.clone();
                                             let url_dm = cfg.devmode_renew_url.clone();
@@ -1658,6 +1663,7 @@ fn main() {
             };
             nav.handle_key(key, chip_or_sug_count, &counts, 9);
             if nav.active_section != prev && nav.active_section != NavSection::Search && nav.active_section != NavSection::Settings {
+                thumb_loader.clear_pending(&mut queued_thumbs);
                 feed.shelves.clear();
                 feed.chips.clear();
                 feed.continuation_token = None;
@@ -1810,7 +1816,6 @@ fn main() {
                                 let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", true);
                             });
                         }
-                        apply_local_watch_progress(&mut feed, &store);
                         last_watchtime_pos = pos_secs;
                         last_watchtime_sent = Instant::now();
                     }
@@ -1839,6 +1844,49 @@ fn main() {
             }
         }
 
+        // Track active video changes & automatic seamless HTTP 403/410 stream refresh
+        if active_video_id != last_tracked_vid {
+            last_tracked_vid = active_video_id.clone();
+            stream_403_retries = 0;
+            stream_403_resume_secs = None;
+            stream_403_refresh_inflight = false;
+            stream_playing_since = None;
+        }
+        let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
+        if on_video_screen && pstate == PlaybackState::Playing {
+            let since = stream_playing_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(15) {
+                stream_403_retries = 0;
+            }
+        } else {
+            stream_playing_since = None;
+        }
+        if on_video_screen
+            && pstate == PlaybackState::Error
+            && !stream_403_refresh_inflight
+            && !active_video_id.is_empty()
+            && stream_403_retries < 2
+        {
+            if let Some(err_str) = player.last_error() {
+                if err_str.contains("403") || err_str.contains("410") {
+                    stream_403_retries += 1;
+                    stream_403_refresh_inflight = true;
+                    stream_403_resume_secs = Some(pos_secs);
+                    let _ = player.stop();
+                    innertube.clear_visitor_data();
+                    sb_toast = Some(("Обновление ссылки YouTube...".into(), Instant::now()));
+                    let vid = active_video_id.clone();
+                    let it = innertube.clone();
+                    let tx = msg_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = it.fetch_playback(&vid).map_err(|e| e.to_string());
+                        let _ = tx.send(AsyncMsg::PlaybackReady(vid, res));
+                    });
+                    needs_redraw = true;
+                }
+            }
+        }
+
         let active_sub_lines: Vec<&str> = if subtitles_enabled {
             subtitles_data
                 .as_ref()
@@ -1848,18 +1896,84 @@ fn main() {
             Vec::new()
         };
 
-        let err_msg = player.last_error();
-        let status_msg: Option<String> = match pstate {
-            PlaybackState::Buffering => None,
-            PlaybackState::Error => Some(err_msg.unwrap_or_else(|| "Ошибка воспроизведения потока".into())),
-            _ => None,
-        };
         let show_osd = !osd_force_hidden
             && (active_panel != PlayerPanel::None
                 || show_up_next
                 || autoplay_started.is_some()
                 || pstate != PlaybackState::Playing
                 || last_osd_activity.elapsed() < Duration::from_secs(5));
+        let watch_show_osd = active_watch.is_some() && show_osd;
+        let has_panel = active_panel != PlayerPanel::None;
+        let sub_hash: u64 = if active_sub_lines.is_empty() {
+            0
+        } else {
+            let mut h: u64 = 14695981039346656037u64;
+            for line in &active_sub_lines {
+                for b in line.as_bytes() {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(1099511628211u64);
+                }
+                h ^= 0xFF;
+                h = h.wrapping_mul(1099511628211u64);
+            }
+            h
+        };
+        if cfg.anim_ui && cfg.anim_subtitles {
+            ui_anim.notify_subtitle_hash(sub_hash);
+        } else {
+            ui_anim.sub_slide_y = 0.0;
+        }
+        let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
+        last_animating = animating;
+        let splash_active = nav.screen == ActiveScreen::Splash;
+        let buffered_secs = player.buffered_secs().max(pos_secs);
+        let pos_q = (pos_secs * 4.0) as u64;
+        let buf_q = (buffered_secs * 2.0) as u64;
+        let has_toast = sb_toast.is_some();
+        #[cfg(feature = "sponsorblock")]
+        let has_prompt = sb_prompt_seg.is_some();
+        #[cfg(not(feature = "sponsorblock"))]
+        let has_prompt = false;
+        let watch_dirty = on_video_screen
+            && (watch_show_osd != last_rendered_osd
+                || pstate != last_rendered_pstate
+                || sub_hash != last_rendered_sub_hash
+                || has_toast != last_rendered_toast
+                || has_prompt != last_rendered_prompt
+                || ((watch_show_osd || has_panel || autoplay_started.is_some())
+                    && (pos_q != last_rendered_pos_q || buf_q != last_rendered_buf_q)));
+
+        // Fast idle exit BEFORE allocating strings or building FrameExtra/PanelData
+        if !needs_redraw && !animating && !splash_active && !watch_dirty {
+            let wait_ms = if on_video_screen { 33 } else { 50 };
+            pending_event = window.wait_event_timeout(wait_ms);
+            if pending_event.is_some() {
+                needs_redraw = true;
+            }
+            continue;
+        }
+
+        let now_frame = Instant::now();
+        let frame_dt = now_frame.saturating_duration_since(last_frame_time).as_secs_f32().clamp(0.001, 0.10);
+        last_frame_time = now_frame;
+        needs_redraw = animating || splash_active;
+        last_rendered_pos_q = pos_q;
+        last_rendered_buf_q = buf_q;
+        last_rendered_sub_hash = sub_hash;
+        last_rendered_osd = watch_show_osd;
+        last_rendered_pstate = pstate;
+        last_rendered_toast = has_toast;
+        last_rendered_prompt = has_prompt;
+        ui_anim.step_with_config(frame_dt, &nav, watch_show_osd, show_up_next, has_panel, &cfg);
+
+        let status_msg: Option<String> = match pstate {
+            PlaybackState::Error => Some(
+                player
+                    .last_error()
+                    .unwrap_or_else(|| "Ошибка воспроизведения потока".into()),
+            ),
+            _ => None,
+        };
         let q_label = if cfg.max_video_height == 0 {
             "Авто".to_string()
         } else {
@@ -1873,8 +1987,8 @@ fn main() {
         let watch_state = active_watch.as_ref().map(|info| WatchOverlayState {
             info,
             position_secs: pos_secs,
-            buffered_secs: player.buffered_secs().max(pos_secs),
-            is_paused: player.is_paused(),
+            buffered_secs,
+            is_paused: pstate == PlaybackState::Paused,
             speed: player.speed,
             subtitles_enabled,
             sponsorblock_enabled: cfg.sponsorblock.enabled,
@@ -1923,66 +2037,13 @@ fn main() {
             up_next_idx,
             autoplay_countdown: autoplay_cd,
             backend_name: player.backend_name(),
-            buffered_secs: player.buffered_secs().max(pos_secs),
+            buffered_secs,
             is_liked,
             is_watch_later: is_wl,
-            is_subscribed: is_sub, position_secs: pos_secs,
+            is_subscribed: is_sub,
+            position_secs: pos_secs,
         };
 
-        let now_frame = Instant::now();
-        let frame_dt = now_frame.saturating_duration_since(last_frame_time).as_secs_f32().clamp(0.001, 0.10);
-        last_frame_time = now_frame;
-        let watch_show_osd = watch_state.as_ref().map(|w| w.show_osd).unwrap_or(false);
-        let has_panel = active_panel != PlayerPanel::None;
-        let sub_hash: u64 = if active_sub_lines.is_empty() {
-            0
-        } else {
-            let mut h: u64 = 14695981039346656037u64;
-            for line in &active_sub_lines {
-                for b in line.as_bytes() {
-                    h ^= *b as u64;
-                    h = h.wrapping_mul(1099511628211u64);
-                }
-                h ^= 0xFF;
-                h = h.wrapping_mul(1099511628211u64);
-            }
-            h
-        };
-        if cfg.anim_ui && cfg.anim_subtitles { ui_anim.notify_subtitle_hash(sub_hash); } else { ui_anim.sub_slide_y = 0.0; }
-        let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
-        last_animating = animating;
-        let splash_active = nav.screen == ActiveScreen::Splash;
-        let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
-        let pos_q = (pos_secs * 4.0) as u64;
-        let buf_q = (player.buffered_secs().max(pos_secs) * 2.0) as u64;
-        let has_toast = sb_toast.is_some();
-        let has_prompt = sb_prompt_txt.is_some();
-        let watch_dirty = on_video_screen
-            && (watch_show_osd != last_rendered_osd
-                || pstate != last_rendered_pstate
-                || sub_hash != last_rendered_sub_hash
-                || has_toast != last_rendered_toast
-                || has_prompt != last_rendered_prompt
-                || ((watch_show_osd || has_panel || autoplay_started.is_some())
-                    && (pos_q != last_rendered_pos_q || buf_q != last_rendered_buf_q)));
-
-        if !needs_redraw && !animating && !splash_active && !watch_dirty {
-            let wait_ms = if on_video_screen { 33 } else { 50 };
-            pending_event = window.wait_event_timeout(wait_ms);
-            if pending_event.is_some() {
-                needs_redraw = true;
-            }
-            continue;
-        }
-        needs_redraw = animating || splash_active;
-        last_rendered_pos_q = pos_q;
-        last_rendered_buf_q = buf_q;
-        last_rendered_sub_hash = sub_hash;
-        last_rendered_osd = watch_show_osd;
-        last_rendered_pstate = pstate;
-        last_rendered_toast = has_toast;
-        last_rendered_prompt = has_prompt;
-        ui_anim.step_with_config(frame_dt, &nav, watch_show_osd, show_up_next, has_panel, &cfg);
         let extra = FrameExtra {
             feed_loading,
             feed_error: feed_error.as_deref(),

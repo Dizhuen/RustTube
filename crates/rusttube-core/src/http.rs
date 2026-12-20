@@ -1,5 +1,6 @@
 //! Pluggable HTTP client abstraction + dynamic `libcurl.so.4` FFI backend with
-//! connection pooling (keep-alive), low-speed stall detection, and TLS certificate verification (Mozilla CA bundle).
+//! connection pooling (keep-alive), automatic poisoning eviction on HTTP 4xx/5xx,
+//! low-speed stall detection, and TLS certificate verification (Mozilla CA bundle).
 
 use crate::error::{Error, Result};
 use std::collections::HashMap;
@@ -57,8 +58,18 @@ impl HttpResponse {
     }
 }
 
+/// Returns true only for healthy HTTP status codes whose keep-alive/TLS handle is safe to reuse.
+/// Handles that saw 403/429/4xx/5xx or 0 are discarded so throttled or poisoned connections
+/// are never recycled across subsequent YouTube / googlevideo requests.
+#[inline]
+pub fn should_recycle_handle_for_status(status: u16) -> bool {
+    status >= 200 && status < 400
+}
+
 pub trait HttpClient: Send + Sync {
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse>;
+    /// Drops all cached keep-alive/TLS connections (used during HTTP 403 recovery).
+    fn reset_connections(&self) {}
 }
 
 pub fn url_encode(input: &str) -> String {
@@ -73,12 +84,18 @@ pub fn url_encode(input: &str) -> String {
 }
 
 #[derive(Default)]
-pub struct MockHttpClient { routes: Mutex<HashMap<String, HttpResponse>> }
+pub struct MockHttpClient {
+    routes: Mutex<HashMap<String, HttpResponse>>,
+    reset_count: Mutex<usize>,
+}
 
 impl MockHttpClient {
     pub fn new() -> Self { Self::default() }
     pub fn stub(&self, url_substring: impl Into<String>, status: u16, body: impl Into<Vec<u8>>) {
         self.routes.lock().unwrap().insert(url_substring.into(), HttpResponse { status, body: body.into() });
+    }
+    pub fn reset_count(&self) -> usize {
+        *self.reset_count.lock().unwrap()
     }
 }
 
@@ -88,6 +105,11 @@ impl HttpClient for MockHttpClient {
             if req.url.contains(needle.as_str()) { return Ok(resp.clone()); }
         }
         Err(Error::NotFound(format!("No mock route for {}", req.url)))
+    }
+    fn reset_connections(&self) {
+        if let Ok(mut g) = self.reset_count.lock() {
+            *g += 1;
+        }
     }
 }
 
@@ -216,7 +238,7 @@ impl CurlHttpClient {
     fn release_handle(&self, h: *mut c_void) {
         if self.easy_reset.is_some() {
             if let Ok(mut guard) = self.pool.lock() {
-                if guard.len() < 12 {
+                if guard.len() < 8 {
                     guard.push(PooledHandle(h));
                     return;
                 }
@@ -228,15 +250,19 @@ impl CurlHttpClient {
 
 impl Drop for CurlHttpClient {
     fn drop(&mut self) {
+        self.reset_connections();
+    }
+}
+
+impl HttpClient for CurlHttpClient {
+    fn reset_connections(&self) {
         if let Ok(mut guard) = self.pool.lock() {
             for h in guard.drain(..) {
                 unsafe { (self.easy_cleanup)(h.0); }
             }
         }
     }
-}
 
-impl HttpClient for CurlHttpClient {
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
         unsafe {
             let curl = self.acquire_handle()?;
@@ -248,16 +274,19 @@ impl HttpClient for CurlHttpClient {
             let c_ua = CString::new("Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Cobalt/24.lts.13").unwrap();
             (self.easy_setopt_ptr)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
             if !has_custom_ua {
-                (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void);  // CURLOPT_USERAGENT
+                (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void); // CURLOPT_USERAGENT
             }
-            (self.easy_setopt_long)(curl, 52, 1);                                  // CURLOPT_FOLLOWLOCATION
-            (self.easy_setopt_long)(curl, 68, 10);                                 // CURLOPT_MAXREDIRS
+            (self.easy_setopt_long)(curl, 52, 1);                                 // CURLOPT_FOLLOWLOCATION
+            (self.easy_setopt_long)(curl, 68, 10);                                // CURLOPT_MAXREDIRS
             let c_enc = CString::new("").unwrap();
-            (self.easy_setopt_ptr)(curl, 10102, c_enc.as_ptr() as *const c_void);  // CURLOPT_ACCEPT_ENCODING
-            (self.easy_setopt_long)(curl, 99, 1);                                  // CURLOPT_NOSIGNAL
-            (self.easy_setopt_long)(curl, 213, 1);                                 // CURLOPT_TCP_KEEPALIVE
-            (self.easy_setopt_long)(curl, 19, 8_192);                              // CURLOPT_LOW_SPEED_LIMIT (8 KB/s)
-            (self.easy_setopt_long)(curl, 20, 6);                                  // CURLOPT_LOW_SPEED_TIME (6 s)
+            (self.easy_setopt_ptr)(curl, 10102, c_enc.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
+            (self.easy_setopt_long)(curl, 99, 1);                                 // CURLOPT_NOSIGNAL
+            (self.easy_setopt_long)(curl, 213, 1);                                // CURLOPT_TCP_KEEPALIVE
+            // Only apply low-speed abort on longer transfers; tiny probes (<= 5s) rely on CURLOPT_TIMEOUT_MS.
+            if req.timeout_ms >= 8_000 {
+                (self.easy_setopt_long)(curl, 19, 1_024);                         // CURLOPT_LOW_SPEED_LIMIT (1 KB/s)
+                (self.easy_setopt_long)(curl, 20, 8);                             // CURLOPT_LOW_SPEED_TIME (8 s)
+            }
             if let Some(ref ca) = self.ca_bundle {
                 (self.easy_setopt_ptr)(curl, 10065, ca.as_ptr() as *const c_void); // CURLOPT_CAINFO
                 (self.easy_setopt_long)(curl, 64, 1);                              // CURLOPT_SSL_VERIFYPEER
@@ -266,8 +295,9 @@ impl HttpClient for CurlHttpClient {
                 (self.easy_setopt_long)(curl, 64, 1);
                 (self.easy_setopt_long)(curl, 81, 2);
             }
-            (self.easy_setopt_long)(curl, 155, req.timeout_ms as c_long);          // CURLOPT_TIMEOUT_MS
-            (self.easy_setopt_long)(curl, 156, 8_000 as c_long);                   // CURLOPT_CONNECTTIMEOUT_MS
+            (self.easy_setopt_long)(curl, 155, req.timeout_ms as c_long);         // CURLOPT_TIMEOUT_MS
+            let connect_ms = req.timeout_ms.min(8_000) as c_long;
+            (self.easy_setopt_long)(curl, 156, connect_ms);                       // CURLOPT_CONNECTTIMEOUT_MS
             let mut slist: *mut c_void = std::ptr::null_mut();
             for (k, v) in &req.headers {
                 if let Ok(line) = CString::new(format!("{}: {}", k, v)) {
@@ -290,12 +320,34 @@ impl HttpClient for CurlHttpClient {
             let _ = (self.easy_getinfo_long)(curl, 0x200002, &mut status);
             if !slist.is_null() { (self.slist_free_all)(slist); }
             if code == 0 {
-                self.release_handle(curl);
-                Ok(HttpResponse { status: status as u16, body: response_body })
+                let status_u16 = status as u16;
+                if should_recycle_handle_for_status(status_u16) {
+                    self.release_handle(curl);
+                } else {
+                    (self.easy_cleanup)(curl);
+                }
+                Ok(HttpResponse { status: status_u16, body: response_body })
             } else {
                 (self.easy_cleanup)(curl);
                 Err(Error::Network(format!("libcurl error {}", code as c_ulong)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_handle_recycling_policy_discards_403_and_5xx() {
+        assert!(should_recycle_handle_for_status(200));
+        assert!(should_recycle_handle_for_status(206));
+        assert!(should_recycle_handle_for_status(302));
+        assert!(!should_recycle_handle_for_status(0));
+        assert!(!should_recycle_handle_for_status(403));
+        assert!(!should_recycle_handle_for_status(429));
+        assert!(!should_recycle_handle_for_status(500));
+        assert!(!should_recycle_handle_for_status(503));
     }
 }

@@ -226,6 +226,7 @@ pub struct Gles2Renderer {
     gl_uniform2f: unsafe extern "C" fn(c_int, c_float, c_float),
     gl_uniform4f: unsafe extern "C" fn(c_int, c_float, c_float, c_float, c_float),
     gl_draw_arrays: unsafe extern "C" fn(c_uint, c_int, c_int),
+    #[allow(dead_code)]
     gl_gen_buffers: unsafe extern "C" fn(c_int, *mut c_uint),
     gl_delete_buffers: Option<unsafe extern "C" fn(c_int, *const c_uint)>,
     gl_bind_buffer: unsafe extern "C" fn(c_uint, c_uint),
@@ -535,8 +536,12 @@ precision mediump float;
         }
     }
 
-    pub fn upload_image(&mut self, key: &str, img: &RgbaImage) {
-        if self.thumb_textures.contains_key(&key.to_string()) || img.width == 0 || img.height == 0 { return; }
+    /// Uploads a decoded RGBA texture to GLES2 VRAM and returns any LRU-evicted keys
+    /// so the caller can keep its download dedup set synchronized with VRAM.
+    pub fn upload_image(&mut self, key: &str, img: &RgbaImage) -> Vec<String> {
+        if self.thumb_textures.contains_key(key) || img.width == 0 || img.height == 0 {
+            return Vec::new();
+        }
         let size_bytes = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
         unsafe {
             let mut tex: c_uint = 0;
@@ -549,10 +554,18 @@ precision mediump float;
             (self.gl_tex_param_i)(0x0DE1, 0x2802, 0x812F);
             (self.gl_tex_param_i)(0x0DE1, 0x2803, 0x812F);
             (self.gl_tex_image_2d)(0x0DE1, 0, 0x1908, img.width as c_int, img.height as c_int, 0, 0x1908, 0x1401, img.data.as_ptr() as *const c_void);
-            let evicted = self.thumb_textures.insert(key.to_string(), tex, size_bytes);
-            if !evicted.is_empty() {
-                (self.gl_delete_textures)(evicted.len() as c_int, evicted.as_ptr());
+            let evicted = self.thumb_textures.insert_with_keys(key.to_string(), tex, size_bytes);
+            if evicted.is_empty() {
+                return Vec::new();
             }
+            let mut evicted_keys = Vec::with_capacity(evicted.len());
+            let mut evicted_tex = Vec::with_capacity(evicted.len());
+            for (k, t) in evicted {
+                evicted_keys.push(k);
+                evicted_tex.push(t);
+            }
+            (self.gl_delete_textures)(evicted_tex.len() as c_int, evicted_tex.as_ptr());
+            evicted_keys
         }
     }
 
@@ -1057,7 +1070,22 @@ impl Drop for WebOsWindow {
 }
 
 pub fn is_webos_runtime() -> bool {
-    std::path::Path::new("/usr/lib/libNDL_directmedia.so.1").exists() || std::path::Path::new("/usr/lib/libstarfish.so").exists() || std::path::Path::new("/usr/lib/libstarfish.so.1").exists() || std::path::Path::new("/etc/palm-build-info").exists() || std::path::Path::new("/usr/lib/libPmLogLib.so.3").exists() || std::env::var("WEBOS_APP_ID").is_ok() || std::env::var("APPID").is_ok()
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    let detected = std::path::Path::new("/usr/lib/libNDL_directmedia.so.1").exists()
+        || std::path::Path::new("/usr/lib/libstarfish.so").exists()
+        || std::path::Path::new("/usr/lib/libstarfish.so.1").exists()
+        || std::path::Path::new("/etc/palm-build-info").exists()
+        || std::path::Path::new("/usr/lib/libPmLogLib.so.3").exists()
+        || std::env::var("WEBOS_APP_ID").is_ok()
+        || std::env::var("APPID").is_ok();
+    CACHED.store(if detected { 2 } else { 1 }, Ordering::Relaxed);
+    detected
 }
 
 #[cfg(test)]
