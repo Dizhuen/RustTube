@@ -778,10 +778,26 @@ pub mod navigation {
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
                 },
-                FocusZone::SettingsList { index } => { let max_rows = if self.settings_tab == 1 { 5 } else { 15 }; match key {
+                FocusZone::SettingsList { index } => {
+                    let max_rows = match self.settings_tab {
+                        1 => 5,
+                        2 => 3 + crate::panels::SB_CATS.len(),
+                        _ => 15,
+                    };
+                    match key {
                     RemoteKey::Up if index > 0 => self.focus = FocusZone::SettingsList { index: index - 1 },
                     RemoteKey::Down if index + 1 < max_rows => self.focus = FocusZone::SettingsList { index: index + 1 },
-                    RemoteKey::Right if self.settings_tab == 0 => { self.settings_tab = 1; self.focus = FocusZone::SettingsList { index: index.min(4) }; } RemoteKey::Left if self.settings_tab == 1 => { self.settings_tab = 0; self.focus = FocusZone::SettingsList { index: index.min(8) }; } RemoteKey::Left | RemoteKey::Back => {
+                    RemoteKey::Right if self.settings_tab < 2 => {
+                        self.settings_tab += 1;
+                        let new_max = if self.settings_tab == 1 { 5 } else { 3 + crate::panels::SB_CATS.len() };
+                        self.focus = FocusZone::SettingsList { index: index.min(new_max - 1) };
+                    }
+                    RemoteKey::Left if self.settings_tab > 0 => {
+                        self.settings_tab -= 1;
+                        let new_max = if self.settings_tab == 1 { 5 } else { 15 };
+                        self.focus = FocusZone::SettingsList { index: index.min(new_max - 1) };
+                    }
+                    RemoteKey::Left | RemoteKey::Back => {
                         self.rail_expanded = true;
                         self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Settings) };
                     }
@@ -2023,8 +2039,8 @@ pub mod screens {
             if pd.show_up_next { crate::panels::draw_up_next_shelf(dl, &w.info.related_videos, pd.up_next_idx); }
             if pd.panel != crate::panels::PlayerPanel::None { crate::panels::draw_player_panel(dl, w.info, cfg, pd); }
             if let Some(secs) = pd.autoplay_countdown {
-                if let Some(next_v) = w.info.related_videos.first() {
-                    crate::panels::draw_autoplay_countdown(dl, next_v, secs);
+                if let Some(next_v) = pd.autoplay_next_video.or_else(|| w.info.related_videos.first()) {
+                    crate::panels::draw_autoplay_countdown(dl, next_v, secs, pd.autoplay_focus_btn, pd.autoplay_progress);
                 }
             }
         }
@@ -2034,7 +2050,22 @@ pub mod screens {
         let left = if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT + 32.0 };
         let is_ru = cfg.language.code() == "ru";
         draw_top_brand(dl);
-        dl.text(left, 56.0, 42.0, TEXT_PRIMARY, true, "Настройки"); let (t0_bg, t0_fg) = if nav.settings_tab == 0 { (BG_CHIP_ACTIVE, TEXT_ON_LIGHT) } else { (BG_SURFACE, TEXT_SECONDARY) }; let (t1_bg, t1_fg) = if nav.settings_tab == 1 { (BG_CHIP_ACTIVE, TEXT_ON_LIGHT) } else { (BG_SURFACE, TEXT_SECONDARY) }; dl.rounded_rect(left, 112.0, 200.0, 44.0, 12.0, t0_bg, None); dl.text(left + 24.0, 122.0, 22.0, t0_fg, true, "Основные"); dl.rounded_rect(left + 216.0, 112.0, 200.0, 44.0, 12.0, t1_bg, None); dl.text(left + 240.0, 122.0, 22.0, t1_fg, true, "Анимации"); dl.text(left + 440.0, 124.0, 18.0, TEXT_MUTED, false, "◄ ► вкладки");
+        dl.text(left, 54.0, 42.0, TEXT_PRIMARY, true, "Настройки");
+
+        // 3 YouTube TV pill tabs: Основные | Анимации | SponsorBlock
+        let tab_defs: [(&str, f32, f32); 3] = [
+            ("Основные", left, 200.0),
+            ("Анимации", left + 216.0, 200.0),
+            ("SponsorBlock", left + 432.0, 232.0),
+        ];
+        for (ti, &(label, tx, tw)) in tab_defs.iter().enumerate() {
+            let active = nav.settings_tab == ti;
+            let bg = if active { BG_CHIP_ACTIVE } else { BG_SURFACE };
+            let fg = if active { TEXT_ON_LIGHT } else { TEXT_SECONDARY };
+            dl.rounded_rect(tx, 112.0, tw, 44.0, 22.0, bg, None);
+            dl.text(tx + 24.0, 122.0, 22.0, fg, true, label);
+        }
+        dl.text(left + 686.0, 124.0, 18.0, TEXT_MUTED, false, "◄ ► переключение вкладок");
 
         let qual_desc = format!("Макс. разрешение: {}p (Hardware Starfish H.264/VP9)", cfg.max_video_height);
         let sub_desc = format!(
@@ -2046,83 +2077,217 @@ pub mod screens {
             (cfg.subtitles.bg_opacity * 100.0).round() as i32,
         );
         let lang_desc = format!("{} ({})", if is_ru { "Русский" } else { "English" }, cfg.region_code);
-        let about_desc = format!("RustTube v{} • {} • Кэш {} МБ", option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.8.0"), if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name }, cfg.texture_cache_mb);
-        let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
-        let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
-
-        if nav.settings_tab == 0 { let items: [(&str, &str); 15] = [
-            ("Аккаунт YouTube", &acc_desc),
-            ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен (нажмите OK)" }),
-            ("Блокировка рекламы", "Включена постоянно (нулевое внедрение рекламы)"),
-            ("Качество видео", &qual_desc),
-            ("Субтитры", &sub_desc),
-            ("Язык и регион", &lang_desc),
-            ("Автовоспроизведение", autoplay_desc),
-            ("История и кэш", "Нажмите OK для очистки локальной истории просмотра"),
-            ("О приложении / Выход", &about_desc),
-            ("Продление DevMode", if cfg.devmode_renew_url.is_empty() { "Не настроено" } else { "Активно (QR)" }),
-            ("Связь по ТВ-коду", if cfg.lounge_screen_id.is_empty() { "Нажмите OK для привязки телефона (YouTube Cast)" } else { "Готово (нажмите OK, чтобы показать ТВ-код)" }),
-            ("Веб-пульт и поиск с телефона", if cfg.web_remote_enabled { "Активен (нажмите OK для QR-кода и адреса)" } else { "Выключен (нажмите OK для запуска)" }),
-            ("Адаптивное качество (ABR)", if cfg.abr_enabled { "Включено — автопонижение при слабой сети" } else { "Выключено (нажмите OK)" }),
-            ("Return YouTube Dislike", if cfg.ryd_enabled { "Включено — отображение счётчика дизлайков" } else { "Выключено (нажмите OK)" }),
-            ("DeArrow (без кликбейта)", if cfg.dearrow_enabled { "Включено — очистка заголовков видео" } else { "Выключено (нажмите OK)" }),
-        ];
+        let about_desc = format!(
+            "RustTube v{} • {} • Кэш {} МБ",
+            option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.9.0"),
+            if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name },
+            cfg.texture_cache_mb
+        );
+        let acc_desc = extra
+            .account_name
+            .map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a))
+            .unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
+        let autoplay_desc = if cfg.autoplay_next {
+            "Включено — переход к следующему видео через 5 сек."
+        } else {
+            "Выключено (нажмите OK)"
+        };
 
         let focused_idx = match nav.focus {
             FocusZone::SettingsList { index } => index,
             _ => 0,
         };
-        let scroll_off = focused_idx.saturating_sub(6);
-        for (vis_i, &(title, desc)) in items.iter().skip(scroll_off).take(7).enumerate() {
-            let i = scroll_off + vis_i;
-            let focused = focused_idx == i && matches!(nav.focus, FocusZone::SettingsList { .. });
-            let y = 176.0 + (vis_i as f32) * 108.0;
-            let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
-            let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
-            dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None);
-            dl.text(left + 28.0, y + 18.0, 27.0, fg1, true, title);
-            dl.text(left + 28.0, y + 50.0, 22.0, fg2, false, desc);
-        }
+        let list_focused = matches!(nav.focus, FocusZone::SettingsList { .. });
 
-        } else {
-            let anim_items: [(&str, &str, bool); 5] = [
-                ("Все анимации интерфейса", "Главный переключатель плавности всех элементов", cfg.anim_ui),
-                ("Появление интерфейса плеера (OSD)", "Плавное появление/скрытие панели плеера и ленты", cfg.anim_player_osd),
-                ("Анимация субтитров", "Плавный переход строк субтитров", cfg.anim_subtitles),
-                ("Анимация боковых панелей", "Выезд боковых панелей настроек и «Далее»", cfg.anim_panels),
-                ("Плавная прокрутка и фокус", "Плавная прокрутка лент, карточек и сайдбара", cfg.anim_focus),
+        let mut detail_icon = IconKind::Settings;
+        let mut detail_title = String::new();
+        let mut detail_status = String::new();
+        let mut detail_body = String::new();
+
+        if nav.settings_tab == 0 {
+            let items: [(IconKind, &str, &str, &str); 15] = [
+                (IconKind::User, "Аккаунт YouTube", &acc_desc, if extra.account_name.is_some() { "Вход выполнен" } else { "Гость" }),
+                (IconKind::Shield, "SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро (подробно во вкладке SponsorBlock)" } else { "Выключен (нажмите OK или перейдите во вкладку SponsorBlock)" }, if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }),
+                (IconKind::Shield, "Блокировка рекламы", "Включена постоянно: рекламные слоты удаляются на уровне InnerTube API", "Всегда вкл"),
+                (IconKind::Settings, "Качество видео", &qual_desc, if cfg.max_video_height == 0 { "Авто" } else if cfg.max_video_height >= 1080 { "1080p" } else if cfg.max_video_height >= 720 { "720p" } else { "480p" }),
+                (IconKind::Subtitles, "Субтитры", &sub_desc, if cfg.subtitles.enabled_by_default { "Вкл" } else { "Выкл" }),
+                (IconKind::Search, "Язык и регион", &lang_desc, if is_ru { "RU" } else { "EN" }),
+                (IconKind::Next, "Автовоспроизведение", autoplay_desc, if cfg.autoplay_next { "Вкл" } else { "Выкл" }),
+                (IconKind::Library, "История и кэш", "Нажмите OK для очистки локальной истории просмотра на этом ТВ", "Очистить"),
+                (IconKind::YoutubeBadge, "О приложении / Выход", &about_desc, option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.9.0")),
+                (IconKind::Settings, "Продление DevMode", if cfg.devmode_renew_url.is_empty() { "Автоматическое продление сессии LG Developer Mode (нажмите OK для QR)" } else { "Активно — автопродление сессии LG DevMode настроено" }, if cfg.devmode_renew_url.is_empty() { "Настроить" } else { "Активно" }),
+                (IconKind::Play, "Связь по ТВ-коду", if cfg.lounge_screen_id.is_empty() { "Нажмите OK для привязки телефона (YouTube Cast)" } else { "Готово (нажмите OK, чтобы показать ТВ-код)" }, if cfg.lounge_screen_id.is_empty() { "ТВ-код" } else { "Готово" }),
+                (IconKind::Search, "Веб-пульт и логи", if cfg.web_remote_enabled { "Веб-пульт на порту 8765 + просмотр и скачивание логов (/logs)" } else { "Выключен (нажмите OK для запуска веб-пульта)" }, if cfg.web_remote_enabled { "Порт 8765" } else { "Выкл" }),
+                (IconKind::Settings, "Адаптивное качество (ABR)", if cfg.abr_enabled { "Включено — автоматическое понижение разрешения при слабой сети" } else { "Выключено (нажмите OK)" }, if cfg.abr_enabled { "Вкл" } else { "Выкл" }),
+                (IconKind::ThumbDown, "Return YouTube Dislike", if cfg.ryd_enabled { "Включено — отображение счётчика дизлайков в плеере и описании" } else { "Выключено (нажмите OK)" }, if cfg.ryd_enabled { "Вкл" } else { "Выкл" }),
+                (IconKind::Play, "DeArrow (без кликбейта)", if cfg.dearrow_enabled { "Включено — замена кликбейтных заголовков на точные от сообщества" } else { "Выключено (нажмите OK)" }, if cfg.dearrow_enabled { "Вкл" } else { "Выкл" }),
             ];
-            let focused_idx = match nav.focus { FocusZone::SettingsList { index } => Some(index), _ => None };
+
+            if let Some(&(ic, ti, de, st)) = items.get(focused_idx) {
+                detail_icon = ic;
+                detail_title = ti.to_string();
+                detail_status = st.to_string();
+                detail_body = de.to_string();
+            }
+
+            let scroll_off = focused_idx.saturating_sub(6);
+            for (vis_i, &(icon, title, desc, badge)) in items.iter().skip(scroll_off).take(7).enumerate() {
+                let i = scroll_off + vis_i;
+                let focused = focused_idx == i && list_focused;
+                let y = 176.0 + (vis_i as f32) * 108.0;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
+                dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None);
+                dl.icon(icon, left + 38.0, y + 44.0, 26.0, fg1);
+                dl.text(left + 72.0, y + 18.0, 26.0, fg1, true, title);
+                dl.text_clipped(left + 72.0, y + 51.0, 20.0, fg2, false, desc, 820.0);
+                let bw = measure_text(badge, 20.0, true) + 28.0;
+                let bx = left + 1080.0 - 24.0 - bw;
+                let badge_bg = if focused { [0xEA, 0xEA, 0xEA, 0xFF] } else { [0xFF, 0xFF, 0xFF, 0x16] };
+                dl.rounded_rect(bx, y + 25.0, bw, 38.0, 19.0, badge_bg, None);
+                dl.text(bx + 14.0, y + 34.0, 20.0, fg1, true, badge);
+            }
+        } else if nav.settings_tab == 1 {
+            let anim_items: [(&str, &str, bool); 5] = [
+                ("Все анимации интерфейса", "Главный переключатель плавности всех элементов интерфейса", cfg.anim_ui),
+                ("Появление интерфейса плеера (OSD)", "Плавное появление и скрытие панели плеера и ленты рекомендаций", cfg.anim_player_osd),
+                ("Анимация субтитров", "Плавный переход строк субтитров при смене реплик", cfg.anim_subtitles),
+                ("Анимация боковых панелей", "Плавный выезд боковых панелей настроек, описания и «Далее»", cfg.anim_panels),
+                ("Плавная прокрутка и фокус", "Плавная прокрутка лент, карточек видео и левого меню", cfg.anim_focus),
+            ];
+            if let Some(&(ti, de, on)) = anim_items.get(focused_idx) {
+                detail_icon = IconKind::Play;
+                detail_title = ti.to_string();
+                detail_status = if on { "Включено".into() } else { "Выключено".into() };
+                detail_body = de.to_string();
+            }
             for (i, &(title, desc, on)) in anim_items.iter().enumerate() {
                 let y = 176.0 + (i as f32) * 108.0;
-                let focused = focused_idx == Some(i);
+                let focused = focused_idx == i && list_focused;
                 let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
                 let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
                 let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
                 dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None);
                 dl.text(left + 28.0, y + 18.0, 27.0, fg1, true, title);
-                dl.text(left + 28.0, y + 50.0, 22.0, fg2, false, desc);
-                let state_str = if on { "Вкл" } else { "Выкл" };
-                let st_w = measure_text(state_str, 22.0, true);
-                let sw_x = left + 1080.0 - 28.0 - 64.0;
-                let sw_y = y + 27.0;
-                let sw_bg = if on {
-                    if focused { [0x0F, 0x0F, 0x0F, 0xFF] } else { BG_CHIP_ACTIVE }
-                } else {
-                    if focused { [0xAA, 0xAA, 0xAA, 0xFF] } else { [0x44, 0x44, 0x44, 0xFF] }
-                };
-                let knob_col = if on {
-                    if focused { BG_CHIP_ACTIVE } else { TEXT_ON_LIGHT }
-                } else {
-                    if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }
-                };
-                let knob_cx = if on { sw_x + 64.0 - 17.0 } else { sw_x + 17.0 };
-                dl.text(sw_x - 16.0 - st_w, y + 32.0, 22.0, fg2, true, state_str);
-                dl.rounded_rect(sw_x, sw_y, 64.0, 34.0, 17.0, sw_bg, None);
-                dl.circle(knob_cx, sw_y + 17.0, 13.0, knob_col);
+                dl.text_clipped(left + 28.0, y + 50.0, 21.0, fg2, false, desc, 840.0);
+                draw_settings_toggle(dl, left + 1080.0 - 28.0 - 64.0, y, on, focused, fg2);
             }
-        } if let Some(dc) = extra.device_code {
+        } else {
+            let total_rows = 3 + crate::panels::SB_CATS.len();
+            let scroll_off = focused_idx.saturating_sub(6);
+
+            detail_icon = IconKind::Shield;
+            if focused_idx == 0 {
+                detail_title = "SponsorBlock".into();
+                detail_status = if cfg.sponsorblock.enabled { "Включён".into() } else { "Выключен".into() };
+                detail_body = "Краудсорсинговый пропуск спонсорских интеграций, саморекламы, интро, аутро и других сегментов YouTube.".into();
+            } else if focused_idx == 1 {
+                detail_title = "Маркеры на таймлайне".into();
+                detail_status = if cfg.sponsorblock.show_seekbar_markers { "Включены".into() } else { "Выключены".into() };
+                detail_body = "Отображает цветные полосы сегментов SponsorBlock прямо на шкале прогресса плеера.".into();
+            } else if focused_idx == 2 {
+                detail_title = "Уведомления о пропуске".into();
+                detail_status = if cfg.sponsorblock.show_skip_toast { "Включены".into() } else { "Выключены".into() };
+                detail_body = "Показывает краткое уведомление в верхней части экрана при автоматическом пропуске сегмента.".into();
+            } else if let Some(&(cat, label, _)) = crate::panels::SB_CATS.get(focused_idx - 3) {
+                let act = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
+                detail_title = label.to_string();
+                detail_status = act.label_ru().to_string();
+                detail_body = format!(
+                    "Категория «{}». Нажмите OK, чтобы переключить действие: Автопропуск → Кнопка пропуска → Без звука → Выкл.",
+                    cat
+                );
+            }
+
+            for vis_i in 0..7 {
+                let idx = scroll_off + vis_i;
+                if idx >= total_rows { break; }
+                let y = 176.0 + (vis_i as f32) * 108.0;
+                let focused = focused_idx == idx && list_focused;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg1 = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let fg2 = if focused { [0x33, 0x33, 0x33, 0xFF] } else { TEXT_SECONDARY };
+                dl.rounded_rect(left, y, 1080.0, 88.0, 16.0, bg, None);
+                if idx == 0 {
+                    dl.icon(IconKind::Shield, left + 38.0, y + 44.0, 26.0, fg1);
+                    dl.text(left + 72.0, y + 18.0, 26.0, fg1, true, "Включить SponsorBlock");
+                    dl.text(left + 72.0, y + 51.0, 20.0, fg2, false, "Главный переключатель пропуска сегментов");
+                    draw_settings_toggle(dl, left + 1080.0 - 28.0 - 64.0, y, cfg.sponsorblock.enabled, focused, fg2);
+                } else if idx == 1 {
+                    dl.text(left + 28.0, y + 18.0, 26.0, fg1, true, "Маркеры на таймлайне");
+                    dl.text(left + 28.0, y + 51.0, 20.0, fg2, false, "Показывать цветные отрезки сегментов на полосе прокрутки");
+                    draw_settings_toggle(dl, left + 1080.0 - 28.0 - 64.0, y, cfg.sponsorblock.show_seekbar_markers, focused, fg2);
+                } else if idx == 2 {
+                    dl.text(left + 28.0, y + 18.0, 26.0, fg1, true, "Уведомления о пропуске");
+                    dl.text(left + 28.0, y + 51.0, 20.0, fg2, false, "Показывать всплывающее уведомление после пропуска");
+                    draw_settings_toggle(dl, left + 1080.0 - 28.0 - 64.0, y, cfg.sponsorblock.show_skip_toast, focused, fg2);
+                } else {
+                    let (cat, title, dot_col) = crate::panels::SB_CATS[idx - 3];
+                    let act = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
+                    dl.circle(left + 36.0, y + 44.0, 9.0, dot_col);
+                    dl.text(left + 60.0, y + 18.0, 26.0, fg1, true, title);
+                    dl.text(left + 60.0, y + 51.0, 20.0, fg2, false, format!("Категория: {} • нажмите OK для смены режима", cat));
+                    let lbl = act.label_ru();
+                    let bw = measure_text(lbl, 20.0, true) + 28.0;
+                    let bx = left + 1080.0 - 24.0 - bw;
+                    let badge_bg = if focused { [0xEA, 0xEA, 0xEA, 0xFF] } else { [0xFF, 0xFF, 0xFF, 0x16] };
+                    dl.rounded_rect(bx, y + 25.0, bw, 38.0, 19.0, badge_bg, None);
+                    dl.text(bx + 14.0, y + 34.0, 20.0, fg1, true, lbl);
+                }
+            }
+        }
+
+        // Right-hand YouTube TV Master-Detail Preview Card
+        if !nav.rail_expanded {
+            let dx = left + 1112.0;
+            let dw = LOGICAL_WIDTH - dx - 44.0;
+            if dw >= 380.0 {
+                let dy = 176.0;
+                let dh = 736.0;
+                dl.rounded_rect(dx, dy, dw, dh, 20.0, [0x16, 0x16, 0x16, 0xFF], Some((1.5, DIVIDER)));
+                dl.circle(dx + 56.0, dy + 60.0, 30.0, [0x26, 0x26, 0x26, 0xFF]);
+                dl.icon(detail_icon, dx + 56.0, dy + 60.0, 28.0, TEXT_PRIMARY);
+                dl.text_clipped(dx + 28.0, dy + 112.0, 30.0, TEXT_PRIMARY, true, &detail_title, dw - 56.0);
+                if !detail_status.is_empty() {
+                    let sw = measure_text(&detail_status, 20.0, true) + 28.0;
+                    dl.rounded_rect(dx + 28.0, dy + 158.0, sw, 36.0, 18.0, [0x2A, 0x2A, 0x2A, 0xFF], None);
+                    dl.text(dx + 42.0, dy + 166.0, 20.0, TEXT_PRIMARY, true, &detail_status);
+                }
+                let mut words = detail_body.split_whitespace();
+                let mut lines: Vec<String> = Vec::new();
+                let mut cur = String::new();
+                for w in &mut words {
+                    if cur.chars().count() + w.chars().count() + 1 > 34 && !cur.is_empty() {
+                        lines.push(std::mem::take(&mut cur));
+                        if lines.len() >= 8 { break; }
+                    }
+                    if !cur.is_empty() { cur.push(' '); }
+                    cur.push_str(w);
+                }
+                if !cur.is_empty() && lines.len() < 8 { lines.push(cur); }
+                for (li, line) in lines.iter().enumerate() {
+                    dl.text(dx + 28.0, dy + 220.0 + li as f32 * 30.0, 21.0, TEXT_SECONDARY, false, line);
+                }
+
+                let ly = dy + dh - 170.0;
+                dl.rounded_rect(dx + 28.0, ly - 16.0, dw - 56.0, 1.5, 0.0, DIVIDER, None);
+                if nav.settings_tab == 2 {
+                    dl.text(dx + 28.0, ly, 19.0, TEXT_PRIMARY, true, "Режимы обработки:");
+                    dl.text(dx + 28.0, ly + 32.0, 17.0, TEXT_SECONDARY, false, "• Автопропуск — мгновенный переход");
+                    dl.text(dx + 28.0, ly + 58.0, 17.0, TEXT_SECONDARY, false, "• Кнопка пропуска — запрос OK на экране");
+                    dl.text(dx + 28.0, ly + 84.0, 17.0, TEXT_SECONDARY, false, "• Без звука — отключение звука сегмента");
+                    dl.text(dx + 28.0, ly + 110.0, 17.0, TEXT_SECONDARY, false, "• Выкл. — сегмент не обрабатывается");
+                } else {
+                    dl.text(dx + 28.0, ly + 10.0, 19.0, TEXT_PRIMARY, true, "Управление");
+                    dl.text(dx + 28.0, ly + 44.0, 18.0, TEXT_SECONDARY, false, "▲ ▼ — выбор параметра");
+                    dl.text(dx + 28.0, ly + 74.0, 18.0, TEXT_SECONDARY, false, "OK — изменить или открыть");
+                    dl.text(dx + 28.0, ly + 104.0, 18.0, TEXT_SECONDARY, false, "◄ ► — переключение вкладок");
+                }
+            }
+        }
+
+        if let Some(dc) = extra.device_code {
             draw_device_code_modal(dl, dc, is_ru);
         }
         if let Some(dm) = extra.devmode_modal {
@@ -2131,6 +2296,26 @@ pub mod screens {
         if let Some(lm) = extra.lounge_modal {
             draw_lounge_modal(dl, lm);
         }
+    }
+
+    fn draw_settings_toggle(dl: &mut DrawList, sw_x: f32, y: f32, on: bool, focused: bool, fg2: [u8; 4]) {
+        let state_str = if on { "Вкл" } else { "Выкл" };
+        let st_w = measure_text(state_str, 22.0, true);
+        let sw_y = y + 27.0;
+        let sw_bg = if on {
+            if focused { [0x0F, 0x0F, 0x0F, 0xFF] } else { BG_CHIP_ACTIVE }
+        } else {
+            if focused { [0xAA, 0xAA, 0xAA, 0xFF] } else { [0x44, 0x44, 0x44, 0xFF] }
+        };
+        let knob_col = if on {
+            if focused { BG_CHIP_ACTIVE } else { TEXT_ON_LIGHT }
+        } else {
+            if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }
+        };
+        let knob_cx = if on { sw_x + 64.0 - 17.0 } else { sw_x + 17.0 };
+        dl.text(sw_x - 16.0 - st_w, y + 32.0, 22.0, fg2, true, state_str);
+        dl.rounded_rect(sw_x, sw_y, 64.0, 34.0, 17.0, sw_bg, None);
+        dl.circle(knob_cx, sw_y + 17.0, 13.0, knob_col);
     }
 
     fn fmt_time(secs: f64) -> String {

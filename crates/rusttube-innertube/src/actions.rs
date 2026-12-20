@@ -1,6 +1,6 @@
 //! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings, and account info.
 
-use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, parse_feed_page};
+use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, PLAYBACK_PROFILES, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, parse_feed_page};
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -147,12 +147,19 @@ impl InnerTubeClient {
     }
 
     fn probe_url_range(&self, url: &str, ua: &str) -> ProbeOutcome {
+        // Probe a real 64 KB window with SmartTube STREAM_HEADERS and verify non-empty body
+        // because YouTube CDN may allow 1-byte probes while returning 403 on real chunks.
         let probe = HttpRequest::get(url)
-            .with_header("Range", "bytes=0-0")
+            .with_header("Range", "bytes=0-65535")
             .with_header("User-Agent", ua)
-            .with_timeout_ms(4000);
+            .with_header("Accept", "*/*")
+            .with_header("Origin", concat!("https:", "/", "/www.youtube.com"))
+            .with_header("Referer", concat!("https:", "/", "/www.youtube.com/"))
+            .with_header("DNT", "?1")
+            .with_timeout_ms(5000);
         match self.http.execute(&probe) {
-            Ok(r) if r.status == 200 || r.status == 206 => ProbeOutcome::Ok,
+            Ok(r) if (r.status == 200 || r.status == 206) && !r.body.is_empty() => ProbeOutcome::Ok,
+            Ok(r) if r.status == 200 || r.status == 206 => ProbeOutcome::Forbidden(403),
             Ok(r) if r.status == 403 || r.status == 410 || r.status == 429 => {
                 ProbeOutcome::Forbidden(r.status)
             }
@@ -253,35 +260,77 @@ impl InnerTubeClient {
     }
 
     pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> {
-        let cpn = generate_cpn(video_id);
-        let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
-        let mut fallback_info: Option<(ClientProfile, PlaybackInfo)> = None;
-        let mut saw_403 = false;
+        self.fetch_playback_excluding(video_id, &[])
+    }
 
-        // Pass 0: AndroidVr-first (Invariant #1) with current visitorData.
-        // Pass 1 (only if Pass 0 hit HTTP 403): clear visitorData + flush libcurl pool and retry cleanly.
+    pub fn fetch_playback_excluding(&self, video_id: &str, excluded_profiles: &[&str]) -> Result<PlaybackInfo> {
+        let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
+        let mut fallback_info: Option<(ClientProfile, String, PlaybackInfo)> = None;
+        let mut saw_403 = false;
+        let start_idx = self.active_playback_profile_idx();
+
+        rusttube_core::rt_info!(
+            "innertube",
+            "fetch_playback video_id={} start_profile={} excluded={:?}",
+            video_id,
+            PLAYBACK_PROFILES[start_idx].profile_key(),
+            excluded_profiles
+        );
+
+        // Pass 0: rotate through PLAYBACK_PROFILES starting from the sticky working client
+        // (SmartTube FormatInfoWrapper pattern).
+        // Pass 1 (only if Pass 0 saw HTTP 403): clear visitorData + flush HTTP pool and retry.
         for pass in 0..2 {
             if pass == 1 {
                 if !saw_403 {
                     break;
                 }
+                rusttube_core::rt_warn!(
+                    "innertube",
+                    "video_id={} Pass 0 hit HTTP 403 — clearing visitorData & flushing HTTP pool for Pass 1",
+                    video_id
+                );
                 self.clear_visitor_data();
             }
-            let mut profiles = Vec::with_capacity(5);
-            profiles.push(ClientProfile::AndroidVr);
-            if pass == 0 && self.has_visitor_data() {
-                profiles.push(ClientProfile::VisionOs);
-            }
-            profiles.push(ClientProfile::Ios);
-            profiles.push(ClientProfile::TvHtml5);
-            profiles.push(ClientProfile::Android);
 
-            for profile in profiles {
+            for offset in 0..PLAYBACK_PROFILES.len() {
+                let prof_idx = (start_idx + offset) % PLAYBACK_PROFILES.len();
+                let profile = PLAYBACK_PROFILES[prof_idx];
+                if excluded_profiles.iter().any(|&ex| ex == profile.profile_key() || ex == profile.client_name()) {
+                    rusttube_core::rt_debug!(
+                        "innertube",
+                        "pass={} skipping excluded profile {}",
+                        pass,
+                        profile.profile_key()
+                    );
+                    continue;
+                }
+                // SmartTube FormatInfoWrapper: fresh unique CPN per /player request
+                let cpn = generate_cpn(video_id);
+                let playback_ctx = JsonValue::object(vec![
+                    (
+                        "contentPlaybackContext",
+                        JsonValue::object(vec![
+                            ("html5Preference", JsonValue::String("HTML5_PREF_WANTS".into())),
+                            ("lactMilliseconds", JsonValue::Number(60000.0)),
+                            ("isInlinePlaybackNoAd", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                    (
+                        "devicePlaybackCapabilities",
+                        JsonValue::object(vec![
+                            ("supportsVp9Encoding", JsonValue::Bool(true)),
+                            // SmartTube QueryBuilder: supportXhr=false for TV clients restores direct URLs
+                            ("supportXhr", JsonValue::Bool(!profile.is_tv_client())),
+                        ]),
+                    ),
+                ]);
                 let fields = vec![
                     ("videoId", JsonValue::String(video_id.into())),
                     ("cpn", JsonValue::String(cpn.clone())),
                     ("contentCheckOk", JsonValue::Bool(true)),
                     ("racyCheckOk", JsonValue::Bool(true)),
+                    ("playbackContext", playback_ctx),
                 ];
                 match self.post("player", profile, fields) {
                     Ok(mut json) => {
@@ -292,51 +341,113 @@ impl InnerTubeClient {
                                 .as_ref()
                                 .and_then(|l| l.hls_manifest_url.as_ref())
                                 .is_some();
+                            rusttube_core::rt_info!(
+                                "innertube",
+                                "pass={} profile={} v_streams={} a_streams={} hls={}",
+                                pass,
+                                profile.profile_key(),
+                                info.video_streams.len(),
+                                info.audio_streams.len(),
+                                has_hls
+                            );
                             if !info.video_streams.is_empty() || has_hls {
                                 info.stream_user_agent = profile.user_agent().to_string();
+                                info.stream_profile = profile.profile_key().to_string();
                                 if !has_hls && !info.video_streams.is_empty() {
                                     match self.probe_selected_streams(&info) {
-                                        ProbeOutcome::Ok => {}
+                                        ProbeOutcome::Ok => {
+                                            rusttube_core::rt_info!(
+                                                "innertube",
+                                                "probe OK for video_id={} via {}",
+                                                video_id,
+                                                profile.profile_key()
+                                            );
+                                        }
                                         ProbeOutcome::Forbidden(code) => {
                                             saw_403 = true;
+                                            rusttube_core::rt_warn!(
+                                                "innertube",
+                                                "probe HTTP {} for video_id={} via {} — rotating client",
+                                                code,
+                                                video_id,
+                                                profile.profile_key()
+                                            );
                                             last_err = Error::HttpStatus {
                                                 status: code,
-                                                body: format!("HTTP {} при проверке потока ({})", code, profile.client_name()),
+                                                body: format!("HTTP {} при проверке потока ({})", code, profile.profile_key()),
                                             };
                                             continue;
                                         }
                                         ProbeOutcome::OtherError(code) => {
+                                            rusttube_core::rt_warn!(
+                                                "innertube",
+                                                "probe HTTP {} for video_id={} via {}",
+                                                code,
+                                                video_id,
+                                                profile.profile_key()
+                                            );
                                             last_err = Error::HttpStatus {
                                                 status: code,
                                                 body: format!("HTTP {} при проверке потока", code),
                                             };
                                             if fallback_info.is_none() {
-                                                fallback_info = Some((profile, info));
+                                                fallback_info = Some((profile, cpn.clone(), info));
                                             }
                                             continue;
                                         }
                                         ProbeOutcome::NetworkError => {
+                                            rusttube_core::rt_warn!(
+                                                "innertube",
+                                                "probe network error for video_id={} via {}",
+                                                video_id,
+                                                profile.profile_key()
+                                            );
                                             if fallback_info.is_none() {
-                                                fallback_info = Some((profile, info));
+                                                fallback_info = Some((profile, cpn.clone(), info));
                                             }
                                             continue;
                                         }
                                     }
                                 }
+                                // Persist working client for subsequent videos (SmartTube FormatInfoWrapper)
+                                self.set_active_playback_profile_idx(prof_idx);
                                 self.hydrate_playback_info(video_id, &cpn, profile, &mut info);
                                 return Ok(info);
                             }
+                        } else {
+                            rusttube_core::rt_debug!(
+                                "innertube",
+                                "pass={} profile={} returned no playable streams",
+                                pass,
+                                profile.profile_key()
+                            );
                         }
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        rusttube_core::rt_warn!(
+                            "innertube",
+                            "pass={} profile={} player POST error: {}",
+                            pass,
+                            profile.profile_key(),
+                            e
+                        );
+                        last_err = e;
+                    }
                 }
             }
         }
 
-        if let Some((profile, mut fallback)) = fallback_info {
+        if let Some((profile, cpn, mut fallback)) = fallback_info {
+            rusttube_core::rt_warn!(
+                "innertube",
+                "using fallback streams for video_id={} via {}",
+                video_id,
+                profile.profile_key()
+            );
             self.hydrate_playback_info(video_id, &cpn, profile, &mut fallback);
             return Ok(fallback);
         }
+        rusttube_core::rt_error!("innertube", "all profiles failed for video_id={}: {}", video_id, last_err);
         Err(last_err)
     }
 

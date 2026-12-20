@@ -834,6 +834,10 @@ fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64, ua: 
     let req = HttpRequest::get(url)
         .with_header("Range", format!("bytes={}-{}", start, end))
         .with_header("User-Agent", ua)
+        .with_header("Accept", "*/*")
+        .with_header("Origin", concat!("https:", "/", "/www.youtube.com"))
+        .with_header("Referer", concat!("https:", "/", "/www.youtube.com/"))
+        .with_header("DNT", "?1")
         .with_timeout_ms(12000);
     let resp = http.execute(&req)?;
     if resp.status != 200 && resp.status != 206 {

@@ -184,6 +184,18 @@ fn find_ca_bundle() -> Option<CString> {
     None
 }
 
+fn sanitize_url_for_log(url: &str) -> String {
+    let base = match url.find('?') {
+        Some(q) => &url[..q],
+        None => url,
+    };
+    if base.len() > 110 {
+        format!("{}...", &base[..107])
+    } else {
+        base.to_string()
+    }
+}
+
 impl CurlHttpClient {
     #[cfg(unix)]
     pub fn try_load() -> Result<Self> {
@@ -265,14 +277,20 @@ impl Drop for CurlHttpClient {
 
 impl HttpClient for CurlHttpClient {
     fn reset_connections(&self) {
+        let mut dropped = 0usize;
         if let Ok(mut guard) = self.pool.lock() {
             for h in guard.drain(..) {
                 unsafe { (self.easy_cleanup)(h.0); }
+                dropped += 1;
             }
         }
+        crate::rt_info!("http", "reset_connections: flushed {} pooled curl handles", dropped);
     }
 
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        let t0 = std::time::Instant::now();
+        let method_s = match req.method { HttpMethod::Get => "GET", HttpMethod::Post => "POST" };
+        let url_log = sanitize_url_for_log(&req.url);
         unsafe {
             let curl = self.acquire_handle()?;
             let c_url = match CString::new(req.url.as_str()) {
@@ -328,16 +346,20 @@ impl HttpClient for CurlHttpClient {
             let mut status: c_long = 0;
             let _ = (self.easy_getinfo_long)(curl, 0x200002, &mut status);
             if !slist.is_null() { (self.slist_free_all)(slist); }
+            let elapsed_ms = t0.elapsed().as_millis();
             if code == 0 {
                 let status_u16 = status as u16;
                 if should_recycle_handle_for_status(status_u16) {
                     self.release_handle(curl);
+                    crate::rt_debug!("http", "{} {} -> {} ({}B, {}ms)", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
                 } else {
                     (self.easy_cleanup)(curl);
+                    crate::rt_warn!("http", "{} {} -> HTTP {} ({}B, {}ms) [handle evicted]", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
                 }
                 Ok(HttpResponse { status: status_u16, body: response_body })
             } else {
                 (self.easy_cleanup)(curl);
+                crate::rt_error!("http", "{} {} -> libcurl err={} ({}ms)", method_s, url_log, code as c_ulong, elapsed_ms);
                 Err(Error::Network(format!("libcurl error {}", code as c_ulong)))
             }
         }

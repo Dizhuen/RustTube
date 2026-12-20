@@ -74,17 +74,23 @@ pub struct PanelData<'a> {
     pub sleep_timer_idx: usize,
     pub audio_only: bool,
     pub ryd_dislikes_text: Option<&'a str>,
+    pub autoplay_next_video: Option<&'a VideoItem>,
+    pub autoplay_focus_btn: usize,
+    pub autoplay_progress: f32,
+    pub abr_kbps: u32,
 }
 
 pub const SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 pub const QUALITIES: [u32; 6] = [0, 1080, 720, 480, 360, 240];
-pub const SB_CATS: [(&str, &str); 6] = [
-    ("sponsor", "Спонсорская интеграция"),
-    ("selfpromo", "Самореклама"),
-    ("intro", "Вступление / Интро"),
-    ("outro", "Аутро / Конечные заставки"),
-    ("interaction", "Призыв подписаться / лайк"),
-    ("music_offtopic", "Немузыкальная часть"),
+pub const SB_CATS: [(&str, &str, [u8; 4]); 8] = [
+    ("sponsor", "Спонсорская интеграция", [0x00, 0xD4, 0x00, 0xFF]),
+    ("selfpromo", "Самореклама", [0xFF, 0xFF, 0x00, 0xFF]),
+    ("interaction", "Призыв подписаться / лайк", [0xCC, 0x00, 0xFF, 0xFF]),
+    ("intro", "Вступление / Интро", [0x00, 0xFF, 0xFF, 0xFF]),
+    ("outro", "Аутро / Конечные заставки", [0x02, 0x02, 0xED, 0xFF]),
+    ("preview", "Тизер / Повтор", [0x00, 0x8F, 0xD6, 0xFF]),
+    ("music_offtopic", "Немузыкальная часть", [0xFF, 0x99, 0x00, 0xFF]),
+    ("filler", "Филлер / Отступление", [0x73, 0x00, 0xFF, 0xFF]),
 ];
 
 pub fn draw_player_panel(
@@ -199,46 +205,155 @@ pub fn draw_player_panel(
             }
         }
         PlayerPanel::Description => {
-            dl.text(px + 36.0, start_y, 22.0, TEXT_PRIMARY, true, truncate_str(&info.title, 42));
-            dl.text(px + 36.0, start_y + 34.0, 19.0, TEXT_SECONDARY, false, &info.channel_name);
-            let desc_lines = wrap_lines(&info.description, 46, 60);
-            let scroll = pd.selected_idx.min(desc_lines.len().saturating_sub(1));
-            for (i, line) in desc_lines.iter().skip(scroll).take(10).enumerate() {
-                dl.text(px + 36.0, start_y + 76.0 + i as f32 * 26.0, 19.0, TEXT_PRIMARY, false, line);
+            // Modern YouTube TV right-side Description drawer
+            let pad = 32.0;
+            let card_x = px + pad;
+            let card_w = pw - pad * 2.0;
+
+            // Title (up to 2 lines)
+            let title_lines = wrap_lines(&info.title, 34, 2);
+            let mut cy = start_y - 6.0;
+            for tl in &title_lines {
+                dl.text(card_x, cy, 24.0, TEXT_PRIMARY, true, tl);
+                cy += 32.0;
             }
-            let sy = 740.0;
-            dl.rounded_rect(px + 28.0, sy, pw - 56.0, 290.0, 14.0, [0x1A, 0x1A, 0x1A, 0xFF], Some((1.5, DIVIDER)));
-            dl.text(px + 46.0, sy + 18.0, 21.0, TEXT_PRIMARY, true, "Статистика для сисадминов");
+
+            // Channel pill
+            cy += 6.0;
+            dl.rounded_rect(card_x, cy, card_w, 50.0, 12.0, [0x22, 0x22, 0x22, 0xFF], None);
+            dl.circle(card_x + 26.0, cy + 25.0, 16.0, YT_RED);
+            let ch_init = info.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
+            dl.text(card_x + 19.0, cy + 14.0, 18.0, TEXT_PRIMARY, true, ch_init);
+            dl.text(card_x + 54.0, cy + 14.0, 20.0, TEXT_PRIMARY, true, truncate_str(&info.channel_name, 34));
+            cy += 64.0;
+
+            // 3-column YouTube TV metric strip
+            let col_gap = 10.0;
+            let col_w = (card_w - col_gap * 2.0) / 3.0;
+            let views_val = info
+                .view_count
+                .map(|v| {
+                    if v >= 1_000_000 {
+                        format!("{:.1}M", v as f64 / 1_000_000.0)
+                    } else if v >= 1_000 {
+                        format!("{:.1}K", v as f64 / 1_000.0)
+                    } else {
+                        format!("{}", v)
+                    }
+                })
+                .unwrap_or_else(|| "—".into());
+            let dur_val = if info.is_live {
+                "ЭФИР".into()
+            } else {
+                fmt_time(info.length_secs)
+            };
+            let third_lbl = if pd.ryd_dislikes_text.is_some() { "Дизлайки" } else { "Эпизоды" };
+            let third_val = pd
+                .ryd_dislikes_text
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{}", info.chapters.len()));
+            let metrics = [
+                (views_val.as_str(), "Просмотры"),
+                (dur_val.as_str(), "Длительность"),
+                (third_val.as_str(), third_lbl),
+            ];
+            for (mi, &(val, lbl)) in metrics.iter().enumerate() {
+                let mx = card_x + mi as f32 * (col_w + col_gap);
+                dl.rounded_rect(mx, cy, col_w, 66.0, 12.0, [0x22, 0x22, 0x22, 0xFF], None);
+                dl.text(mx + 14.0, cy + 12.0, 21.0, TEXT_PRIMARY, true, truncate_str(val, 12));
+                dl.text(mx + 14.0, cy + 40.0, 15.0, TEXT_SECONDARY, false, lbl);
+            }
+            cy += 80.0;
+
+            // Scrollable description card
+            let desc_h = 336.0;
+            dl.rounded_rect(card_x, cy, card_w, desc_h, 14.0, [0x20, 0x20, 0x20, 0xFF], Some((1.0, DIVIDER)));
+            let desc_text = if info.description.trim().is_empty() {
+                "Автор не добавил описание к этому видео."
+            } else {
+                info.description.as_str()
+            };
+            let desc_lines = wrap_lines(desc_text, 42, 80);
+            let visible_rows = 11usize;
+            let max_scroll = desc_lines.len().saturating_sub(visible_rows);
+            let scroll = pd.selected_idx.min(max_scroll);
+            for (i, line) in desc_lines.iter().skip(scroll).take(visible_rows).enumerate() {
+                dl.text(card_x + 18.0, cy + 16.0 + i as f32 * 28.0, 19.0, TEXT_PRIMARY, false, line);
+            }
+            if desc_lines.len() > visible_rows {
+                let track_x = card_x + card_w - 10.0;
+                let track_y = cy + 16.0;
+                let track_h = desc_h - 32.0;
+                dl.rounded_rect(track_x, track_y, 4.0, track_h, 2.0, [0x38, 0x38, 0x38, 0xFF], None);
+                let frac = (visible_rows as f32 / desc_lines.len() as f32).clamp(0.12, 1.0);
+                let thumb_h = (track_h * frac).max(24.0);
+                let pos_frac = if max_scroll == 0 { 0.0 } else { scroll as f32 / max_scroll as f32 };
+                let thumb_y = track_y + (track_h - thumb_h) * pos_frac;
+                dl.rounded_rect(track_x, thumb_y, 4.0, thumb_h, 2.0, TEXT_PRIMARY, None);
+            }
+
+            // Compact technical diagnostics footer
+            let sy = cy + desc_h + 16.0;
+            let sh = (LOGICAL_HEIGHT - sy - 24.0).max(180.0);
+            dl.rounded_rect(card_x, sy, card_w, sh, 14.0, [0x14, 0x14, 0x14, 0xFF], Some((1.0, DIVIDER)));
+            dl.text(card_x + 18.0, sy + 14.0, 19.0, TEXT_PRIMARY, true, "Техническая информация");
             let vstream = info.video_streams.iter()
                 .filter(|s| pd.active_quality_height == 0 || s.height <= pd.active_quality_height)
                 .max_by_key(|s| (s.height as u64) * 10_000 + s.bitrate / 1000)
                 .or_else(|| info.video_streams.first());
             let astream = info.audio_streams.get(pd.active_audio_idx).or_else(|| info.audio_streams.first());
+            let prof_lbl = if info.stream_profile.is_empty() { "AUTO" } else { info.stream_profile.as_str() };
+            let abr_txt = if pd.abr_kbps > 0 { format!("{} kbps", pd.abr_kbps) } else { "измерение".into() };
             let stats = [
-                format!("Video ID: {}", info.video_id),
-                format!("Backend: {}", pd.backend_name),
+                format!("ID: {}  •  Клиент: {}", info.video_id, prof_lbl),
                 format!("Видео: {} ({}x{}@{}fps)", vstream.map(|s| s.codec.as_str()).unwrap_or("H.264"), vstream.map(|s| s.width).unwrap_or(1920), vstream.map(|s| s.height).unwrap_or(1080), vstream.map(|s| s.fps).unwrap_or(30)),
-                format!("Аудио: {} ({} kbps)", astream.map(|s| s.codec.as_str()).unwrap_or("AAC"), astream.map(|s| s.bitrate / 1000).unwrap_or(128)),
-                format!("Буфер: {:.1} сек • Скорость: {}x", pd.buffered_secs, pd.speed),
-                format!("Потоков видео/аудио: {} / {}", info.video_streams.len(), info.audio_streams.len()),
-                format!(
-                    "Субтитров: {} • Глав: {}{}",
-                    info.captions.len(),
-                    info.chapters.len(),
-                    pd.ryd_dislikes_text
-                        .map(|d| format!(" • Дизлайки (RYD): {}", d))
-                        .unwrap_or_default()
-                ),
+                format!("Аудио: {} ({} kbps)  •  Сеть: {}", astream.map(|s| s.codec.as_str()).unwrap_or("AAC"), astream.map(|s| s.bitrate / 1000).unwrap_or(128), abr_txt),
+                format!("Буфер: {:.1} с  •  Скорость: {}x  •  {}", pd.buffered_secs, pd.speed, pd.backend_name),
+                format!("Потоки: {}V / {}A  •  Субтитры: {}", info.video_streams.len(), info.audio_streams.len(), info.captions.len()),
             ];
             for (i, line) in stats.iter().enumerate() {
-                dl.text(px + 46.0, sy + 56.0 + i as f32 * 30.0, 18.0, TEXT_SECONDARY, false, line);
+                dl.text(card_x + 18.0, sy + 46.0 + i as f32 * 26.0, 16.0, TEXT_SECONDARY, false, truncate_str(line, 54));
             }
         }
         PlayerPanel::SponsorBlock => {
-            for (i, &(cat, title)) in SB_CATS.iter().enumerate() {
-                let act = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
-                let label = format!("{}: {}", title, act.label_ru());
-                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, act != rusttube_core::config::SponsorAction::Off, pd.selected_idx == i);
+            // Rows: 0=master toggle, 1=seekbar markers, 2=skip toast, 3..10=8 categories
+            let total_rows = 3 + SB_CATS.len();
+            let scroll = pd.selected_idx.saturating_sub(9);
+            for vis in 0..11 {
+                let idx = scroll + vis;
+                if idx >= total_rows { break; }
+                let x = px + 28.0;
+                let y = start_y + vis as f32 * row_h;
+                let w = pw - 56.0;
+                let focused = pd.selected_idx == idx;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg_title = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let fg_val = if focused { [0x22, 0x22, 0x22, 0xFF] } else { TEXT_SECONDARY };
+                dl.rounded_rect(x, y, w, 58.0, 12.0, bg, None);
+                if idx == 0 {
+                    dl.text(x + 22.0, y + 17.0, 21.0, fg_title, true, "SponsorBlock");
+                    let val = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" };
+                    let vw = measure_text(val, 20.0, true);
+                    dl.text(x + w - 22.0 - vw, y + 18.0, 20.0, fg_val, true, val);
+                } else if idx == 1 {
+                    dl.text(x + 22.0, y + 17.0, 21.0, fg_title, true, "Маркеры на таймлайне");
+                    let val = if cfg.sponsorblock.show_seekbar_markers { "Вкл" } else { "Выкл" };
+                    let vw = measure_text(val, 20.0, true);
+                    dl.text(x + w - 22.0 - vw, y + 18.0, 20.0, fg_val, true, val);
+                } else if idx == 2 {
+                    dl.text(x + 22.0, y + 17.0, 21.0, fg_title, true, "Уведомления о пропуске");
+                    let val = if cfg.sponsorblock.show_skip_toast { "Вкл" } else { "Выкл" };
+                    let vw = measure_text(val, 20.0, true);
+                    dl.text(x + w - 22.0 - vw, y + 18.0, 20.0, fg_val, true, val);
+                } else {
+                    let (cat, title, dot_col) = SB_CATS[idx - 3];
+                    let act = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
+                    dl.circle(x + 24.0, y + 29.0, 7.0, dot_col);
+                    dl.text(x + 42.0, y + 17.0, 20.0, fg_title, focused, truncate_str(title, 26));
+                    let val = act.label_ru();
+                    let vw = measure_text(val, 18.0, true);
+                    dl.text(x + w - 20.0 - vw, y + 19.0, 18.0, fg_val, true, val);
+                }
             }
         }
         PlayerPanel::Settings => {
@@ -252,7 +367,7 @@ pub fn draw_player_panel(
             } else if let Some(idx) = pd.active_caption_idx {
                 info.captions
                     .get(idx)
-                    .map(|t| truncate_str(&t.name, 18))
+                    .map(|t| truncate_str(&t.name, 16))
                     .unwrap_or_else(|| "Выкл".to_string())
             } else {
                 "Выкл".to_string()
@@ -275,33 +390,36 @@ pub fn draw_player_panel(
             let loop_val = if matches!(pd.loop_mode, LoopMode::Off) {
                 "Выкл"
             } else {
-                "Повтор видео"
+                "Повтор"
             };
             let sleep_val = pd.sleep_timer_label.unwrap_or("Выкл").to_string();
             let audio_only_val = if pd.audio_only { "Вкл" } else { "Выкл" }.to_string();
-            let rows: [(&str, String); 8] = [
-                ("Качество", qual_val),
-                ("Субтитры", cap_val),
-                ("Аудио", aq_val.to_string()),
-                ("Звуковая дорожка", audio_track_val.to_string()),
-                ("Скорость воспроизведения", speed_val),
-                ("Повтор", loop_val.to_string()),
-                ("Таймер сна", sleep_val),
-                ("Только аудио", audio_only_val),
+            let sb_val = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }.to_string();
+            let rows: [(IconKind, &str, String); 9] = [
+                (IconKind::Settings, "Качество", qual_val),
+                (IconKind::Subtitles, "Субтитры", cap_val),
+                (IconKind::Music, "Качество звука", aq_val.to_string()),
+                (IconKind::Playlist, "Звуковая дорожка", audio_track_val.to_string()),
+                (IconKind::Play, "Скорость воспроизведения", speed_val),
+                (IconKind::Next, "Повтор", loop_val.to_string()),
+                (IconKind::Pause, "Таймер сна", sleep_val),
+                (IconKind::Music, "Только аудио", audio_only_val),
+                (IconKind::Shield, "SponsorBlock", sb_val),
             ];
-            for (i, (title, val)) in rows.iter().enumerate() {
+            for (i, (icon, title, val)) in rows.iter().enumerate() {
                 let x = px + 28.0;
                 let y = start_y + i as f32 * row_h;
                 let w = pw - 56.0;
                 let focused = pd.selected_idx == i;
                 let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
                 let fg_title = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-                let fg_val = if focused { [0x0F, 0x0F, 0x0F, 0xFF] } else { [0xAA, 0xAA, 0xAA, 0xFF] };
+                let fg_val = if focused { [0x22, 0x22, 0x22, 0xFF] } else { [0xAA, 0xAA, 0xAA, 0xFF] };
                 dl.rounded_rect(x, y, w, 58.0, 12.0, bg, None);
-                dl.text(x + 24.0, y + 17.0, 22.0, fg_title, true, *title);
+                dl.icon(*icon, x + 28.0, y + 29.0, 22.0, fg_title);
+                dl.text(x + 54.0, y + 17.0, 21.0, fg_title, true, *title);
                 let val_str = format!("{} ›", val);
-                let vw = measure_text(&val_str, 20.0, false);
-                dl.text(x + w - 24.0 - vw, y + 18.0, 20.0, fg_val, false, &val_str);
+                let vw = measure_text(&val_str, 19.0, false);
+                dl.text(x + w - 20.0 - vw, y + 18.0, 19.0, fg_val, false, &val_str);
             }
         }
         PlayerPanel::AudioQuality => {
@@ -369,17 +487,124 @@ pub fn draw_up_next_shelf(dl: &mut DrawList, items: &[VideoItem], selected_idx: 
     }
 }
 
-pub fn draw_autoplay_countdown(dl: &mut DrawList, next_video: &VideoItem, secs_left: u8) {
-    let bx = 1220.0;
-    let by = 680.0;
-    let bw = 620.0;
-    let bh = 250.0;
-    dl.rounded_rect(bx, by, bw, bh, 18.0, [0x14, 0x14, 0x14, 0xF2], Some((2.0, FOCUS_RING)));
-    dl.text(bx + 28.0, by + 22.0, 20.0, TEXT_SECONDARY, true, format!("Следующее видео через {} сек", secs_left));
-    dl.image(&next_video.video_id, bx + 28.0, by + 62.0, 210.0, 118.0, 10.0);
-    dl.text(bx + 256.0, by + 68.0, 22.0, TEXT_PRIMARY, true, truncate_str(&next_video.title, 26));
-    dl.text(bx + 256.0, by + 104.0, 19.0, TEXT_SECONDARY, false, truncate_str(&next_video.channel_name, 26));
-    dl.text(bx + 28.0, by + 200.0, 18.0, TEXT_PRIMARY, false, "OK — Включить сейчас   •   Назад — Отмена");
+pub fn draw_autoplay_countdown(
+    dl: &mut DrawList,
+    next_video: &VideoItem,
+    secs_left: u8,
+    focus_btn: usize,
+    progress: f32,
+) {
+    // Modern official YouTube for TV full-screen "Up Next" endscreen overlay
+    dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0x0F, 0x0F, 0x0F, 0xEE], None);
+
+    let left_x = 160.0;
+    let top_y = 210.0;
+
+    // Header + animated countdown bar
+    dl.text(left_x, top_y, 22.0, TEXT_SECONDARY, true, "ДАЛЕЕ");
+    dl.text(
+        left_x,
+        top_y + 34.0,
+        34.0,
+        TEXT_PRIMARY,
+        true,
+        format!("Следующее видео через {} сек", secs_left),
+    );
+    let bar_w = 520.0;
+    let bar_y = top_y + 88.0;
+    dl.rounded_rect(left_x, bar_y, bar_w, 6.0, 3.0, [0x33, 0x33, 0x33, 0xFF], None);
+    let fill_w = (bar_w * (1.0 - progress.clamp(0.0, 1.0))).max(8.0);
+    dl.rounded_rect(left_x, bar_y, fill_w, 6.0, 3.0, YT_RED, None);
+
+    // Large 16:9 thumbnail preview card (640x360)
+    let thumb_y = bar_y + 42.0;
+    let thumb_w = 640.0;
+    let thumb_h = 360.0;
+    dl.rounded_rect(
+        left_x - 3.0,
+        thumb_y - 3.0,
+        thumb_w + 6.0,
+        thumb_h + 6.0,
+        18.0,
+        [0x1E, 0x1E, 0x1E, 0xFF],
+        Some((2.0, [0x44, 0x44, 0x44, 0xFF])),
+    );
+    dl.image(&next_video.video_id, left_x, thumb_y, thumb_w, thumb_h, 16.0);
+    if let Some(ref dur) = next_video.duration_text {
+        if !dur.is_empty() {
+            let dw = measure_text(dur, 18.0, true) + 20.0;
+            dl.rounded_rect(
+                left_x + thumb_w - dw - 14.0,
+                thumb_y + thumb_h - 42.0,
+                dw,
+                30.0,
+                6.0,
+                BG_BADGE_DURATION,
+                None,
+            );
+            dl.text(
+                left_x + thumb_w - dw - 4.0,
+                thumb_y + thumb_h - 37.0,
+                18.0,
+                TEXT_PRIMARY,
+                true,
+                dur,
+            );
+        }
+    }
+
+    // Right column: title, channel, metadata, and two focusable YouTube TV pill buttons
+    let info_x = left_x + thumb_w + 64.0;
+    let title_lines = wrap_lines(&next_video.title, 36, 3);
+    let mut iy = thumb_y + 16.0;
+    for line in &title_lines {
+        dl.text(info_x, iy, 32.0, TEXT_PRIMARY, true, line);
+        iy += 42.0;
+    }
+    iy += 10.0;
+    dl.text(info_x, iy, 24.0, TEXT_SECONDARY, true, truncate_str(&next_video.channel_name, 42));
+    iy += 36.0;
+    let mut meta_parts: Vec<&str> = Vec::new();
+    if let Some(ref v) = next_video.views_text {
+        if !v.is_empty() { meta_parts.push(v.as_str()); }
+    }
+    if let Some(ref p) = next_video.published_text {
+        if !p.is_empty() { meta_parts.push(p.as_str()); }
+    }
+    if !meta_parts.is_empty() {
+        dl.text(info_x, iy, 20.0, TEXT_MUTED, false, meta_parts.join("  •  "));
+    }
+
+    // Focusable pill buttons: 0 = Воспроизвести сейчас, 1 = Отмена
+    let btn_y = thumb_y + thumb_h - 68.0;
+    let btn0_w = 340.0;
+    let btn1_w = 210.0;
+    let btn_h = 64.0;
+
+    let f0 = focus_btn == 0;
+    let f1 = focus_btn == 1;
+    let b0_bg = if f0 { BG_CHIP_ACTIVE } else { [0x27, 0x27, 0x27, 0xFF] };
+    let b0_fg = if f0 { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+    let b1_bg = if f1 { BG_CHIP_ACTIVE } else { [0x27, 0x27, 0x27, 0xFF] };
+    let b1_fg = if f1 { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+
+    dl.rounded_rect(info_x, btn_y, btn0_w, btn_h, 32.0, b0_bg, None);
+    dl.icon(IconKind::Play, info_x + 38.0, btn_y + 32.0, 22.0, b0_fg);
+    dl.text(info_x + 62.0, btn_y + 20.0, 22.0, b0_fg, true, "Воспроизвести сейчас");
+
+    let b1_x = info_x + btn0_w + 22.0;
+    dl.rounded_rect(b1_x, btn_y, btn1_w, btn_h, 32.0, b1_bg, None);
+    dl.text(b1_x + 64.0, btn_y + 20.0, 22.0, b1_fg, true, "Отмена");
+
+    // Subtle bottom navigation hint
+    dl.text(
+        left_x,
+        LOGICAL_HEIGHT - 84.0,
+        20.0,
+        TEXT_MUTED,
+        false,
+        "◄ ► выбор кнопки   •   OK подтвердить   •   Назад отменить автопереход",
+    );
 }
 
 pub fn draw_channel_screen(

@@ -79,6 +79,13 @@ fn main() {
     }));
     let args: Vec<String> = std::env::args().collect();
     let data_dir = AppConfig::persistent_dir();
+    let _ = rusttube_core::logger::init(&data_dir);
+    rusttube_core::rt_info!(
+        "app",
+        "RustTube v{} starting (data_dir={})",
+        option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.9.0"),
+        data_dir.display()
+    );
     let cfg_path = data_dir.join("rusttube_config.json");
     let mut cfg = AppConfig::load_or_default(&cfg_path);
     if args.iter().any(|a| a == "--self-test") {
@@ -226,6 +233,9 @@ fn main() {
     let mut show_up_next = false;
     let mut up_next_idx: usize = 0;
     let mut autoplay_started: Option<Instant> = None;
+    let mut autoplay_next_item: Option<VideoItem> = None;
+    let mut autoplay_dismissed_for_vid: Option<String> = None;
+    let mut autoplay_focus_btn: usize = 0;
 
     let mut active_channel: Option<ChannelPage> = None;
     let mut channel_tab: usize = 0;
@@ -260,6 +270,7 @@ fn main() {
     let mut last_watchtime_sent = Instant::now();
     let mut is_disliked = false;
     let mut stream_403_retries: u8 = 0;
+    let mut failed_403_profiles: Vec<String> = Vec::new();
     let mut stream_403_resume_secs: Option<f64> = None;
     let mut stream_403_refresh_inflight = false;
     let mut stream_playing_since: Option<Instant> = None;
@@ -1327,24 +1338,65 @@ fn main() {
                 }
 
                 if autoplay_started.is_some() {
-                    if key == RemoteKey::Back {
-                        autoplay_started = None;
-                        continue;
-                    } else if key == RemoteKey::Select {
-                        autoplay_started = None;
-                        if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
-                            save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
-                            start_video_watch(
-                                &next_item, true, &mut nav, &mut active_video_id,
-                                &mut active_video_item, &mut active_watch, &mut player,
-                                &mut subtitles_data, &mut comments, &mut live_chat,
-                                &mut live_chat_token, &innertube, &msg_tx,
-                                #[cfg(feature = "sponsorblock")] &sb_client,
-                                #[cfg(feature = "sponsorblock")] &mut sb_segments,
-                                #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
-                            );
+                    match key {
+                        RemoteKey::Left => {
+                            autoplay_focus_btn = 0;
+                            continue;
                         }
-                        continue;
+                        RemoteKey::Right => {
+                            autoplay_focus_btn = 1;
+                            continue;
+                        }
+                        RemoteKey::Back => {
+                            rusttube_core::rt_info!("autoplay", "cancelled by Back for video_id={}", active_video_id);
+                            autoplay_started = None;
+                            autoplay_next_item = None;
+                            autoplay_dismissed_for_vid = Some(active_video_id.clone());
+                            autoplay_focus_btn = 0;
+                            let _ = player.pause();
+                            osd_force_hidden = false;
+                            last_osd_activity = Instant::now();
+                            sb_toast = Some(("Автопереход отменён".into(), Instant::now()));
+                            continue;
+                        }
+                        RemoteKey::Select => {
+                            if autoplay_focus_btn == 1 {
+                                rusttube_core::rt_info!("autoplay", "cancelled by button for video_id={}", active_video_id);
+                                autoplay_started = None;
+                                autoplay_next_item = None;
+                                autoplay_dismissed_for_vid = Some(active_video_id.clone());
+                                autoplay_focus_btn = 0;
+                                let _ = player.pause();
+                                osd_force_hidden = false;
+                                last_osd_activity = Instant::now();
+                                sb_toast = Some(("Автопереход отменён".into(), Instant::now()));
+                            } else {
+                                autoplay_started = None;
+                                autoplay_dismissed_for_vid = None;
+                                autoplay_focus_btn = 0;
+                                if let Some(next_item) = autoplay_next_item.take() {
+                                    rusttube_core::rt_info!("autoplay", "play now video_id={}", next_item.video_id);
+                                    if let Some(pos) = watch_queue.iter().position(|v| v.video_id == next_item.video_id) {
+                                        watch_queue_idx = pos;
+                                    }
+                                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                    start_video_watch(
+                                        &next_item, true, &mut nav, &mut active_video_id,
+                                        &mut active_video_item, &mut active_watch, &mut player,
+                                        &mut subtitles_data, &mut comments, &mut live_chat,
+                                        &mut live_chat_token, &innertube, &msg_tx,
+                                        #[cfg(feature = "sponsorblock")] &sb_client,
+                                        #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                        #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        RemoteKey::Up | RemoteKey::Down => {
+                            continue;
+                        }
+                        _ => {}
                     }
                 }
 
@@ -1352,7 +1404,7 @@ fn main() {
                     let max_rows = panel_row_count(active_panel, active_watch.as_ref(), comments.len());
                     match key {
                         RemoteKey::Back => {
-                            if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Captions | PlayerPanel::AudioQuality | PlayerPanel::AudioTrack | PlayerPanel::Speed | PlayerPanel::Loop) {
+                            if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Captions | PlayerPanel::AudioQuality | PlayerPanel::AudioTrack | PlayerPanel::Speed | PlayerPanel::Loop | PlayerPanel::SleepTimer | PlayerPanel::SponsorBlock) {
                                 active_panel = PlayerPanel::Settings;
                                 panel_idx = 0;
                             } else {
@@ -1413,6 +1465,10 @@ fn main() {
                                             }
                                             sb_toast = Some(("Видео включено".into(), Instant::now()));
                                         }
+                                    }
+                                    8 => {
+                                        active_panel = PlayerPanel::SponsorBlock;
+                                        panel_idx = 0;
                                     }
                                     _ => {}
                                 }
@@ -1898,6 +1954,30 @@ fn main() {
                             let _ = cfg.save(&cfg_path);
                             continue;
                         }
+                        if nav.settings_tab == 2 {
+                            if index == 0 {
+                                cfg.sponsorblock.enabled = !cfg.sponsorblock.enabled;
+                                let st = if cfg.sponsorblock.enabled { "Включён" } else { "Выключен" };
+                                rusttube_core::rt_info!("sponsorblock", "settings enabled={}", cfg.sponsorblock.enabled);
+                                sb_toast = Some((format!("SponsorBlock: {}", st), Instant::now()));
+                            } else if index == 1 {
+                                cfg.sponsorblock.show_seekbar_markers = !cfg.sponsorblock.show_seekbar_markers;
+                                let st = if cfg.sponsorblock.show_seekbar_markers { "Вкл" } else { "Выкл" };
+                                sb_toast = Some((format!("Маркеры SponsorBlock: {}", st), Instant::now()));
+                            } else if index == 2 {
+                                cfg.sponsorblock.show_skip_toast = !cfg.sponsorblock.show_skip_toast;
+                                let st = if cfg.sponsorblock.show_skip_toast { "Вкл" } else { "Выкл" };
+                                sb_toast = Some((format!("Уведомления SponsorBlock: {}", st), Instant::now()));
+                            } else if let Some(&(cat, label, _)) = SB_CATS.get(index - 3) {
+                                let cur = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(rusttube_core::config::SponsorAction::Off);
+                                let next = cur.next();
+                                cfg.sponsorblock.categories.insert(cat.to_string(), next);
+                                rusttube_core::rt_info!("sponsorblock", "settings category {} -> {}", cat, next.as_str());
+                                sb_toast = Some((format!("{}: {}", label, next.label_ru()), Instant::now()));
+                            }
+                            let _ = cfg.save(&cfg_path);
+                            continue;
+                        }
                         match index {
                             0 => {
                                 nav.push_screen(ActiveScreen::AccountPicker);
@@ -2217,21 +2297,54 @@ last_osd_activity = Instant::now();
                     } else if loop_mode == LoopMode::SingleVideo {
                         let _ = player.seek_absolute(0.0);
                         let _ = player.play();
-                    } else if cfg.autoplay_next && !watch_queue.is_empty() {
-                        let started = autoplay_started.get_or_insert_with(Instant::now);
-                        if started.elapsed() >= Duration::from_secs(5) {
-                            autoplay_started = None;
-                            if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
-                                save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
-                                start_video_watch(
-                                    &next_item, true, &mut nav, &mut active_video_id,
-                                    &mut active_video_item, &mut active_watch, &mut player,
-                                    &mut subtitles_data, &mut comments, &mut live_chat,
-                                    &mut live_chat_token, &innertube, &msg_tx,
-                                    #[cfg(feature = "sponsorblock")] &sb_client,
-                                    #[cfg(feature = "sponsorblock")] &mut sb_segments,
-                                    #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
-                                );
+                    } else if cfg.autoplay_next && autoplay_dismissed_for_vid.as_deref() != Some(active_video_id.as_str()) {
+                        if autoplay_started.is_none() {
+                            // Resolve single canonical next video (displayed in UI AND played on OK/timer)
+                            let candidate: Option<VideoItem> = {
+                                let q_next = if watch_queue_idx + 1 < watch_queue.len() {
+                                    watch_queue.get(watch_queue_idx + 1).cloned()
+                                } else if loop_mode == LoopMode::Playlist && !watch_queue.is_empty() {
+                                    watch_queue.first().cloned()
+                                } else {
+                                    None
+                                };
+                                q_next
+                                    .filter(|v| v.video_id != active_video_id)
+                                    .or_else(|| {
+                                        active_watch
+                                            .as_ref()
+                                            .and_then(|w| w.related_videos.iter().find(|v| v.video_id != active_video_id).cloned())
+                                    })
+                            };
+                            if let Some(next_v) = candidate {
+                                rusttube_core::rt_info!("autoplay", "countdown started for next video_id={} title={}", next_v.video_id, next_v.title);
+                                thumb_loader.enqueue_video_items(std::slice::from_ref(&next_v), &mut queued_thumbs);
+                                autoplay_next_item = Some(next_v);
+                                autoplay_focus_btn = 0;
+                                autoplay_started = Some(Instant::now());
+                            }
+                        }
+                        if let Some(started) = autoplay_started {
+                            if started.elapsed() >= Duration::from_secs(5) {
+                                autoplay_started = None;
+                                autoplay_dismissed_for_vid = None;
+                                autoplay_focus_btn = 0;
+                                if let Some(next_item) = autoplay_next_item.take() {
+                                    rusttube_core::rt_info!("autoplay", "timer expired — playing video_id={}", next_item.video_id);
+                                    if let Some(pos) = watch_queue.iter().position(|v| v.video_id == next_item.video_id) {
+                                        watch_queue_idx = pos;
+                                    }
+                                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                    start_video_watch(
+                                        &next_item, true, &mut nav, &mut active_video_id,
+                                        &mut active_video_item, &mut active_watch, &mut player,
+                                        &mut subtitles_data, &mut comments, &mut live_chat,
+                                        &mut live_chat_token, &innertube, &msg_tx,
+                                        #[cfg(feature = "sponsorblock")] &sb_client,
+                                        #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                        #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                    );
+                                }
                             }
                         }
                     }
@@ -2239,19 +2352,25 @@ last_osd_activity = Instant::now();
             }
         }
 
-        // Track active video changes & automatic seamless HTTP 403/410 stream refresh
+        // Track active video changes & SmartTube-style HTTP 403/410 client rotation
         if active_video_id != last_tracked_vid {
             last_tracked_vid = active_video_id.clone();
             stream_403_retries = 0;
+            failed_403_profiles.clear();
             stream_403_resume_secs = None;
             stream_403_refresh_inflight = false;
             stream_playing_since = None;
+            autoplay_started = None;
+            autoplay_next_item = None;
+            autoplay_dismissed_for_vid = None;
+            autoplay_focus_btn = 0;
         }
         let on_video_screen = matches!(nav.screen, ActiveScreen::Watch | ActiveScreen::ShortsPlayer);
         if on_video_screen && pstate == PlaybackState::Playing {
             let since = stream_playing_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(15) {
                 stream_403_retries = 0;
+                failed_403_profiles.clear();
             }
         } else {
             stream_playing_since = None;
@@ -2260,21 +2379,40 @@ last_osd_activity = Instant::now();
             && pstate == PlaybackState::Error
             && !stream_403_refresh_inflight
             && !active_video_id.is_empty()
-            && stream_403_retries < 2
+            && stream_403_retries < 5
         {
             if let Some(err_str) = player.last_error() {
                 if err_str.contains("403") || err_str.contains("410") {
+                    if let Some(prof) = active_watch.as_ref().map(|w| w.stream_profile.clone()) {
+                        if !prof.is_empty() && !failed_403_profiles.contains(&prof) {
+                            failed_403_profiles.push(prof);
+                        }
+                    }
                     stream_403_retries += 1;
                     stream_403_refresh_inflight = true;
                     stream_403_resume_secs = Some(pos_secs);
                     let _ = player.stop();
+                    let next_prof = innertube.switch_next_playback_profile();
                     innertube.clear_visitor_data();
-                    sb_toast = Some(("Обновление ссылки YouTube...".into(), Instant::now()));
+                    rusttube_core::rt_warn!(
+                        "playback",
+                        "HTTP 403/410 retry #{} for video_id={} (excluded={:?}, rotating -> {})",
+                        stream_403_retries,
+                        active_video_id,
+                        failed_403_profiles,
+                        next_prof.profile_key()
+                    );
+                    sb_toast = Some((
+                        format!("Переключение клиента YouTube ({})...", next_prof.profile_key()),
+                        Instant::now(),
+                    ));
                     let vid = active_video_id.clone();
+                    let excl = failed_403_profiles.clone();
                     let it = innertube.clone();
                     let tx = msg_tx.clone();
                     std::thread::spawn(move || {
-                        let res = it.fetch_playback(&vid).map_err(|e| e.to_string());
+                        let excl_refs: Vec<&str> = excl.iter().map(|s| s.as_str()).collect();
+                        let res = it.fetch_playback_excluding(&vid, &excl_refs).map_err(|e| e.to_string());
                         let _ = tx.send(AsyncMsg::PlaybackReady(vid, res));
                     });
                     needs_redraw = true;
@@ -2496,7 +2634,7 @@ last_osd_activity = Instant::now();
             status_message: status_msg.as_deref(),
             active_subtitle_lines: &active_sub_lines,
             #[cfg(feature = "sponsorblock")]
-            sponsor_segments: &sb_segments,
+            sponsor_segments: if cfg.sponsorblock.enabled && cfg.sponsorblock.show_seekbar_markers { &sb_segments } else { &[] },
             #[cfg(not(feature = "sponsorblock"))]
             sponsor_segments: &[],
             sponsor_toast: sb_toast.as_ref().map(|(s, _)| s.as_str()),
@@ -2505,6 +2643,9 @@ last_osd_activity = Instant::now();
         });
 
         let autoplay_cd = autoplay_started.map(|t| 5u8.saturating_sub(t.elapsed().as_secs() as u8));
+        let autoplay_prog = autoplay_started
+            .map(|t| (t.elapsed().as_secs_f32() / 5.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
         let is_liked = store.is_liked(&active_video_id);
         let is_wl = store.is_watch_later(&active_video_id);
         let is_sub = active_watch
@@ -2547,6 +2688,10 @@ last_osd_activity = Instant::now();
             sleep_timer_idx: SleepTimerPreset::ALL.iter().position(|&p| p == sleep_timer_preset).unwrap_or(0),
             audio_only,
             ryd_dislikes_text: ryd_dislikes_text.as_deref(),
+            autoplay_next_video: autoplay_next_item.as_ref(),
+            autoplay_focus_btn,
+            autoplay_progress: autoplay_prog,
+            abr_kbps: player.abr_metrics().1,
         };
 
         let extra = FrameExtra {

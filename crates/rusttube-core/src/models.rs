@@ -220,6 +220,7 @@ pub struct PlaybackInfo {
     pub mix_playlist_id: Option<String>,
     pub comments_continuation: Option<String>,
     pub stream_user_agent: String,
+    pub stream_profile: String,
     pub playback_url: Option<String>,
     pub watchtime_url: Option<String>,
     pub tracking_cpn: String,

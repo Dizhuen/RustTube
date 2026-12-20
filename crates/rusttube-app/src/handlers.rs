@@ -84,9 +84,9 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(10).max(1)).unwrap_or(1),
         PlayerPanel::Chapters => info.map(|i| i.chapters.len().max(1)).unwrap_or(1),
         PlayerPanel::Comments => comments_len.min(12).max(1),
-        PlayerPanel::SponsorBlock => SB_CATS.len(),
-        PlayerPanel::Description => 12,
-        PlayerPanel::Settings => 8,
+        PlayerPanel::SponsorBlock => 3 + SB_CATS.len(),
+        PlayerPanel::Description => 60,
+        PlayerPanel::Settings => 9,
         PlayerPanel::SleepTimer => rusttube_core::models::SleepTimerPreset::ALL.len(),
         PlayerPanel::AudioQuality => 3,
         PlayerPanel::Loop => 2,
@@ -180,10 +180,27 @@ pub(crate) fn apply_panel_selection(
             }
         }
         PlayerPanel::SponsorBlock => {
-            if let Some(&(cat, label)) = SB_CATS.get(idx) {
+            if idx == 0 {
+                cfg.sponsorblock.enabled = !cfg.sponsorblock.enabled;
+                let st = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" };
+                rusttube_core::rt_info!("sponsorblock", "toggle enabled={}", cfg.sponsorblock.enabled);
+                *toast = Some((format!("SponsorBlock: {}", st), Instant::now()));
+                let _ = cfg.save(cfg_path);
+            } else if idx == 1 {
+                cfg.sponsorblock.show_seekbar_markers = !cfg.sponsorblock.show_seekbar_markers;
+                let st = if cfg.sponsorblock.show_seekbar_markers { "Вкл" } else { "Выкл" };
+                *toast = Some((format!("Маркеры SponsorBlock: {}", st), Instant::now()));
+                let _ = cfg.save(cfg_path);
+            } else if idx == 2 {
+                cfg.sponsorblock.show_skip_toast = !cfg.sponsorblock.show_skip_toast;
+                let st = if cfg.sponsorblock.show_skip_toast { "Вкл" } else { "Выкл" };
+                *toast = Some((format!("Уведомления SponsorBlock: {}", st), Instant::now()));
+                let _ = cfg.save(cfg_path);
+            } else if let Some(&(cat, label, _)) = SB_CATS.get(idx - 3) {
                 let cur = cfg.sponsorblock.categories.get(cat).copied().unwrap_or(SponsorAction::Off);
                 let next = cur.next();
                 cfg.sponsorblock.categories.insert(cat.to_string(), next);
+                rusttube_core::rt_info!("sponsorblock", "category {} -> {}", cat, next.as_str());
                 *toast = Some((format!("SponsorBlock: {} — {}", label, next.label_ru()), Instant::now()));
                 let _ = cfg.save(cfg_path);
             }
@@ -273,6 +290,7 @@ pub(crate) fn start_video_watch(
     #[cfg(feature = "sponsorblock")] sb_cfg: &rusttube_core::config::SponsorBlockConfig,
 ) {
     let _ = player.stop();
+    rusttube_core::rt_info!("watch", "start_video_watch video_id={} title={}", item.video_id, item.title);
     *active_video_id = item.video_id.clone();
     *active_video_item = Some(item.clone());
     *subtitles_data = None;
@@ -300,6 +318,7 @@ pub(crate) fn start_video_watch(
         mix_playlist_id: item.playlist_id.clone(),
         comments_continuation: None,
         stream_user_agent: String::new(),
+        stream_profile: String::new(),
         playback_url: None,
         watchtime_url: None,
         tracking_cpn: String::new(), storyboard: None,

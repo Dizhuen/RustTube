@@ -273,6 +273,12 @@ where
 
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
         send_http_response(stream, "200 OK", web_remote_html());
+    } else if method == "GET" && (path == "/logs" || path.starts_with("/logs?")) {
+        let html = logs_viewer_html();
+        send_http_response(stream, "200 OK", &html);
+    } else if method == "GET" && path == "/logs/download" {
+        let text = rusttube_core::logger::recent_logs();
+        send_plain_download(stream, &text);
     } else if method == "POST" && path == "/remote/search" {
         let q = parse_form_field(&body, "query");
         if !q.trim().is_empty() {
@@ -334,6 +340,35 @@ fn send_redirect_home(stream: &mut TcpStream) {
     let resp = "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn send_plain_download(stream: &mut TcpStream, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: attachment; filename=\"rusttube.log\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn logs_viewer_html() -> String {
+    let raw = rusttube_core::logger::recent_logs();
+    let count = raw.lines().count();
+    let path_str = rusttube_core::logger::current_log_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(in-memory)".into());
+    let body = html_escape(&raw);
+    format!(
+        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustTube — Журнал событий</title><style>body{{background:#0f0f0f;color:#f1f1f1;font-family:monospace;margin:0;padding:16px}}.bar{{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-family:sans-serif}}a.btn{{background:#272727;color:#f1f1f1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700}}a.btn.red{{background:#ff0000}}pre{{background:#161616;border:1px solid #2b2b2b;border-radius:10px;padding:12px;overflow:auto;max-height:80vh;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><a class="btn" href="/">← Пульт</a><a class="btn red" href="/logs">Обновить ({})</a><a class="btn" href="/logs/download">Скачать .log</a><span style="color:#aaa;font-size:12px">{}</span></div><pre>{}</pre><div class="card"><h1>Диагностика</h1><a href="/logs" style="display:block;text-align:center;background:#272727;color:#f1f1f1;text-decoration:none;padding:11px;border-radius:10px;font-weight:700">Открыть журнал событий (/logs)</a></div></body></html>"#,
+        count,
+        html_escape(&path_str),
+        body
+    )
 }
 
 fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {

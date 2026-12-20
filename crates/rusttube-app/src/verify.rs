@@ -202,6 +202,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     nav_w.push_screen(ActiveScreen::Watch);
     let info = PlaybackInfo {
         stream_user_agent: String::new(),
+        stream_profile: "ANDROID_VR".into(),
         video_id: "vid1".into(),
         title: "Как устроен космос: путешествие к краю Вселенной в 4K".into(),
         channel_name: "Космос Просто".into(),
@@ -284,7 +285,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         active_quality_height: 1080,
         active_audio_idx: 0,
         subtitles_enabled: true,
-        audio_quality_idx: 0, sleep_timer_label: None, sleep_timer_idx: 0, audio_only: false, ryd_dislikes_text: None,
+        audio_quality_idx: 0, sleep_timer_label: None, sleep_timer_idx: 0, audio_only: false, ryd_dislikes_text: None, autoplay_next_video: None, autoplay_focus_btn: 0, autoplay_progress: 0.0, abr_kbps: 12500,
         comments: &[],
         live_chat: &[],
         show_up_next: false,

@@ -398,6 +398,7 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         mix_playlist_id: Some(format!("RD{}", video_id)),
         comments_continuation: None,
         stream_user_agent: String::new(),
+        stream_profile: String::new(),
         playback_url,
         watchtime_url,
         tracking_cpn: String::new(),

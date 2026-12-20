@@ -248,6 +248,12 @@ impl AppConfig {
                 if let Some(b) = v.get("sponsorblock_enabled").and_then(JsonValue::as_bool) {
                     cfg.sponsorblock.enabled = b;
                 }
+                if let Some(b) = v.get("sponsorblock_show_seekbar_markers").and_then(JsonValue::as_bool) {
+                    cfg.sponsorblock.show_seekbar_markers = b;
+                }
+                if let Some(b) = v.get("sponsorblock_show_skip_toast").and_then(JsonValue::as_bool) {
+                    cfg.sponsorblock.show_skip_toast = b;
+                }
                 if let Some(cats) = v.get("sponsorblock_categories").and_then(JsonValue::as_object) {
                     for (k, val) in cats {
                         if let Some(s) = val.as_str() {
@@ -337,6 +343,8 @@ impl AppConfig {
             ("autoplay_next", JsonValue::Bool(self.autoplay_next)),
             ("texture_cache_mb", JsonValue::Number(self.texture_cache_mb as f64)),
             ("sponsorblock_enabled", JsonValue::Bool(self.sponsorblock.enabled)),
+            ("sponsorblock_show_seekbar_markers", JsonValue::Bool(self.sponsorblock.show_seekbar_markers)),
+            ("sponsorblock_show_skip_toast", JsonValue::Bool(self.sponsorblock.show_skip_toast)),
             ("sponsorblock_categories", cats_json),
             ("subtitles_enabled", JsonValue::Bool(self.subtitles.enabled_by_default)),
             ("subtitles_lang", JsonValue::String(self.subtitles.preferred_language.clone())),

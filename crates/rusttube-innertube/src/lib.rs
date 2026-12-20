@@ -58,56 +58,130 @@ pub mod ad_filter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientProfile { TvHtml5, Web, Android, VisionOs, AndroidVr, Ios, TvEmbedded }
+pub enum ClientProfile {
+    TvHtml5,
+    TvSamsung,
+    TvDowngraded,
+    Web,
+    Android,
+    VisionOs,
+    AndroidVr,
+    Ios,
+    TvEmbedded,
+    WebEmbedded,
+}
+
+/// Ordered playback client rotation aligned with original SmartTube (MediaServiceCore):
+/// AndroidVr (1.65.10, pinned <= 1.65 to avoid SABR-only) first (no PO token or JS cipher),
+/// followed by TvSamsung / TvDowngraded (direct DASH URLs with supportXhr=false),
+/// VisionOs, iOS, WebEmbedded, TvEmbedded, TvHtml5, and Android.
+pub const PLAYBACK_PROFILES: [ClientProfile; 9] = [
+    ClientProfile::AndroidVr,
+    ClientProfile::TvSamsung,
+    ClientProfile::TvDowngraded,
+    ClientProfile::VisionOs,
+    ClientProfile::Ios,
+    ClientProfile::WebEmbedded,
+    ClientProfile::TvEmbedded,
+    ClientProfile::TvHtml5,
+    ClientProfile::Android,
+];
 
 impl ClientProfile {
-    pub fn client_name(self) -> &'static str {
+    pub fn profile_key(self) -> &'static str {
         match self {
             ClientProfile::TvHtml5 => "TVHTML5",
+            ClientProfile::TvSamsung => "TV_SAMSUNG",
+            ClientProfile::TvDowngraded => "TV_DOWNGRADED",
             ClientProfile::Web => "WEB",
             ClientProfile::Android => "ANDROID",
             ClientProfile::VisionOs => "VISIONOS",
             ClientProfile::AndroidVr => "ANDROID_VR",
             ClientProfile::Ios => "IOS",
+            ClientProfile::TvEmbedded => "TV_EMBEDDED",
+            ClientProfile::WebEmbedded => "WEB_EMBEDDED",
+        }
+    }
+    pub fn client_name(self) -> &'static str {
+        match self {
+            ClientProfile::TvHtml5 | ClientProfile::TvSamsung | ClientProfile::TvDowngraded => "TVHTML5",
+            ClientProfile::Web => "WEB",
+            ClientProfile::Android => "ANDROID",
+            ClientProfile::VisionOs => "VISIONOS",
+            ClientProfile::AndroidVr => "ANDROID_VR",
+            ClientProfile::Ios => "iOS",
             ClientProfile::TvEmbedded => "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            ClientProfile::WebEmbedded => "WEB_EMBEDDED_PLAYER",
         }
     }
     pub fn client_version(self) -> &'static str {
         match self {
-            ClientProfile::TvHtml5 => "7.20260707.07.00",
-            ClientProfile::Web => "2.20260708.00.00",
+            ClientProfile::TvHtml5 => "7.20260901.15.00",
+            ClientProfile::TvSamsung => "5.20260707",
+            ClientProfile::TvDowngraded => "5.20260901",
+            ClientProfile::Web => "2.20260907.06.00",
             ClientProfile::Android => "21.26.364",
             ClientProfile::VisionOs => "1.02",
-            ClientProfile::AndroidVr => "1.61.48",
-            ClientProfile::Ios => "20.10.4",
+            // SmartTube Constants.kt: version > 1.65 may return SABR-only streams
+            ClientProfile::AndroidVr => "1.65.10",
+            ClientProfile::Ios => "21.26.4",
             ClientProfile::TvEmbedded => "2.0",
+            ClientProfile::WebEmbedded => "2.20260908.01.00",
         }
     }
     pub fn client_name_id(self) -> &'static str {
         match self {
-            ClientProfile::TvHtml5 => "7",
+            ClientProfile::TvHtml5 | ClientProfile::TvSamsung | ClientProfile::TvDowngraded => "7",
             ClientProfile::Web => "1",
             ClientProfile::Android => "3",
             ClientProfile::VisionOs => "101",
             ClientProfile::AndroidVr => "28",
             ClientProfile::Ios => "5",
             ClientProfile::TvEmbedded => "85",
+            ClientProfile::WebEmbedded => "56",
         }
+    }
+    pub fn is_tv_client(self) -> bool {
+        matches!(
+            self,
+            ClientProfile::TvHtml5
+                | ClientProfile::TvSamsung
+                | ClientProfile::TvDowngraded
+                | ClientProfile::TvEmbedded
+        )
+    }
+    pub fn is_embedded(self) -> bool {
+        matches!(self, ClientProfile::TvEmbedded | ClientProfile::WebEmbedded)
+    }
+    pub fn supports_auth(self) -> bool {
+        matches!(
+            self,
+            ClientProfile::TvHtml5
+                | ClientProfile::TvSamsung
+                | ClientProfile::TvDowngraded
+                | ClientProfile::TvEmbedded
+        )
     }
     pub fn user_agent(self) -> &'static str {
         match self {
             ClientProfile::TvHtml5 | ClientProfile::TvEmbedded =>
                 "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
+            ClientProfile::TvSamsung =>
+                "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+            ClientProfile::TvDowngraded =>
+                "Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1",
             ClientProfile::Web =>
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ClientProfile::WebEmbedded =>
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15,gzip(gfe)",
             ClientProfile::Android =>
                 "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
             ClientProfile::VisionOs =>
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
             ClientProfile::AndroidVr =>
-                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             ClientProfile::Ios =>
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
+                "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         }
     }
 }
@@ -119,6 +193,7 @@ pub struct InnerTubeClient {
     visitor_data: RwLock<Option<String>>,
     access_token: RwLock<Option<String>>,
     refresh_token: RwLock<Option<String>>,
+    active_profile_idx: RwLock<usize>,
 }
 
 impl InnerTubeClient {
@@ -130,6 +205,7 @@ impl InnerTubeClient {
             visitor_data: RwLock::new(None),
             access_token: RwLock::new(None),
             refresh_token: RwLock::new(None),
+            active_profile_idx: RwLock::new(0),
         }
     }
 
@@ -161,6 +237,29 @@ impl InnerTubeClient {
             *g = None;
         }
         self.http.reset_connections();
+    }
+
+    pub fn active_playback_profile_idx(&self) -> usize {
+        self.active_profile_idx.read().map(|g| *g % PLAYBACK_PROFILES.len()).unwrap_or(0)
+    }
+
+    pub fn set_active_playback_profile_idx(&self, idx: usize) {
+        if let Ok(mut g) = self.active_profile_idx.write() {
+            *g = idx % PLAYBACK_PROFILES.len();
+        }
+    }
+
+    /// Rotates sticky playback client to the next profile (SmartTube FormatInfoWrapper::switchNextClient).
+    pub fn switch_next_playback_profile(&self) -> ClientProfile {
+        let next = if let Ok(mut g) = self.active_profile_idx.write() {
+            *g = (*g + 1) % PLAYBACK_PROFILES.len();
+            *g
+        } else {
+            0
+        };
+        let prof = PLAYBACK_PROFILES[next];
+        rusttube_core::rt_info!("innertube", "switch_next_playback_profile -> {}", prof.profile_key());
+        prof
     }
 
     pub fn is_signed_in(&self) -> bool {
@@ -198,32 +297,50 @@ impl InnerTubeClient {
             ("hl", JsonValue::String(hl)),
             ("gl", JsonValue::String(gl)),
         ];
+        client_fields.push((
+            "clientScreen",
+            JsonValue::String(if profile.is_embedded() { "EMBED" } else { "WATCH" }.into()),
+        ));
         match profile {
-            ClientProfile::TvHtml5 | ClientProfile::TvEmbedded => {
+            ClientProfile::TvHtml5 | ClientProfile::TvDowngraded | ClientProfile::TvEmbedded => {
                 client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
                 client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
             }
-            ClientProfile::Web => {
-                // Exact Leantube `.Web`: minimal client context without `platform`
+            ClientProfile::TvSamsung => {
+                client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
+                client_fields.push(("deviceMake", JsonValue::String("Samsung".into())));
+                client_fields.push(("deviceModel", JsonValue::String("UKS9800".into())));
+                client_fields.push(("osName", JsonValue::String("Tizen".into())));
+                client_fields.push(("osVersion", JsonValue::String("2.4.0".into())));
+                client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
+            }
+            ClientProfile::Web | ClientProfile::WebEmbedded => {
+                // Minimal web client context
             }
             ClientProfile::Android => {
+                client_fields.push(("osName", JsonValue::String("Android".into())));
+                client_fields.push(("osVersion", JsonValue::String("11".into())));
                 client_fields.push(("androidSdkVersion", JsonValue::Number(30.0)));
             }
             ClientProfile::VisionOs => {
                 client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
+                client_fields.push(("deviceMake", JsonValue::String("Apple".into())));
+                client_fields.push(("deviceModel", JsonValue::String("RealityDevice17,1".into())));
+                client_fields.push(("osName", JsonValue::String("visionOS".into())));
+                client_fields.push(("osVersion", JsonValue::String("26.5.23O471".into())));
             }
             ClientProfile::AndroidVr => {
                 client_fields.push(("deviceMake", JsonValue::String("Oculus".into())));
                 client_fields.push(("deviceModel", JsonValue::String("Quest 3".into())));
                 client_fields.push(("osName", JsonValue::String("Android".into())));
-                client_fields.push(("osVersion", JsonValue::String("12L".into())));
+                client_fields.push(("osVersion", JsonValue::String("12".into())));
                 client_fields.push(("androidSdkVersion", JsonValue::Number(32.0)));
             }
             ClientProfile::Ios => {
                 client_fields.push(("deviceMake", JsonValue::String("Apple".into())));
                 client_fields.push(("deviceModel", JsonValue::String("iPhone16,2".into())));
                 client_fields.push(("osName", JsonValue::String("iPhone".into())));
-                client_fields.push(("osVersion", JsonValue::String("18.3.1.22D72".into())));
+                client_fields.push(("osVersion", JsonValue::String("18.3.2.22D82".into())));
             }
         }
         if let Ok(g) = self.visitor_data.read() {
@@ -233,7 +350,27 @@ impl InnerTubeClient {
                 }
             }
         }
-        let ctx = JsonValue::object(vec![("client", JsonValue::object(client_fields))]);
+        let mut ctx_fields = vec![
+            ("client", JsonValue::object(client_fields)),
+            (
+                "user",
+                JsonValue::object(vec![
+                    ("enableSafetyMode", JsonValue::Bool(false)),
+                    ("lockedSafetyMode", JsonValue::Bool(false)),
+                ]),
+            ),
+        ];
+        if profile.is_embedded() {
+            // SmartTube QueryBuilder.kt: thirdParty.embedUrl should be a non-YouTube URL
+            ctx_fields.push((
+                "thirdParty",
+                JsonValue::object(vec![(
+                    "embedUrl",
+                    JsonValue::String(concat!("https:", "/", "/www.reddit.com/").into()),
+                )]),
+            ));
+        }
+        let ctx = JsonValue::object(ctx_fields);
         extra.insert(0, ("context", ctx));
 
         let mut req = HttpRequest::post_json(url, JsonValue::object(extra).to_json_string())
@@ -249,7 +386,7 @@ impl InnerTubeClient {
                 .with_header("X-YouTube-Client-Name", profile.client_name_id())
                 .with_header("X-YouTube-Client-Version", profile.client_version());
         }
-        if profile == ClientProfile::TvHtml5 {
+        if profile.supports_auth() {
             if let Ok(g) = self.access_token.read() {
                 if let Some(tok) = g.as_ref() {
                     if !tok.is_empty() {
