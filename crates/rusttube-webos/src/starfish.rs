@@ -712,7 +712,7 @@ impl StarfishMediaBackend {
             http, app_id, desired_area,
             shared: Arc::new(SharedState::new(desired_area)),
             worker: None,
-            stream_ua: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip".to_string(),
+            stream_ua: "Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1".to_string(),
         }
     }
 
@@ -830,15 +830,27 @@ impl Drop for StarfishMediaBackend {
 
 struct EsPacket { data: Vec<u8>, pts_secs: f64 }
 
-fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64, ua: &str) -> Result<Vec<u8>> {
-    let req = HttpRequest::get(url)
-        .with_header("Range", format!("bytes={}-{}", start, end))
-        .with_header("User-Agent", ua)
-        .with_header("Accept", "*/*")
-        .with_header("Origin", concat!("https:", "/", "/www.youtube.com"))
-        .with_header("Referer", concat!("https:", "/", "/www.youtube.com/"))
+fn apply_stream_headers(req: HttpRequest, ua: &str) -> HttpRequest {
+    let req = req.with_header("User-Agent", ua).with_header("Accept", "*/*");
+    if ua.starts_with("com.google.ios.") || ua.starts_with("com.google.android.") {
+        return req;
+    }
+    let referer = if ua.contains("Cobalt") || ua.contains("Tizen") || ua.contains("SMART-TV") || ua.contains("Web0S") {
+        concat!("https:", "/", "/www.youtube.com/tv")
+    } else {
+        concat!("https:", "/", "/www.youtube.com/")
+    };
+    req.with_header("Origin", concat!("https:", "/", "/www.youtube.com"))
+        .with_header("Referer", referer)
         .with_header("DNT", "?1")
-        .with_timeout_ms(12000);
+}
+
+fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64, ua: &str) -> Result<Vec<u8>> {
+    let req = apply_stream_headers(
+        HttpRequest::get(url).with_header("Range", format!("bytes={}-{}", start, end)),
+        ua,
+    )
+    .with_timeout_ms(12000);
     let resp = http.execute(&req)?;
     if resp.status != 200 && resp.status != 206 {
         return Err(Error::HttpStatus { status: resp.status, body: String::new() });
@@ -1377,13 +1389,7 @@ fn run_hls_loop(
     ua: &str,
 ) {
     let master_resp = match http.execute(
-        &HttpRequest::get(hls_url)
-            .with_header("User-Agent", ua)
-            .with_header("Accept", "*/*")
-            .with_header("Origin", "https://www.youtube.com")
-            .with_header("Referer", "https://www.youtube.com/")
-            .with_header("DNT", "?1")
-            .with_timeout_ms(10000),
+        &apply_stream_headers(HttpRequest::get(hls_url), ua).with_timeout_ms(10000),
     ) {
         Ok(r) => r,
         Err(e) => { shared.set_error(format!("HLS manifest error: {}", e)); return; }
@@ -1419,13 +1425,7 @@ fn run_hls_loop(
         }
         shared.set_state(PlaybackState::Playing);
         match http.execute(
-            &HttpRequest::get(&media_url)
-                .with_header("User-Agent", ua)
-                .with_header("Accept", "*/*")
-                .with_header("Origin", "https://www.youtube.com")
-                .with_header("Referer", "https://www.youtube.com/")
-                .with_header("DNT", "?1")
-                .with_timeout_ms(8000),
+            &apply_stream_headers(HttpRequest::get(&media_url), ua).with_timeout_ms(8000),
         ) {
             Ok(resp) if resp.status == 403 || resp.status == 410 => {
                 http.reset_connections();
@@ -1451,13 +1451,7 @@ fn run_hls_loop(
                         if shared.stop_flag.load(Ordering::Relaxed) { return; }
                         shared.set_state(PlaybackState::Playing);
                         match http.execute(
-                            &HttpRequest::get(&seg.url)
-                                .with_header("User-Agent", ua)
-                                .with_header("Accept", "*/*")
-                                .with_header("Origin", "https://www.youtube.com")
-                                .with_header("Referer", "https://www.youtube.com/")
-                                .with_header("DNT", "?1")
-                                .with_timeout_ms(8000),
+                            &apply_stream_headers(HttpRequest::get(&seg.url), ua).with_timeout_ms(8000),
                         ) {
                             Ok(ts) if ts.status == 403 || ts.status == 410 => {
                                 http.reset_connections();

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 
 static CURL_GLOBAL_INIT_ONCE: Once = Once::new();
@@ -49,7 +50,13 @@ impl HttpRequest {
         }
     }
     pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
-        self.headers.push((k.into(), v.into()));
+        let key = k.into();
+        let val = v.into();
+        if let Some((_, existing)) = self.headers.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&key)) {
+            *existing = val;
+        } else {
+            self.headers.push((key, val));
+        }
         self
     }
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
@@ -137,6 +144,7 @@ pub struct CurlHttpClient {
     slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     slist_free_all: unsafe extern "C" fn(*mut c_void),
     pool: Mutex<Vec<PooledHandle>>,
+    pool_gen: AtomicU64,
     ca_bundle: Option<CString>,
 }
 
@@ -238,28 +246,30 @@ impl CurlHttpClient {
                 slist_append: load_sym!("curl_slist_append", unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
                 slist_free_all: load_sym!("curl_slist_free_all", unsafe extern "C" fn(*mut c_void)),
                 pool: Mutex::new(Vec::new()),
+                pool_gen: AtomicU64::new(0),
                 ca_bundle: find_ca_bundle(),
             })
         }
     }
 
-    fn acquire_handle(&self) -> Result<*mut c_void> {
+    fn acquire_handle(&self) -> Result<(*mut c_void, u64)> {
+        let gen = self.pool_gen.load(Ordering::Acquire);
         if let Ok(mut guard) = self.pool.lock() {
             if let Some(h) = guard.pop() {
                 if let Some(reset) = self.easy_reset {
                     unsafe { reset(h.0); }
                 }
-                return Ok(h.0);
+                return Ok((h.0, gen));
             }
         }
         let h = unsafe { (self.easy_init)() };
-        if h.is_null() { Err(Error::Network("curl_easy_init null".into())) } else { Ok(h) }
+        if h.is_null() { Err(Error::Network("curl_easy_init null".into())) } else { Ok((h, gen)) }
     }
 
-    fn release_handle(&self, h: *mut c_void) {
-        if self.easy_reset.is_some() {
+    fn release_handle(&self, h: *mut c_void, gen: u64) {
+        if self.easy_reset.is_some() && self.pool_gen.load(Ordering::Acquire) == gen {
             if let Ok(mut guard) = self.pool.lock() {
-                if guard.len() < 8 {
+                if self.pool_gen.load(Ordering::Acquire) == gen && guard.len() < 8 {
                     guard.push(PooledHandle(h));
                     return;
                 }
@@ -277,6 +287,7 @@ impl Drop for CurlHttpClient {
 
 impl HttpClient for CurlHttpClient {
     fn reset_connections(&self) {
+        let new_gen = self.pool_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let mut dropped = 0usize;
         if let Ok(mut guard) = self.pool.lock() {
             for h in guard.drain(..) {
@@ -284,7 +295,7 @@ impl HttpClient for CurlHttpClient {
                 dropped += 1;
             }
         }
-        crate::rt_info!("http", "reset_connections: flushed {} pooled curl handles", dropped);
+        crate::rt_info!("http", "reset_connections: flushed {} pooled curl handles (gen={})", dropped, new_gen);
     }
 
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
@@ -292,11 +303,13 @@ impl HttpClient for CurlHttpClient {
         let method_s = match req.method { HttpMethod::Get => "GET", HttpMethod::Post => "POST" };
         let url_log = sanitize_url_for_log(&req.url);
         unsafe {
-            let curl = self.acquire_handle()?;
+            let (curl, pool_gen) = self.acquire_handle()?;
             let c_url = match CString::new(req.url.as_str()) {
                 Ok(u) => u,
-                Err(_) => { self.release_handle(curl); return Err(Error::Network("NUL in URL".into())); }
+                Err(_) => { self.release_handle(curl, pool_gen); return Err(Error::Network("NUL in URL".into())); }
             };
+            let mut err_buf = [0u8; 256];
+            (self.easy_setopt_ptr)(curl, 10010, err_buf.as_mut_ptr() as *const c_void); // CURLOPT_ERRORBUFFER
             let has_custom_ua = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
             let c_ua = CString::new("Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Cobalt/24.lts.13").unwrap();
             (self.easy_setopt_ptr)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
@@ -326,10 +339,18 @@ impl HttpClient for CurlHttpClient {
             let connect_ms = req.timeout_ms.min(8_000) as c_long;
             (self.easy_setopt_long)(curl, 156, connect_ms);                       // CURLOPT_CONNECTTIMEOUT_MS
             let mut slist: *mut c_void = std::ptr::null_mut();
+            let mut has_expect = false;
             for (k, v) in &req.headers {
+                if k.eq_ignore_ascii_case("Expect") {
+                    has_expect = true;
+                }
                 if let Ok(line) = CString::new(format!("{}: {}", k, v)) {
                     slist = (self.slist_append)(slist, line.as_ptr());
                 }
+            }
+            if req.method == HttpMethod::Post && !has_expect {
+                let c_no_expect = CString::new("Expect:").unwrap();
+                slist = (self.slist_append)(slist, c_no_expect.as_ptr());
             }
             if !slist.is_null() { (self.easy_setopt_ptr)(curl, 10023, slist); }
             if req.method == HttpMethod::Post {
@@ -350,7 +371,7 @@ impl HttpClient for CurlHttpClient {
             if code == 0 {
                 let status_u16 = status as u16;
                 if should_recycle_handle_for_status(status_u16) {
-                    self.release_handle(curl);
+                    self.release_handle(curl, pool_gen);
                     crate::rt_debug!("http", "{} {} -> {} ({}B, {}ms)", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
                 } else {
                     (self.easy_cleanup)(curl);
@@ -359,8 +380,18 @@ impl HttpClient for CurlHttpClient {
                 Ok(HttpResponse { status: status_u16, body: response_body })
             } else {
                 (self.easy_cleanup)(curl);
-                crate::rt_error!("http", "{} {} -> libcurl err={} ({}ms)", method_s, url_log, code as c_ulong, elapsed_ms);
-                Err(Error::Network(format!("libcurl error {}", code as c_ulong)))
+                let detail = err_buf
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|n| String::from_utf8_lossy(&err_buf[..n]).into_owned())
+                    .unwrap_or_default();
+                if detail.is_empty() {
+                    crate::rt_error!("http", "{} {} -> libcurl err={} ({}ms)", method_s, url_log, code as c_ulong, elapsed_ms);
+                    Err(Error::Network(format!("libcurl error {}", code as c_ulong)))
+                } else {
+                    crate::rt_error!("http", "{} {} -> libcurl err={} ({}) ({}ms)", method_s, url_log, code as c_ulong, detail, elapsed_ms);
+                    Err(Error::Network(format!("libcurl error {}: {}", code as c_ulong, detail)))
+                }
             }
         }
     }
@@ -380,5 +411,15 @@ mod tests {
         assert!(!should_recycle_handle_for_status(429));
         assert!(!should_recycle_handle_for_status(500));
         assert!(!should_recycle_handle_for_status(503));
+    }
+
+    #[test]
+    fn test_with_header_deduplicates_case_insensitively() {
+        let req = HttpRequest::get("https://example.com")
+            .with_header("User-Agent", "UA1")
+            .with_header("user-agent", "UA2")
+            .with_header("Accept", "*/*");
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(req.headers[0].1, "UA2");
     }
 }

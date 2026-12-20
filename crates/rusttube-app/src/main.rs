@@ -2379,7 +2379,7 @@ last_osd_activity = Instant::now();
             && pstate == PlaybackState::Error
             && !stream_403_refresh_inflight
             && !active_video_id.is_empty()
-            && stream_403_retries < 5
+            && stream_403_retries < 2
         {
             if let Some(err_str) = player.last_error() {
                 if err_str.contains("403") || err_str.contains("410") {

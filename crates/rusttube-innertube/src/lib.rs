@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 pub mod parser;
 pub use parser::*;
 pub mod actions;
+pub mod decipher;
 pub mod lounge;
 
 pub const INNERTUBE_BASE: &str = concat!("https:", "/", "/www.youtube.com/youtubei/v1");
@@ -72,23 +73,33 @@ pub enum ClientProfile {
     WebEmbedded,
 }
 
-/// Ordered playback client rotation for pure-Rust (JS-less) playback:
-/// 1. IosProducer (client 92): NO JS player, NO PO Token, direct H.264 + AAC (ideal for webOS 3.5 Starfish)
-/// 2. VisionOs (client 101): NO JS player, NO PO Token, HLS/direct streams
-/// 3. Ios / AndroidVr: JS-less fallbacks
-/// 4. TvSamsung / TvDowngraded / WebEmbedded / TvEmbedded / TvHtml5 / Android: additional fallbacks
-pub const PLAYBACK_PROFILES: [ClientProfile; 10] = [
+/// Ordered playback client rotation when signed in with OAuth2:
+/// 1. TvDowngraded: OAuth2 supported, NO PO Token required, full base.js nsig+sig decipher via QuickJS-NG + yt-dlp-ejs
+/// 2. TvSamsung / TvHtml5: authenticated TV fallbacks with full base.js deciphering
+/// 3. IosProducer / VisionOs / WebEmbedded / AndroidVr: unauthenticated fallbacks
+pub const AUTHED_PLAYBACK_PROFILES: [ClientProfile; 7] = [
+    ClientProfile::TvDowngraded,
+    ClientProfile::TvSamsung,
+    ClientProfile::TvHtml5,
     ClientProfile::IosProducer,
     ClientProfile::VisionOs,
-    ClientProfile::Ios,
-    ClientProfile::AndroidVr,
-    ClientProfile::TvSamsung,
-    ClientProfile::TvDowngraded,
     ClientProfile::WebEmbedded,
-    ClientProfile::TvEmbedded,
-    ClientProfile::TvHtml5,
-    ClientProfile::Android,
+    ClientProfile::AndroidVr,
 ];
+
+/// Ordered playback client rotation for guest (signed-out) sessions:
+/// JS-less native clients first, followed by JS-deciphered TV/Web fallbacks.
+pub const GUEST_PLAYBACK_PROFILES: [ClientProfile; 7] = [
+    ClientProfile::IosProducer,
+    ClientProfile::VisionOs,
+    ClientProfile::TvDowngraded,
+    ClientProfile::TvSamsung,
+    ClientProfile::TvHtml5,
+    ClientProfile::WebEmbedded,
+    ClientProfile::AndroidVr,
+];
+
+pub const PLAYBACK_PROFILES: [ClientProfile; 7] = AUTHED_PLAYBACK_PROFILES;
 
 impl ClientProfile {
     pub fn profile_key(self) -> &'static str {
@@ -181,6 +192,27 @@ impl ClientProfile {
                 | ClientProfile::TvEmbedded
         )
     }
+    /// True for TV/Web clients whose /player streams require `signatureTimestamp` (sts)
+    /// and `base.js` n-parameter / signatureCipher deciphering.
+    pub fn requires_js_decipher(self) -> bool {
+        !self.is_native_jsless()
+    }
+    pub fn stream_origin(self) -> Option<&'static str> {
+        if self.is_native_jsless() {
+            None
+        } else {
+            Some(concat!("https:", "/", "/www.youtube.com"))
+        }
+    }
+    pub fn stream_referer(self) -> Option<&'static str> {
+        if self.is_native_jsless() {
+            None
+        } else if self.is_tv_client() {
+            Some(concat!("https:", "/", "/www.youtube.com/tv"))
+        } else {
+            Some(concat!("https:", "/", "/www.youtube.com/"))
+        }
+    }
     pub fn user_agent(self) -> &'static str {
         match self {
             ClientProfile::TvHtml5 | ClientProfile::TvEmbedded =>
@@ -214,7 +246,9 @@ pub struct InnerTubeClient {
     visitor_data: RwLock<Option<String>>,
     access_token: RwLock<Option<String>>,
     refresh_token: RwLock<Option<String>>,
-    active_profile_idx: RwLock<usize>,
+    active_authed_profile_idx: RwLock<usize>,
+    active_guest_profile_idx: RwLock<usize>,
+    decipherer: decipher::PlayerDecipherer,
 }
 
 impl InnerTubeClient {
@@ -226,7 +260,9 @@ impl InnerTubeClient {
             visitor_data: RwLock::new(None),
             access_token: RwLock::new(None),
             refresh_token: RwLock::new(None),
-            active_profile_idx: RwLock::new(0),
+            active_authed_profile_idx: RwLock::new(0),
+            active_guest_profile_idx: RwLock::new(0),
+            decipherer: decipher::PlayerDecipherer::new(),
         }
     }
 
@@ -260,25 +296,55 @@ impl InnerTubeClient {
         self.http.reset_connections();
     }
 
+    pub fn invalidate_decipherer(&self) {
+        self.decipherer.invalidate();
+    }
+
+    pub fn playback_profiles(&self) -> &'static [ClientProfile] {
+        if self.is_signed_in() {
+            &AUTHED_PLAYBACK_PROFILES
+        } else {
+            &GUEST_PLAYBACK_PROFILES
+        }
+    }
+
     pub fn active_playback_profile_idx(&self) -> usize {
-        self.active_profile_idx.read().map(|g| *g % PLAYBACK_PROFILES.len()).unwrap_or(0)
+        let profiles = self.playback_profiles();
+        let lock = if self.is_signed_in() {
+            &self.active_authed_profile_idx
+        } else {
+            &self.active_guest_profile_idx
+        };
+        lock.read().map(|g| *g % profiles.len()).unwrap_or(0)
     }
 
     pub fn set_active_playback_profile_idx(&self, idx: usize) {
-        if let Ok(mut g) = self.active_profile_idx.write() {
-            *g = idx % PLAYBACK_PROFILES.len();
+        let profiles = self.playback_profiles();
+        let lock = if self.is_signed_in() {
+            &self.active_authed_profile_idx
+        } else {
+            &self.active_guest_profile_idx
+        };
+        if let Ok(mut g) = lock.write() {
+            *g = idx % profiles.len();
         }
     }
 
     /// Rotates sticky playback client to the next profile (SmartTube FormatInfoWrapper::switchNextClient).
     pub fn switch_next_playback_profile(&self) -> ClientProfile {
-        let next = if let Ok(mut g) = self.active_profile_idx.write() {
-            *g = (*g + 1) % PLAYBACK_PROFILES.len();
+        let profiles = self.playback_profiles();
+        let lock = if self.is_signed_in() {
+            &self.active_authed_profile_idx
+        } else {
+            &self.active_guest_profile_idx
+        };
+        let next = if let Ok(mut g) = lock.write() {
+            *g = (*g + 1) % profiles.len();
             *g
         } else {
             0
         };
-        let prof = PLAYBACK_PROFILES[next];
+        let prof = profiles[next];
         rusttube_core::rt_info!("innertube", "switch_next_playback_profile -> {}", prof.profile_key());
         prof
     }
@@ -293,7 +359,7 @@ impl InnerTubeClient {
         match self.post_once(endpoint, profile, extra.clone()) {
             Ok(v) => Ok(v),
             Err(Error::HttpStatus { status, body })
-                if profile == ClientProfile::TvHtml5 && (status == 401 || status == 403) && self.is_signed_in() =>
+                if profile.supports_auth() && (status == 401 || status == 403) && self.is_signed_in() =>
             {
                 let rt = self.refresh_token.read().ok().and_then(|g| g.clone());
                 if let Some(ref refresh_tok) = rt {
