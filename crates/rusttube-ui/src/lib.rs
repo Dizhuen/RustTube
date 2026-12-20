@@ -2046,7 +2046,7 @@ pub mod screens {
             (cfg.subtitles.bg_opacity * 100.0).round() as i32,
         );
         let lang_desc = format!("{} ({})", if is_ru { "Русский" } else { "English" }, cfg.region_code);
-        let about_desc = format!("RustTube v0.8.0 • {} • Кэш {} МБ", if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name }, cfg.texture_cache_mb);
+        let about_desc = format!("RustTube v{} • {} • Кэш {} МБ", option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.8.0"), if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name }, cfg.texture_cache_mb);
         let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
         let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
 

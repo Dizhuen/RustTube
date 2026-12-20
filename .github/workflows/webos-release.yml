@@ -6,6 +6,17 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "SemVer bump type (auto / patch / minor / major)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
@@ -23,8 +34,9 @@ jobs:
           mkdir -p assets/icons artifacts_check
           python3 scripts/gen_font_atlas.py
           python3 scripts/gen_icon_atlas.py
-      - name: Run unit tests, self-test, and 1080p visual parity audit
+      - name: Run unit tests, self-test, release script tests, and 1080p visual parity audit
         run: |
+          python3 scripts/compute_release_version.py --self-test
           cargo test --workspace
           cargo run --release --bin rusttube -- --self-test
           cargo run --release --bin rusttube -- --render-screens artifacts_check/screens
@@ -40,12 +52,24 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-gnueabi
+      - name: Compute next SemVer release version
+        id: ver
+        env:
+          RELEASE_BUMP: ${{ github.event.inputs.bump || 'auto' }}
+        run: |
+          VERSION=$(python3 scripts/compute_release_version.py version)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: v${VERSION}"
       - name: Install webosbrew toolchain, Roboto/SVG asset tools, and ares-package
         run: |
           sudo apt-get update
@@ -62,6 +86,7 @@ jobs:
         env:
           CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER: /home/runner/webos-sdk/bin/arm-webos-linux-gnueabi-gcc
           RUSTFLAGS: "-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib"
+          RUSTTUBE_APP_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           umask 022
           cargo build --release --target armv7-unknown-linux-gnueabi --bin rusttube
@@ -69,7 +94,14 @@ jobs:
           mkdir -p "$STAGE/lib" "$PWD/dist"
           cp target/armv7-unknown-linux-gnueabi/release/rusttube "$STAGE/rusttube"
           chmod 755 "$STAGE/rusttube"
-          cp packaging/webos/appinfo.json "$STAGE/appinfo.json"
+          python3 - "$STAGE/appinfo.json" "$RUSTTUBE_APP_VERSION" << 'PYVER'
+          import json, sys
+          data = json.load(open("packaging/webos/appinfo.json", encoding="utf-8"))
+          data["version"] = sys.argv[2]
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2, ensure_ascii=False)
+              f.write("\n")
+          PYVER
           if [[ -f /etc/ssl/certs/ca-certificates.crt ]]; then cp /etc/ssl/certs/ca-certificates.crt "$STAGE/cacert.pem"; fi
           SYSROOT="$HOME/webos-sdk/arm-webos-linux-gnueabi/sysroot"
           for lib in libcurl.so.4 libssl.so.1.1 libcrypto.so.1.1; do
@@ -125,13 +157,21 @@ jobs:
         with:
           name: rusttube-webos-ipk
           path: dist/
-      - name: Publish GitHub Release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Publish Versioned GitHub Release (SemVer + Changelog)
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_BUMP: ${{ github.event.inputs.bump || 'auto' }}
         run: |
-          VERSION=$(python3 -c "import json; print(json.load(open('packaging/webos/appinfo.json'))['version'])")
-          TAG="v${VERSION}"
-          gh release view "${TAG}" >/dev/null 2>&1 \
-            && gh release upload "${TAG}" dist/* --clobber \
-            || gh release create "${TAG}" dist/* --title "RustTube ${TAG} (LG webOS 3.5)" --notes "Full 1:1 native Rust YouTube TV for LG webOS 3.5 (zero stubs): hardware H.264+AAC playback via NDL DirectMedia v1, pure-Rust DASH fMP4/MP4 & HLS MPEG-TS demuxers, live InnerTube API (Home/Search/Playlists/Mixes/Channels/Shorts/Comments/LiveChat), SponsorBlock dual-mirror auto-skip, TimedText subtitles, all 9 player side panels, TV OAuth2, persistent UserStore, and verified 14/14 1080p YouTube TV visual parity."
+          TAG="${{ steps.ver.outputs.tag }}"
+          python3 scripts/compute_release_version.py changelog dist > release_notes.md
+          cat release_notes.md
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+            gh release edit "${TAG}" --notes-file release_notes.md
+          else
+            gh release create "${TAG}" dist/* \
+              --target "${{ github.sha }}" \
+              --title "RustTube ${TAG} (LG webOS 3.5)" \
+              --notes-file release_notes.md
+          fi
