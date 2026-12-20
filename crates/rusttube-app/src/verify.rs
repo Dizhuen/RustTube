@@ -220,7 +220,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         comments_continuation: None,
         playback_url: None,
         watchtime_url: None,
-        tracking_cpn: String::new(),
+        tracking_cpn: String::new(), storyboard: None,
     };
     #[cfg(feature = "sponsorblock")]
     let segs = vec![
@@ -284,7 +284,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         active_quality_height: 1080,
         active_audio_idx: 0,
         subtitles_enabled: true,
-        audio_quality_idx: 0,
+        audio_quality_idx: 0, sleep_timer_label: None, sleep_timer_idx: 0, audio_only: false, ryd_dislikes_text: None,
         comments: &[],
         live_chat: &[],
         show_up_next: false,

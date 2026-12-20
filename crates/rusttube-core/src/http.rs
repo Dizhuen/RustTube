@@ -30,6 +30,15 @@ impl HttpRequest {
     pub fn get_range(url: impl Into<String>, start: u64, end: u64) -> Self {
         Self::get(url).with_header("Range", format!("bytes={}-{}", start, end))
     }
+    pub fn post_form(url: impl Into<String>, body: String) -> Self {
+        Self {
+            method: HttpMethod::Post,
+            url: url.into(),
+            headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
+            body: Some(body.into_bytes()),
+            timeout_ms: 15_000,
+        }
+    }
     pub fn post_json(url: impl Into<String>, body: String) -> Self {
         Self {
             method: HttpMethod::Post,

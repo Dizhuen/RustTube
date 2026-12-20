@@ -6,7 +6,7 @@ use rusttube_core::i18n::Language;
 use rusttube_core::json::JsonValue;
 use rusttube_core::models::{
     AudioStream, CaptionTrack, CategoryChip, Chapter, CommentItem, FeedPage, LiveBroadcastInfo,
-    LiveChatMessage, PlaybackInfo, Shelf, VideoItem, VideoStream,
+    LiveChatMessage, PlaybackInfo, StoryboardSpec, Shelf, VideoItem, VideoStream,
 };
 
 #[allow(dead_code)]
@@ -401,6 +401,10 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         playback_url,
         watchtime_url,
         tracking_cpn: String::new(),
+        storyboard: root
+            .path(&["storyboards", "playerStoryboardSpecRenderer", "spec"])
+            .and_then(JsonValue::as_str)
+            .and_then(StoryboardSpec::parse),
     })
 }
 

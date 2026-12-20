@@ -1,5 +1,7 @@
 //! `rusttube-sponsorblock`: Standalone SponsorBlock v2 integration.
 
+pub mod ryd_dearrow;
+
 use rusttube_core::config::{SponsorAction, SponsorBlockConfig};
 use rusttube_core::error::Result;
 use rusttube_core::http::{url_encode, HttpClient, HttpRequest};

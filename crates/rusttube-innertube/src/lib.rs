@@ -11,6 +11,7 @@ use std::sync::{Arc, RwLock};
 pub mod parser;
 pub use parser::*;
 pub mod actions;
+pub mod lounge;
 
 pub const INNERTUBE_BASE: &str = concat!("https:", "/", "/www.youtube.com/youtubei/v1");
 

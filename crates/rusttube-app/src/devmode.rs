@@ -5,6 +5,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RemoteCommand {
+    Search(String),
+    PlayVideo(String),
+    QueueVideo(String),
+    PlayPause,
+    SeekDelta(f64),
+    Next,
+    Previous,
+    Back,
+    DevModeUrl(String),
+}
+
 pub fn detect_lan_ip() -> String {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
         if sock.connect("8.8.8.8:80").is_ok() {
@@ -44,6 +57,45 @@ pub fn url_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_valid_yt_id(s: &str) -> bool {
+    s.len() == 11
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Extracts an 11-character YouTube video ID from any standard URL or bare ID.
+pub fn extract_youtube_video_id(input: &str) -> Option<String> {
+    let s = input.trim();
+    if is_valid_yt_id(s) {
+        return Some(s.to_string());
+    }
+    // Check `v=` query parameter
+    if let Some(pos) = s.find("v=") {
+        let after = &s[pos + 2..];
+        let cand: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if is_valid_yt_id(&cand) {
+            return Some(cand);
+        }
+    }
+    // Check short/path formats: youtu.be/<id>, /shorts/<id>, /live/<id>, /embed/<id>
+    for marker in &["youtu.be/", "/shorts/", "/live/", "/embed/"] {
+        if let Some(pos) = s.find(marker) {
+            let after = &s[pos + marker.len()..];
+            let cand: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if is_valid_yt_id(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 pub fn normalize_devmode_url(raw: &str) -> Option<String> {
@@ -97,9 +149,9 @@ pub struct LocalPairingServer {
 }
 
 impl LocalPairingServer {
-    pub fn start<F>(on_url: F) -> std::io::Result<Self>
+    pub fn start_with_remote<F>(on_cmd: F) -> std::io::Result<Self>
     where
-        F: Fn(String) + Send + 'static,
+        F: Fn(RemoteCommand) + Send + 'static,
     {
         let listener = TcpListener::bind("0.0.0.0:8765")
             .or_else(|_| TcpListener::bind("0.0.0.0:0"))?;
@@ -113,7 +165,7 @@ impl LocalPairingServer {
             while !flag_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        handle_client(&mut stream, &on_url);
+                        handle_client(&mut stream, &on_cmd);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -142,9 +194,20 @@ impl Drop for LocalPairingServer {
     }
 }
 
-fn handle_client<F>(stream: &mut TcpStream, on_url: &F)
+fn parse_form_field(body: &str, key: &str) -> String {
+    for pair in body.split('&') {
+        if let Some(eq) = pair.find('=') {
+            if &pair[..eq] == key {
+                return url_decode(&pair[eq + 1..]);
+            }
+        }
+    }
+    String::new()
+}
+
+fn handle_client<F>(stream: &mut TcpStream, on_cmd: &F)
 where
-    F: Fn(String) + Send + 'static,
+    F: Fn(RemoteCommand) + Send + 'static,
 {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -209,22 +272,41 @@ where
     let body = String::from_utf8_lossy(&buf[body_start..body_end]);
 
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
-        let html = pairing_form_html();
-        send_http_response(stream, "200 OK", html);
-    } else if method == "POST" && path == "/save" {
-        let mut raw_url = String::new();
-        for pair in body.split('&') {
-            if let Some(eq) = pair.find('=') {
-                let k = &pair[..eq];
-                let v = &pair[eq + 1..];
-                if k == "url" {
-                    raw_url = url_decode(v);
-                    break;
-                }
-            }
+        send_http_response(stream, "200 OK", web_remote_html());
+    } else if method == "POST" && path == "/remote/search" {
+        let q = parse_form_field(&body, "query");
+        if !q.trim().is_empty() {
+            on_cmd(RemoteCommand::Search(q.trim().to_string()));
         }
+        send_redirect_home(stream);
+    } else if method == "POST" && (path == "/remote/play" || path == "/remote/queue") {
+        let raw = parse_form_field(&body, "url");
+        if let Some(vid) = extract_youtube_video_id(&raw) {
+            if path == "/remote/queue" {
+                on_cmd(RemoteCommand::QueueVideo(vid));
+            } else {
+                on_cmd(RemoteCommand::PlayVideo(vid));
+            }
+            send_redirect_home(stream);
+        } else {
+            send_http_response(stream, "400 Bad Request", remote_video_error_html());
+        }
+    } else if method == "POST" && path == "/remote/cmd" {
+        let act = parse_form_field(&body, "action");
+        match act.as_str() {
+            "play_pause" => on_cmd(RemoteCommand::PlayPause),
+            "back_10" => on_cmd(RemoteCommand::SeekDelta(-10.0)),
+            "fwd_10" => on_cmd(RemoteCommand::SeekDelta(10.0)),
+            "prev" => on_cmd(RemoteCommand::Previous),
+            "next" => on_cmd(RemoteCommand::Next),
+            "back" => on_cmd(RemoteCommand::Back),
+            _ => {}
+        }
+        send_redirect_home(stream);
+    } else if method == "POST" && path == "/save" {
+        let raw_url = parse_form_field(&body, "url");
         if let Some(clean_url) = normalize_devmode_url(&raw_url) {
-            on_url(clean_url);
+            on_cmd(RemoteCommand::DevModeUrl(clean_url));
             send_http_response(stream, "200 OK", pairing_success_html());
         } else {
             send_http_response(stream, "400 Bad Request", pairing_error_html());
@@ -248,6 +330,12 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     None
 }
 
+fn send_redirect_home(stream: &mut TcpStream) {
+    let resp = "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
 fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -259,30 +347,86 @@ fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn pairing_form_html() -> &'static str {
+fn web_remote_html() -> &'static str {
     r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RustTube — LG DevMode</title>
+<title>RustTube — Веб-пульт и DevMode</title>
 <style>
-body{background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;margin:0;padding:24px;display:flex;justify-content:center}
-.card{max-width:460px;width:100%;background:#1e1e1e;border-radius:14px;padding:22px;box-sizing:border-box}
-h1{font-size:20px;margin:0 0 12px}
-p{font-size:14px;color:#b8b8b8;line-height:1.45}
-input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #383838;background:#121212;color:#fff;font-size:15px;margin:12px 0}
-button{width:100%;padding:13px;border:0;border-radius:8px;background:#ff0033;color:#fff;font-size:16px;font-weight:bold;cursor:pointer}
+body{background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;margin:0;padding:18px;display:flex;flex-direction:column;align-items:center;gap:16px}
+.card{max-width:460px;width:100%;background:#1e1e1e;border-radius:14px;padding:18px;box-sizing:border-box}
+h1{font-size:19px;margin:0 0 10px}
+p{font-size:13px;color:#b8b8b8;line-height:1.45;margin:6px 0}
+input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #383838;background:#121212;color:#fff;font-size:15px;margin:8px 0}
+button{width:100%;padding:12px;border:0;border-radius:8px;background:#ff0033;color:#fff;font-size:15px;font-weight:bold;cursor:pointer;margin-top:6px}
+button.sec{background:#2d2d2d;color:#f1f1f1}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 </style>
 </head>
 <body>
 <div class="card">
+<h1>Поиск на телевизоре</h1>
+<form method="POST" action="/remote/search">
+<input type="text" name="query" placeholder="Введите поисковый запрос..." required>
+<button type="submit">Искать на ТВ</button>
+</form>
+</div>
+<div class="card">
+<h1>Открыть видео YouTube</h1>
+<form method="POST" action="/remote/play">
+<input type="text" name="url" placeholder="Ссылка youtube.com / youtu.be или ID видео" required>
+<div class="row2">
+<button type="submit">Воспроизвести</button>
+<button type="submit" formaction="/remote/queue" class="sec">В очередь</button>
+</div>
+</form>
+</div>
+<div class="card">
+<h1>Пульт плеера</h1>
+<div class="grid">
+<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="back_10"><button class="sec" type="submit">-10 сек</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="play_pause"><button type="submit">Пауза / Плей</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="fwd_10"><button class="sec" type="submit">+10 сек</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="prev"><button class="sec" type="submit">Пред.</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="back"><button class="sec" type="submit">Назад</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="next"><button class="sec" type="submit">След.</button></form>
+</div>
+</div>
+<div class="card">
 <h1>Продление LG DevMode</h1>
-<p>Вставьте ссылку ResetDevModeSession из письма LG или <code>sessionToken</code>.</p>
+<p>Вставьте ссылку <code>ResetDevModeSession</code> из письма LG или <code>sessionToken</code>.</p>
 <form method="POST" action="/save">
 <input type="text" name="url" placeholder="Вставьте ссылку ResetDevModeSession или sessionToken" required>
-<button type="submit">Сохранить и продлить</button>
+<button type="submit" class="sec">Сохранить и продлить</button>
 </form>
+</div>
+</body>
+</html>"#
+}
+
+fn remote_video_error_html() -> &'static str {
+    r#"<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustTube — Ошибка</title>
+<style>
+body{background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;margin:0;padding:24px;display:flex;justify-content:center}
+.card{max-width:460px;width:100%;background:#1e1e1e;border-radius:14px;padding:22px;box-sizing:border-box}
+h1{font-size:20px;color:#ff5252;margin:0 0 12px}
+p{font-size:14px;color:#d0d0d0;line-height:1.45}
+a{color:#3ea6ff}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>Видео не распознано</h1>
+<p>Укажите корректную ссылку YouTube (<code>youtube.com/watch?v=...</code>, <code>youtu.be/...</code>) или 11-символьный ID видео.</p>
+<p><a href="/">Вернуться к пульту</a></p>
 </div>
 </body>
 </html>"#
@@ -300,12 +444,14 @@ body{background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;margin:0;padding:24
 .card{max-width:460px;width:100%;background:#1e1e1e;border-radius:14px;padding:22px;box-sizing:border-box}
 h1{font-size:20px;color:#4caf50;margin:0 0 12px}
 p{font-size:14px;color:#d0d0d0;line-height:1.45}
+a{color:#3ea6ff}
 </style>
 </head>
 <body>
 <div class="card">
 <h1>Ссылка сохранена!</h1>
-<p>RustTube на ТВ уже продлевает сессию LG DevMode. Эту страницу можно закрыть.</p>
+<p>RustTube на ТВ уже продлевает сессию LG DevMode.</p>
+<p><a href="/">Вернуться к веб-пульту</a></p>
 </div>
 </body>
 </html>"#
@@ -343,11 +489,29 @@ mod tests {
     #[test]
     fn test_url_decode() {
         assert_eq!(url_decode("hello+world"), "hello world");
-        assert_eq!(
-            url_decode("a%3Db%26c%3D1"),
-            "a=b&c=1"
-        );
+        assert_eq!(url_decode("a%3Db%26c%3D1"), "a=b&c=1");
         assert_eq!(url_decode("%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82"), "Привет");
+    }
+
+    #[test]
+    fn test_extract_youtube_video_id() {
+        assert_eq!(
+            extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_video_id("https://youtube.com/shorts/abc_123-XYZ").as_deref(),
+            Some("abc_123-XYZ")
+        );
+        assert_eq!(
+            extract_youtube_video_id("dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(extract_youtube_video_id("https://example.com/foo"), None);
     }
 
     #[test]

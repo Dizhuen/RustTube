@@ -168,6 +168,11 @@ pub struct AppConfig {
     pub anim_panels: bool,
     pub anim_focus: bool,
     pub devmode_renew_url: String,
+    pub lounge_screen_id: String,
+    pub web_remote_enabled: bool,
+    pub abr_enabled: bool,
+    pub ryd_enabled: bool,
+    pub dearrow_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -187,6 +192,11 @@ impl Default for AppConfig {
             anim_panels: true,
             anim_focus: true,
             devmode_renew_url: String::new(),
+            lounge_screen_id: String::new(),
+            web_remote_enabled: true,
+            abr_enabled: true,
+            ryd_enabled: true,
+            dearrow_enabled: false,
         }
     }
 }
@@ -287,6 +297,21 @@ impl AppConfig {
                 if let Some(u) = v.get("devmode_renew_url").and_then(JsonValue::as_str) {
                     cfg.devmode_renew_url = u.to_string();
                 }
+                if let Some(id) = v.get("lounge_screen_id").and_then(JsonValue::as_str) {
+                    cfg.lounge_screen_id = id.to_string();
+                }
+                if let Some(b) = v.get("web_remote_enabled").and_then(JsonValue::as_bool) {
+                    cfg.web_remote_enabled = b;
+                }
+                if let Some(b) = v.get("abr_enabled").and_then(JsonValue::as_bool) {
+                    cfg.abr_enabled = b;
+                }
+                if let Some(b) = v.get("ryd_enabled").and_then(JsonValue::as_bool) {
+                    cfg.ryd_enabled = b;
+                }
+                if let Some(b) = v.get("dearrow_enabled").and_then(JsonValue::as_bool) {
+                    cfg.dearrow_enabled = b;
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -327,6 +352,11 @@ impl AppConfig {
             ("anim_panels", JsonValue::Bool(self.anim_panels)),
             ("anim_focus", JsonValue::Bool(self.anim_focus)),
             ("devmode_renew_url", JsonValue::String(self.devmode_renew_url.clone())),
+            ("lounge_screen_id", JsonValue::String(self.lounge_screen_id.clone())),
+            ("web_remote_enabled", JsonValue::Bool(self.web_remote_enabled)),
+            ("abr_enabled", JsonValue::Bool(self.abr_enabled)),
+            ("ryd_enabled", JsonValue::Bool(self.ryd_enabled)),
+            ("dearrow_enabled", JsonValue::Bool(self.dearrow_enabled)),
         ]);
         fs::write(path, root.to_json_string())
     }

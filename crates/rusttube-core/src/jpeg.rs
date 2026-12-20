@@ -1032,6 +1032,25 @@ pub fn downscale_rgba(img: RgbaImage, max_w: u32, max_h: u32) -> RgbaImage {
     RgbaImage { width: nw, height: nh, data: out }
 }
 
+
+pub fn crop_rgba(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> Option<RgbaImage> {
+    if w == 0 || h == 0 || x >= img.width || y >= img.height {
+        return None;
+    }
+    let cw = w.min(img.width - x);
+    let ch = h.min(img.height - y);
+    let mut out = vec![0u8; (cw * ch * 4) as usize];
+    for row in 0..ch {
+        let src_off = (((y + row) * img.width + x) * 4) as usize;
+        let dst_off = ((row * cw) * 4) as usize;
+        let len = (cw * 4) as usize;
+        if src_off + len <= img.data.len() {
+            out[dst_off..dst_off + len].copy_from_slice(&img.data[src_off..src_off + len]);
+        }
+    }
+    Some(RgbaImage { width: cw, height: ch, data: out })
+}
+
 pub fn decode_image_rgba(data: &[u8], max_w: u32, max_h: u32) -> Option<RgbaImage> {
     let img = if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         decode_jpeg_rgba(data)?

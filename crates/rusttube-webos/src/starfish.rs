@@ -633,6 +633,8 @@ struct SharedState {
     video_area: Mutex<(i32, i32, i32, i32)>,
     area_dirty: AtomicBool,
     last_error: Mutex<Option<String>>,
+    stall_count: AtomicU32,
+    last_kbps: AtomicU32,
 }
 
 impl SharedState {
@@ -644,6 +646,8 @@ impl SharedState {
             stop_flag: AtomicBool::new(false), seek_target_ms: AtomicI64::new(-1),
             video_area: Mutex::new(area), area_dirty: AtomicBool::new(false),
             last_error: Mutex::new(None),
+            stall_count: AtomicU32::new(0),
+            last_kbps: AtomicU32::new(0),
         }
     }
     fn get_area(&self) -> (i32, i32, i32, i32) {
@@ -803,6 +807,13 @@ impl MediaBackend for StarfishMediaBackend {
     fn position_secs(&self) -> f64 { self.shared.position_ms.load(Ordering::Relaxed) as f64 / 1000.0 }
     fn buffered_secs(&self) -> f64 { self.shared.buffered_ms.load(Ordering::Relaxed) as f64 / 1000.0 }
     fn state(&self) -> PlaybackState { self.shared.get_state() }
+    fn abr_metrics(&self) -> (u32, u32) {
+        (
+            self.shared.stall_count.load(Ordering::Relaxed),
+            self.shared.last_kbps.load(Ordering::Relaxed),
+        )
+    }
+
     fn last_error(&self) -> Option<String> { self.shared.last_error.lock().ok().and_then(|g| g.clone()) }
 
     fn stop(&mut self) -> Result<()> {
@@ -1013,8 +1024,12 @@ fn run_mp4_loop(
                 }
                 let seg = &segs_v[idx];
                 idx += 1;
+                let dl_start = Instant::now();
                 match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v) {
                     Ok(seg_bytes) => {
+                        let ms = dl_start.elapsed().as_millis().max(1) as u64;
+                        let kbps = ((seg_bytes.len() as u64) * 8 / ms).min(u32::MAX as u64) as u32;
+                        stop_v.last_kbps.store(kbps, Ordering::Relaxed);
                         consecutive_errs = 0;
                         forbidden_retries = 0;
                         let samples = parse_fragment(&seg_bytes, &track_v);

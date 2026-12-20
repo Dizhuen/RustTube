@@ -8,7 +8,7 @@ use crate::renderer::DrawList;
 use crate::theme::*;
 use rusttube_core::config::AppConfig;
 use rusttube_core::models::{
-    ChannelPage, CommentItem, LiveChatMessage, LoopMode, PlaybackInfo, Playlist, VideoItem,
+    ChannelPage, CommentItem, LiveChatMessage, LoopMode, PlaybackInfo, Playlist, SleepTimerPreset, VideoItem,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub enum PlayerPanel {
 Settings,
 AudioQuality,
 Loop,
+SleepTimer,
 }
 
 impl PlayerPanel {
@@ -44,6 +45,7 @@ impl PlayerPanel {
             PlayerPanel::Settings => "Настройки",
             PlayerPanel::AudioQuality => "← Аудио",
             PlayerPanel::Loop => "← Повтор",
+            PlayerPanel::SleepTimer => "← Таймер сна",
         }
     }
 }
@@ -68,6 +70,10 @@ pub struct PanelData<'a> {
     pub is_subscribed: bool,
     pub subtitles_enabled: bool,
     pub audio_quality_idx: usize,
+    pub sleep_timer_label: Option<&'a str>,
+    pub sleep_timer_idx: usize,
+    pub audio_only: bool,
+    pub ryd_dislikes_text: Option<&'a str>,
 }
 
 pub const SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -215,7 +221,14 @@ pub fn draw_player_panel(
                 format!("Аудио: {} ({} kbps)", astream.map(|s| s.codec.as_str()).unwrap_or("AAC"), astream.map(|s| s.bitrate / 1000).unwrap_or(128)),
                 format!("Буфер: {:.1} сек • Скорость: {}x", pd.buffered_secs, pd.speed),
                 format!("Потоков видео/аудио: {} / {}", info.video_streams.len(), info.audio_streams.len()),
-                format!("Субтитров: {} • Глав: {}", info.captions.len(), info.chapters.len()),
+                format!(
+                    "Субтитров: {} • Глав: {}{}",
+                    info.captions.len(),
+                    info.chapters.len(),
+                    pd.ryd_dislikes_text
+                        .map(|d| format!(" • Дизлайки (RYD): {}", d))
+                        .unwrap_or_default()
+                ),
             ];
             for (i, line) in stats.iter().enumerate() {
                 dl.text(px + 46.0, sy + 56.0 + i as f32 * 30.0, 18.0, TEXT_SECONDARY, false, line);
@@ -264,13 +277,17 @@ pub fn draw_player_panel(
             } else {
                 "Повтор видео"
             };
-            let rows: [(&str, String); 6] = [
+            let sleep_val = pd.sleep_timer_label.unwrap_or("Выкл").to_string();
+            let audio_only_val = if pd.audio_only { "Вкл" } else { "Выкл" }.to_string();
+            let rows: [(&str, String); 8] = [
                 ("Качество", qual_val),
                 ("Субтитры", cap_val),
                 ("Аудио", aq_val.to_string()),
                 ("Звуковая дорожка", audio_track_val.to_string()),
                 ("Скорость воспроизведения", speed_val),
                 ("Повтор", loop_val.to_string()),
+                ("Таймер сна", sleep_val),
+                ("Только аудио", audio_only_val),
             ];
             for (i, (title, val)) in rows.iter().enumerate() {
                 let x = px + 28.0;
@@ -298,6 +315,19 @@ pub fn draw_player_panel(
             let opts = [("Выкл", off), ("Повтор видео", !off)];
             for (i, &(label, active)) in opts.iter().enumerate() {
                 draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, label, active, pd.selected_idx == i);
+            }
+        }
+        PlayerPanel::SleepTimer => {
+            for (i, preset) in SleepTimerPreset::ALL.iter().enumerate() {
+                draw_panel_row(
+                    dl,
+                    px + 28.0,
+                    start_y + i as f32 * row_h,
+                    pw - 56.0,
+                    preset.label_ru(),
+                    pd.sleep_timer_idx == i,
+                    pd.selected_idx == i,
+                );
             }
         }
         PlayerPanel::None => {}

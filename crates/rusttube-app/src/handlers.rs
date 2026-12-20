@@ -86,7 +86,8 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Comments => comments_len.min(12).max(1),
         PlayerPanel::SponsorBlock => SB_CATS.len(),
         PlayerPanel::Description => 12,
-        PlayerPanel::Settings => 6,
+        PlayerPanel::Settings => 8,
+        PlayerPanel::SleepTimer => rusttube_core::models::SleepTimerPreset::ALL.len(),
         PlayerPanel::AudioQuality => 3,
         PlayerPanel::Loop => 2,
         _ => 1,
@@ -109,6 +110,8 @@ pub(crate) fn apply_panel_selection(
     active_audio_idx: &mut usize,
     audio_quality_idx: &mut usize,
     loop_mode: &mut LoopMode,
+    sleep_timer_preset: &mut rusttube_core::models::SleepTimerPreset,
+    sleep_timer_deadline: &mut Option<Instant>,
     toast: &mut Option<(String, Instant)>,
 ) {
     match *active_panel {
@@ -236,6 +239,16 @@ pub(crate) fn apply_panel_selection(
             *toast = Some((format!("Режим повтора: {}", loop_mode.label_ru()), Instant::now()));
             *active_panel = PlayerPanel::Settings;
         }
+        PlayerPanel::SleepTimer => {
+            if let Some(&preset) = rusttube_core::models::SleepTimerPreset::ALL.get(idx) {
+                *sleep_timer_preset = preset;
+                *sleep_timer_deadline = preset
+                    .duration_secs()
+                    .map(|secs| Instant::now() + Duration::from_secs(secs));
+                *toast = Some((format!("Таймер сна: {}", preset.label_ru()), Instant::now()));
+            }
+            *active_panel = PlayerPanel::Settings;
+        }
         _ => {}
     }
 }
@@ -289,7 +302,7 @@ pub(crate) fn start_video_watch(
         stream_user_agent: String::new(),
         playback_url: None,
         watchtime_url: None,
-        tracking_cpn: String::new(),
+        tracking_cpn: String::new(), storyboard: None,
     });
     if push_watch_screen && nav.screen != ActiveScreen::Watch {
         nav.push_screen(ActiveScreen::Watch);

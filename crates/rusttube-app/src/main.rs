@@ -22,7 +22,10 @@ use rusttube_ui::panels::{PanelData, PlayerPanel, QUALITIES, SB_CATS, SPEEDS};
 use rusttube_ui::renderer::DrawList;
 use rusttube_ui::animation::UiAnimState;
 use rusttube_ui::screens::{build_frame, FrameExtra, WatchOverlayState};
-use rusttube_ui::DevModeModalInfo;
+use rusttube_ui::{DevModeModalInfo, LoungeModalInfo};
+use rusttube_innertube::lounge::{self, LoungeCommand, LoungeListener, LoungePairingInfo};
+use rusttube_player::{AbrController, AbrDecision};
+use rusttube_core::models::SleepTimerPreset;
 use rusttube_ui::software::render_to_png;
 use rusttube_ui::theme::{BG_CANVAS, BG_SPLASH, BG_TRANSPARENT};
 use rusttube_webos::starfish::StarfishMediaBackend;
@@ -61,6 +64,12 @@ pub(crate) enum AsyncMsg {
     AuthFailed(String),
     DevModeUrlReceived(String),
     DevModeRenewed(Result<String, String>),
+    RemoteCmd(devmode::RemoteCommand),
+    LoungePairingReady(Result<LoungePairingInfo, String>),
+    LoungeCmd(LoungeCommand),
+    StoryboardSheetReady(String, rusttube_core::jpeg::RgbaImage),
+    RydLoaded(String, String),
+    DeArrowLoaded(String, String),
 }
 
 fn main() {
@@ -256,9 +265,44 @@ fn main() {
     let mut stream_playing_since: Option<Instant> = None;
     let mut last_tracked_vid = String::new();
 
-    let mut _devmode_server: Option<devmode::LocalPairingServer> = None;
+    let mut web_remote_server: Option<devmode::LocalPairingServer> = None;
+    if cfg.web_remote_enabled {
+        let tx_rem = msg_tx.clone();
+        if let Ok(srv) = devmode::LocalPairingServer::start_with_remote(move |cmd| {
+            let _ = tx_rem.send(AsyncMsg::RemoteCmd(cmd));
+        }) {
+            web_remote_server = Some(srv);
+        }
+    }
     let mut devmode_modal_info: Option<DevModeModalInfo> = None;
     let mut last_devmode_renew = Instant::now();
+    let mut lounge_modal_info: Option<LoungeModalInfo> = None;
+    let mut _lounge_listener: Option<LoungeListener> = None;
+    if !cfg.lounge_screen_id.is_empty() {
+        let http_lg = http.clone();
+        let sid_lg = cfg.lounge_screen_id.clone();
+        let tx_lg = msg_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(tok) = lounge::get_lounge_token(&http_lg, &sid_lg) {
+                let _ = tx_lg.send(AsyncMsg::LoungePairingReady(Ok(LoungePairingInfo {
+                    screen_id: sid_lg,
+                    lounge_token: tok,
+                    raw_code: String::new(),
+                    formatted_code: String::new(),
+                })));
+            }
+        });
+    }
+    let mut abr_ctrl = AbrController::new(cfg.max_video_height);
+    let mut last_abr_tick = Instant::now();
+    let mut storyboard_sheets: HashMap<String, rusttube_core::jpeg::RgbaImage> = HashMap::new();
+    let mut storyboard_inflight: HashSet<String> = HashSet::new();
+    let mut last_storyboard_key: Option<(String, u32, u32)> = None;
+    let mut storyboard_preview_ready = false;
+    let mut ryd_dislikes_text: Option<String> = None;
+    let mut sleep_timer_preset = SleepTimerPreset::Off;
+    let mut sleep_timer_deadline: Option<Instant> = None;
+    let mut audio_only = false;
 
     'main_loop: loop {
         let frame_start = Instant::now();
@@ -397,6 +441,37 @@ fn main() {
                                 }
                                 active_audio_idx = 0;
                                 is_disliked = false;
+                        abr_ctrl.reset(cfg.max_video_height);
+                        storyboard_sheets.clear();
+                        storyboard_inflight.clear();
+                        last_storyboard_key = None;
+                        storyboard_preview_ready = false;
+                        ryd_dislikes_text = None;
+                        #[cfg(feature = "sponsorblock")]
+                        if cfg.ryd_enabled {
+                            let http_ryd = http.clone();
+                            let vid_ryd = info.video_id.clone();
+                            let tx_ryd = msg_tx.clone();
+                            std::thread::spawn(move || {
+                                if let Ok(v) = rusttube_sponsorblock::ryd_dearrow::fetch_ryd_votes(&http_ryd, &vid_ryd) {
+                                    let txt = rusttube_sponsorblock::ryd_dearrow::format_compact_count_ru(v.dislikes);
+                                    let _ = tx_ryd.send(AsyncMsg::RydLoaded(vid_ryd, txt));
+                                }
+                            });
+                        }
+                        #[cfg(feature = "sponsorblock")]
+                        if cfg.dearrow_enabled {
+                            let http_da = http.clone();
+                            let vid_da = info.video_id.clone();
+                            let tx_da = msg_tx.clone();
+                            std::thread::spawn(move || {
+                                if let Some(b) = rusttube_sponsorblock::ryd_dearrow::fetch_dearrow_branding(&http_da, &vid_da) {
+                                    if let Some(title) = b.title {
+                                        let _ = tx_da.send(AsyncMsg::DeArrowLoaded(vid_da, title));
+                                    }
+                                }
+                            });
+                        }
                                 current_cpn = if !info.tracking_cpn.is_empty() {
                                     info.tracking_cpn.clone()
                                 } else {
@@ -571,7 +646,6 @@ fn main() {
                 AsyncMsg::DevModeUrlReceived(url) => {
                     cfg.devmode_renew_url = url.clone();
                     let _ = cfg.save(&cfg_path);
-                    _devmode_server = None;
                     devmode_modal_info = None;
                     last_devmode_renew = Instant::now();
                     let http_dm = http.clone();
@@ -585,6 +659,238 @@ fn main() {
                 AsyncMsg::DevModeRenewed(res) => match res {
                     Ok(msg) => sb_toast = Some((msg, Instant::now())),
                     Err(e) => sb_toast = Some((e, Instant::now())),
+                }
+                AsyncMsg::RemoteCmd(cmd) => {
+                    match cmd {
+                        devmode::RemoteCommand::DevModeUrl(url) => {
+                            let _ = msg_tx.send(AsyncMsg::DevModeUrlReceived(url));
+                        }
+                        devmode::RemoteCommand::Search(q) => {
+                            search_query = q.clone();
+                            if nav.screen != ActiveScreen::Browse(NavSection::Search) {
+                                nav.push_screen(ActiveScreen::Browse(NavSection::Search));
+                            }
+                            feed_loading = true;
+                            spawn_search(&innertube, q.clone(), search_filter, &msg_tx);
+                            sb_toast = Some((format!("Поиск с телефона: {}", q), Instant::now()));
+                        }
+                        devmode::RemoteCommand::PlayVideo(vid) => {
+                            let item = VideoItem {
+                                video_id: vid.clone(),
+                                title: vid.clone(),
+                                channel_name: String::new(),
+                                channel_id: None,
+                                channel_avatar_url: None,
+                                thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
+                                duration_text: None,
+                                duration_secs: None,
+                                views_text: None,
+                                published_text: None,
+                                is_live: false,
+                                is_short: false,
+                                is_mix: false,
+                                playlist_id: None,
+                                watched_progress: 0.0,
+                                badges: Vec::new(),
+                            };
+                            save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                            start_video_watch(
+                                &item, nav.screen != ActiveScreen::Watch, &mut nav, &mut active_video_id,
+                                &mut active_video_item, &mut active_watch, &mut player,
+                                &mut subtitles_data, &mut comments, &mut live_chat,
+                                &mut live_chat_token, &innertube, &msg_tx,
+                                #[cfg(feature = "sponsorblock")] &sb_client,
+                                #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                            );
+                            sb_toast = Some(("Открыто видео с веб-пульта".into(), Instant::now()));
+                        }
+                        devmode::RemoteCommand::QueueVideo(vid) => {
+                            watch_queue.push(VideoItem {
+                                video_id: vid.clone(),
+                                title: vid.clone(),
+                                channel_name: String::new(),
+                                channel_id: None,
+                                channel_avatar_url: None,
+                                thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
+                                duration_text: None,
+                                duration_secs: None,
+                                views_text: None,
+                                published_text: None,
+                                is_live: false,
+                                is_short: false,
+                                is_mix: false,
+                                playlist_id: None,
+                                watched_progress: 0.0,
+                                badges: Vec::new(),
+                            });
+                            sb_toast = Some(("Видео добавлено в очередь".into(), Instant::now()));
+                        }
+                        devmode::RemoteCommand::PlayPause => {
+                            if nav.screen == ActiveScreen::Watch {
+                                let _ = player.toggle_play_pause();
+                                osd_force_hidden = false;
+                                last_osd_activity = Instant::now();
+                            }
+                        }
+                        devmode::RemoteCommand::SeekDelta(delta) => {
+                            if nav.screen == ActiveScreen::Watch {
+                                let _ = player.seek_relative(delta);
+                                osd_force_hidden = false;
+                                last_osd_activity = Instant::now();
+                            }
+                        }
+                        devmode::RemoteCommand::Next => {
+                            if nav.screen == ActiveScreen::Watch {
+                                if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
+                                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                    start_video_watch(
+                                        &next_item, false, &mut nav, &mut active_video_id,
+                                        &mut active_video_item, &mut active_watch, &mut player,
+                                        &mut subtitles_data, &mut comments, &mut live_chat,
+                                        &mut live_chat_token, &innertube, &msg_tx,
+                                        #[cfg(feature = "sponsorblock")] &sb_client,
+                                        #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                        #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                    );
+                                }
+                            }
+                        }
+                        devmode::RemoteCommand::Previous => {
+                            if nav.screen == ActiveScreen::Watch {
+                                let _ = player.seek_absolute(0.0);
+                            }
+                        }
+                        devmode::RemoteCommand::Back => {
+                            if nav.screen == ActiveScreen::Watch {
+                                save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                let _ = player.stop();
+                                nav.pop_screen();
+                            }
+                        }
+                    }
+                }
+                AsyncMsg::LoungePairingReady(res) => match res {
+                    Ok(info_lg) => {
+                        if cfg.lounge_screen_id != info_lg.screen_id {
+                            cfg.lounge_screen_id = info_lg.screen_id.clone();
+                            let _ = cfg.save(&cfg_path);
+                        }
+                        if !info_lg.formatted_code.is_empty() {
+                            lounge_modal_info = Some(LoungeModalInfo {
+                                formatted_code: info_lg.formatted_code.clone(),
+                                status_text: "Ожидание подключения телефона по ТВ-коду...".into(),
+                            });
+                        }
+                        let tx_lg = msg_tx.clone();
+                        _lounge_listener = Some(LoungeListener::start(
+                            http.clone(),
+                            info_lg.screen_id,
+                            info_lg.lounge_token,
+                            "RustTube (webOS)".into(),
+                            move |cmd| {
+                                let _ = tx_lg.send(AsyncMsg::LoungeCmd(cmd));
+                            },
+                        ));
+                    }
+                    Err(e) => {
+                        if let Some(ref mut lm) = lounge_modal_info {
+                            lm.status_text = format!("Ошибка ТВ-кода: {}", e);
+                        }
+                        sb_toast = Some((format!("YouTube Cast: {}", e), Instant::now()));
+                    }
+                },
+                AsyncMsg::LoungeCmd(cmd) => match cmd {
+                    LoungeCommand::Connected(dev) => {
+                        if let Some(ref mut lm) = lounge_modal_info {
+                            lm.status_text = format!("Подключено устройство: {}", dev);
+                        }
+                        sb_toast = Some((format!("YouTube Cast: подключено ({})", dev), Instant::now()));
+                    }
+                    LoungeCommand::PlayVideo { video_id, start_secs, .. } => {
+                        lounge_modal_info = None;
+                        let item = VideoItem {
+                            video_id: video_id.clone(),
+                            title: video_id.clone(),
+                            channel_name: String::new(),
+                            channel_id: None,
+                            channel_avatar_url: None,
+                            thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", video_id),
+                            duration_text: None,
+                            duration_secs: None,
+                            views_text: None,
+                            published_text: None,
+                            is_live: false,
+                            is_short: false,
+                            is_mix: false,
+                            playlist_id: None,
+                            watched_progress: 0.0,
+                            badges: Vec::new(),
+                        };
+                        save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                        start_video_watch(
+                            &item, nav.screen != ActiveScreen::Watch, &mut nav, &mut active_video_id,
+                            &mut active_video_item, &mut active_watch, &mut player,
+                            &mut subtitles_data, &mut comments, &mut live_chat,
+                            &mut live_chat_token, &innertube, &msg_tx,
+                            #[cfg(feature = "sponsorblock")] &sb_client,
+                            #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                            #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                        );
+                        if start_secs > 1.0 {
+                            let _ = player.seek_absolute(start_secs);
+                        }
+                        sb_toast = Some(("YouTube Cast: запуск видео с телефона".into(), Instant::now()));
+                    }
+                    LoungeCommand::QueueVideo(vid) => {
+                        let _ = msg_tx.send(AsyncMsg::RemoteCmd(devmode::RemoteCommand::QueueVideo(vid)));
+                    }
+                    LoungeCommand::Play => {
+                        if nav.screen == ActiveScreen::Watch { let _ = player.play(); }
+                    }
+                    LoungeCommand::Pause => {
+                        if nav.screen == ActiveScreen::Watch { let _ = player.pause(); }
+                    }
+                    LoungeCommand::SeekTo(t) => {
+                        if nav.screen == ActiveScreen::Watch {
+                            let _ = player.seek_absolute(t);
+                            osd_force_hidden = false;
+                            last_osd_activity = Instant::now();
+                        }
+                    }
+                    LoungeCommand::Next => {
+                        let _ = msg_tx.send(AsyncMsg::RemoteCmd(devmode::RemoteCommand::Next));
+                    }
+                    LoungeCommand::Previous => {
+                        let _ = msg_tx.send(AsyncMsg::RemoteCmd(devmode::RemoteCommand::Previous));
+                    }
+                    LoungeCommand::Stop => {
+                        let _ = msg_tx.send(AsyncMsg::RemoteCmd(devmode::RemoteCommand::Back));
+                    }
+                },
+                AsyncMsg::StoryboardSheetReady(url, img) => {
+                    storyboard_inflight.remove(&url);
+                    if storyboard_sheets.len() >= 4 {
+                        if let Some(first_k) = storyboard_sheets.keys().next().cloned() {
+                            storyboard_sheets.remove(&first_k);
+                        }
+                    }
+                    storyboard_sheets.insert(url, img);
+                }
+                AsyncMsg::RydLoaded(vid, txt) => {
+                    if vid == active_video_id {
+                        ryd_dislikes_text = Some(txt);
+                    }
+                }
+                AsyncMsg::DeArrowLoaded(vid, clean_title) => {
+                    if vid == active_video_id {
+                        if let Some(ref mut w) = active_watch {
+                            w.title = clean_title.clone();
+                        }
+                        if let Some(ref mut item) = active_video_item {
+                            item.title = clean_title;
+                        }
+                    }
                 }
             }
         }
@@ -714,8 +1020,11 @@ fn main() {
             }
 
             if key == RemoteKey::Back && devmode_modal_info.is_some() {
-                _devmode_server = None;
                 devmode_modal_info = None;
+                continue;
+            }
+            if key == RemoteKey::Back && lounge_modal_info.is_some() {
+                lounge_modal_info = None;
                 continue;
             }
 
@@ -1079,6 +1388,32 @@ fn main() {
                                         active_panel = PlayerPanel::Loop;
                                         panel_idx = if matches!(loop_mode, LoopMode::Off) { 0 } else { 1 };
                                     }
+                                    6 => {
+                                        active_panel = PlayerPanel::SleepTimer;
+                                        panel_idx = SleepTimerPreset::ALL.iter().position(|&p| p == sleep_timer_preset).unwrap_or(0);
+                                    }
+                                    7 => {
+                                        audio_only = !audio_only;
+                                        if audio_only {
+                                            let _ = player.set_video_area(0, 0, 0, 0);
+                                            if let Some(ref pb) = active_watch {
+                                                let pos = player.position_secs();
+                                                let _ = player.open_playback_with_audio(pb.clone(), 240, Some(active_audio_idx));
+                                                if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                                            }
+                                            active_panel = PlayerPanel::None;
+                                            osd_force_hidden = true;
+                                            sb_toast = Some(("Режим «Только аудио»: экран затемнён".into(), Instant::now()));
+                                        } else {
+                                            let _ = player.set_video_area(0, 0, 1920, 1080);
+                                            if let Some(ref pb) = active_watch {
+                                                let pos = player.position_secs();
+                                                let _ = player.open_playback_with_audio(pb.clone(), cfg.max_video_height, Some(active_audio_idx));
+                                                if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                                            }
+                                            sb_toast = Some(("Видео включено".into(), Instant::now()));
+                                        }
+                                    }
                                     _ => {}
                                 }
                             } else {
@@ -1086,11 +1421,11 @@ fn main() {
                                 &mut active_panel, panel_idx, &mut cfg, &cfg_path,
                                 active_watch.as_ref(), &mut player, &http, &msg_tx,
                                 &active_video_id, &mut subtitles_enabled,
-                                &mut active_caption_idx, &mut active_audio_idx, &mut audio_quality_idx, &mut loop_mode, &mut sb_toast,
+                                &mut active_caption_idx, &mut active_audio_idx, &mut audio_quality_idx, &mut loop_mode, &mut sleep_timer_preset, &mut sleep_timer_deadline, &mut sb_toast,
                             );
                             let keep_open = active_panel == PlayerPanel::Captions
                                 && panel_idx > active_watch.as_ref().map(|w| w.captions.len().min(6)).unwrap_or(0);
-                            if !keep_open && matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::AudioQuality | PlayerPanel::Loop | PlayerPanel::Chapters) {
+                            if !keep_open && matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::AudioQuality | PlayerPanel::Loop | PlayerPanel::SleepTimer | PlayerPanel::Chapters) {
                                 active_panel = PlayerPanel::None;
                             }
                             }
@@ -1616,35 +1951,87 @@ fn main() {
                                 }
                             }
                             9 => {
-                                let tx_dm = msg_tx.clone();
-                                match devmode::LocalPairingServer::start(move |url| {
-                                    let _ = tx_dm.send(AsyncMsg::DevModeUrlReceived(url));
-                                }) {
-                                    Ok(srv) => {
-                                        let status_text = if cfg.devmode_renew_url.is_empty() {
-                                            "Ожидание ссылки с телефона...".into()
-                                        } else {
-                                            "Ссылка уже сохранена — продлеваем...".into()
-                                        };
-                                        devmode_modal_info = Some(DevModeModalInfo {
-                                            local_url: srv.local_url.clone(),
-                                            status_text,
-                                        });
-                                        _devmode_server = Some(srv);
-                                        if !cfg.devmode_renew_url.is_empty() {
-                                            let http_dm = http.clone();
-                                            let url_dm = cfg.devmode_renew_url.clone();
-                                            let tx_r = msg_tx.clone();
-                                            std::thread::spawn(move || {
-                                                let res = devmode::renew_session(&http_dm, &url_dm);
-                                                let _ = tx_r.send(AsyncMsg::DevModeRenewed(res));
-                                            });
-                                        }
-                                    }
-                                    Err(e) => {
-                                        sb_toast = Some((format!("Ошибка сервера DevMode: {}", e), Instant::now()));
+                                if web_remote_server.is_none() {
+                                    let tx_rem = msg_tx.clone();
+                                    if let Ok(srv) = devmode::LocalPairingServer::start_with_remote(move |cmd| {
+                                        let _ = tx_rem.send(AsyncMsg::RemoteCmd(cmd));
+                                    }) {
+                                        web_remote_server = Some(srv);
                                     }
                                 }
+                                if let Some(ref srv) = web_remote_server {
+                                    let status_text = if cfg.devmode_renew_url.is_empty() {
+                                        "Ожидание ссылки с телефона...".into()
+                                    } else {
+                                        "Ссылка уже сохранена — продлеваем...".into()
+                                    };
+                                    devmode_modal_info = Some(DevModeModalInfo {
+                                        local_url: srv.local_url.clone(),
+                                        status_text,
+                                        is_web_remote: false,
+                                    });
+                                    if !cfg.devmode_renew_url.is_empty() {
+                                        let http_dm = http.clone();
+                                        let url_dm = cfg.devmode_renew_url.clone();
+                                        let tx_r = msg_tx.clone();
+                                        std::thread::spawn(move || {
+                                            let res = devmode::renew_session(&http_dm, &url_dm);
+                                            let _ = tx_r.send(AsyncMsg::DevModeRenewed(res));
+                                        });
+                                    }
+                                } else {
+                                    sb_toast = Some(("Не удалось запустить локальный HTTP-сервер".into(), Instant::now()));
+                                }
+                            }
+                            10 => {
+                                lounge_modal_info = Some(LoungeModalInfo {
+                                    formatted_code: String::new(),
+                                    status_text: "Запрос ТВ-кода у YouTube...".into(),
+                                });
+                                let http_lg = http.clone();
+                                let sid_lg = cfg.lounge_screen_id.clone();
+                                let tx_lg = msg_tx.clone();
+                                std::thread::spawn(move || {
+                                    let res = lounge::request_pairing(&http_lg, &sid_lg, "RustTube (webOS)")
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx_lg.send(AsyncMsg::LoungePairingReady(res));
+                                });
+                            }
+                            11 => {
+                                cfg.web_remote_enabled = true;
+                                let _ = cfg.save(&cfg_path);
+                                if web_remote_server.is_none() {
+                                    let tx_rem = msg_tx.clone();
+                                    if let Ok(srv) = devmode::LocalPairingServer::start_with_remote(move |cmd| {
+                                        let _ = tx_rem.send(AsyncMsg::RemoteCmd(cmd));
+                                    }) {
+                                        web_remote_server = Some(srv);
+                                    }
+                                }
+                                if let Some(ref srv) = web_remote_server {
+                                    devmode_modal_info = Some(DevModeModalInfo {
+                                        local_url: srv.local_url.clone(),
+                                        status_text: "Откройте адрес на телефоне в той же Wi-Fi сети".into(),
+                                        is_web_remote: true,
+                                    });
+                                } else {
+                                    sb_toast = Some(("Не удалось запустить веб-пульт".into(), Instant::now()));
+                                }
+                            }
+                            12 => {
+                                cfg.abr_enabled = !cfg.abr_enabled;
+                                let _ = cfg.save(&cfg_path);
+                                sb_toast = Some((format!("Адаптивное качество (ABR): {}", if cfg.abr_enabled { "Вкл" } else { "Выкл" }), Instant::now()));
+                            }
+                            13 => {
+                                cfg.ryd_enabled = !cfg.ryd_enabled;
+                                let _ = cfg.save(&cfg_path);
+                                sb_toast = Some((format!("Return YouTube Dislike: {}", if cfg.ryd_enabled { "Вкл" } else { "Выкл" }), Instant::now()));
+                            }
+                            14 => {
+                                cfg.dearrow_enabled = !cfg.dearrow_enabled;
+                                let _ = cfg.save(&cfg_path);
+                                sb_toast = Some((format!("DeArrow: {}", if cfg.dearrow_enabled { "Вкл" } else { "Выкл" }), Instant::now()));
                             }
                             _ => {}
                         }
@@ -1819,7 +2206,15 @@ fn main() {
                         last_watchtime_pos = pos_secs;
                         last_watchtime_sent = Instant::now();
                     }
-                    if loop_mode == LoopMode::SingleVideo {
+                    if sleep_timer_preset == SleepTimerPreset::EndOfVideo {
+                        let _ = player.pause();
+                        sleep_timer_preset = SleepTimerPreset::Off;
+                        sleep_timer_deadline = None;
+                        autoplay_started = None;
+                        osd_force_hidden = false;
+last_osd_activity = Instant::now();
+                        sb_toast = Some(("Таймер сна: воспроизведение остановлено".into(), Instant::now()));
+                    } else if loop_mode == LoopMode::SingleVideo {
                         let _ = player.seek_absolute(0.0);
                         let _ = player.play();
                     } else if cfg.autoplay_next && !watch_queue.is_empty() {
@@ -1984,6 +2379,111 @@ fn main() {
         #[cfg(not(feature = "sponsorblock"))]
         let sb_prompt_txt: Option<String> = None;
 
+        // 1. Sleep timer deadline check
+        if let Some(dl_at) = sleep_timer_deadline {
+            if Instant::now() >= dl_at {
+                sleep_timer_deadline = None;
+                sleep_timer_preset = SleepTimerPreset::Off;
+                autoplay_started = None;
+                if nav.screen == ActiveScreen::Watch {
+                    let _ = player.pause();
+                    osd_force_hidden = false;
+last_osd_activity = Instant::now();
+                }
+                sb_toast = Some(("Таймер сна: воспроизведение остановлено".into(), Instant::now()));
+            }
+        }
+        let sleep_timer_label_owned: Option<String> = match sleep_timer_preset {
+            SleepTimerPreset::Off => None,
+            SleepTimerPreset::EndOfVideo => Some("До конца".into()),
+            _ => sleep_timer_deadline.map(|dl_at| {
+                let rem = dl_at.saturating_duration_since(Instant::now()).as_secs();
+                format!("{}м", (rem + 59) / 60)
+            }),
+        };
+
+        // 2. ABR evaluation (once per second during active Watch playback)
+        if nav.screen == ActiveScreen::Watch
+            && cfg.abr_enabled
+            && !audio_only
+            && pstate == PlaybackState::Playing
+            && last_abr_tick.elapsed() >= Duration::from_secs(1)
+        {
+            let dt_abr = last_abr_tick.elapsed().as_secs_f64();
+            last_abr_tick = Instant::now();
+            if let Some(ref info) = active_watch {
+                if !info.is_live {
+                    let (stalls, kbps) = player.abr_metrics();
+                    let cur_br_kbps = info
+                        .video_streams
+                        .iter()
+                        .filter(|vs| vs.height <= abr_ctrl.current_height)
+                        .max_by_key(|vs| vs.height)
+                        .map(|vs| (vs.bitrate / 1000) as u32)
+                        .unwrap_or(0);
+                    let elapsed_play = playback_started_at.elapsed().as_secs_f64();
+                    match abr_ctrl.evaluate(elapsed_play, dt_abr, stalls, kbps, cur_br_kbps) {
+                        AbrDecision::StepDown(new_h) => {
+                            let pos = player.position_secs();
+                            let _ = player.open_playback_with_audio(info.clone(), new_h, Some(active_audio_idx));
+                            if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                            sb_toast = Some((format!("Автокачество: понижено до {}p (слабая сеть)", new_h), Instant::now()));
+                        }
+                        AbrDecision::StepUp(new_h) => {
+                            let pos = player.position_secs();
+                            let _ = player.open_playback_with_audio(info.clone(), new_h, Some(active_audio_idx));
+                            if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                            sb_toast = Some((format!("Автокачество: повышено до {}p", new_h), Instant::now()));
+                        }
+                        AbrDecision::Hold => {}
+                    }
+                }
+            }
+        }
+
+        // 3. Storyboard seek preview sheet fetch & tile crop
+        if nav.screen == ActiveScreen::Watch && matches!(nav.focus, FocusZone::PlayerSeekbar) {
+            if let Some(ref info) = active_watch {
+                if let Some(ref sb_spec) = info.storyboard {
+                    if let Some(frame) = sb_spec.frame_at(pos_secs, info.length_secs) {
+                        let key_tuple = (frame.sheet_url.clone(), frame.col, frame.row);
+                        if let Some(sheet) = storyboard_sheets.get(&frame.sheet_url) {
+                            if last_storyboard_key.as_ref() != Some(&key_tuple) {
+                                let tile_w = if frame.cols > 0 { sheet.width / frame.cols } else { frame.frame_width };
+                                let tile_h = if frame.rows > 0 { sheet.height / frame.rows } else { frame.frame_height };
+                                if let Some(cropped) = rusttube_core::jpeg::crop_rgba(
+                                    sheet,
+                                    frame.col * tile_w,
+                                    frame.row * tile_h,
+                                    tile_w,
+                                    tile_h,
+                                ) {
+                                    if let Some(ref mut gl) = gles { let _ = gl.upload_image("__storyboard_preview", &cropped); }
+                                    last_storyboard_key = Some(key_tuple);
+                                    storyboard_preview_ready = true;
+                                }
+                            }
+                        } else if !storyboard_inflight.contains(&frame.sheet_url) {
+                            storyboard_inflight.insert(frame.sheet_url.clone());
+                            let http_sb = http.clone();
+                            let url_sb = frame.sheet_url.clone();
+                            let tx_sb = msg_tx.clone();
+                            std::thread::spawn(move || {
+                                let req = rusttube_core::http::HttpRequest::get(&url_sb).with_timeout_ms(5_000);
+                                if let Ok(resp) = http_sb.execute(&req) {
+                                    if resp.status == 200 {
+                                        if let Some(img) = rusttube_core::jpeg::decode_jpeg_rgba(&resp.body) {
+                                            let _ = tx_sb.send(AsyncMsg::StoryboardSheetReady(url_sb, img));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         let watch_state = active_watch.as_ref().map(|info| WatchOverlayState {
             info,
             position_secs: pos_secs,
@@ -2021,6 +2521,7 @@ fn main() {
             .map(|s| store.is_liked(&s.video_id))
             .unwrap_or(false);
 
+
         let panel_data = PanelData {
             panel: active_panel,
             selected_idx: panel_idx,
@@ -2042,6 +2543,10 @@ fn main() {
             is_watch_later: is_wl,
             is_subscribed: is_sub,
             position_secs: pos_secs,
+            sleep_timer_label: sleep_timer_label_owned.as_deref(),
+            sleep_timer_idx: SleepTimerPreset::ALL.iter().position(|&p| p == sleep_timer_preset).unwrap_or(0),
+            audio_only,
+            ryd_dislikes_text: ryd_dislikes_text.as_deref(),
         };
 
         let extra = FrameExtra {
@@ -2070,6 +2575,11 @@ fn main() {
             search_filter,
             anim: Some(&ui_anim),
             devmode_modal: devmode_modal_info.as_ref(),
+            lounge_modal: lounge_modal_info.as_ref(),
+            storyboard_preview_key: if storyboard_preview_ready { Some("__storyboard_preview") } else { None },
+            ryd_dislikes_text: ryd_dislikes_text.as_deref(),
+            sleep_timer_label: sleep_timer_label_owned.as_deref(),
+            audio_only,
         };
 
         build_frame(&mut dl, &nav, &cfg, &feed, &search_query, watch_state.as_ref(), &extra);

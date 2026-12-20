@@ -94,6 +94,7 @@ pub trait MediaBackend: Send {
     fn buffered_secs(&self) -> f64;
     fn state(&self) -> PlaybackState;
     fn last_error(&self) -> Option<String>;
+    fn abr_metrics(&self) -> (u32, u32) { (0, 0) }
     fn stop(&mut self) -> Result<()>;
 }
 
@@ -171,4 +172,144 @@ impl PlayerController {
     pub fn state(&self) -> PlaybackState { self.backend.state() }
     pub fn is_paused(&self) -> bool { self.backend.state() == PlaybackState::Paused }
     pub fn last_error(&self) -> Option<String> { self.backend.last_error() }
+    pub fn abr_metrics(&self) -> (u32, u32) { self.backend.abr_metrics() }
+}
+
+/// Adaptive Bitrate (ABR) controller for LG webOS 3.5.
+/// Monitors buffer stalls and download throughput, stepping quality down on
+/// unstable Wi-Fi and cautiously stepping back up after sustained smooth playback.
+#[derive(Debug, Clone)]
+pub struct AbrController {
+    pub ceiling_height: u32,
+    pub current_height: u32,
+    last_stall_count: u32,
+    recent_stalls: Vec<f64>,
+    low_bw_streak: u32,
+    smooth_secs: f64,
+    last_switch_secs: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbrDecision {
+    Hold,
+    StepDown(u32),
+    StepUp(u32),
+}
+
+const ABR_LADDER: [u32; 5] = [1080, 720, 480, 360, 240];
+
+impl AbrController {
+    pub fn new(ceiling_height: u32) -> Self {
+        let ceil = if ceiling_height == 0 { 1080 } else { ceiling_height };
+        Self {
+            ceiling_height: ceil,
+            current_height: ceil,
+            last_stall_count: 0,
+            recent_stalls: Vec::new(),
+            low_bw_streak: 0,
+            smooth_secs: 0.0,
+            last_switch_secs: -100.0,
+        }
+    }
+
+    pub fn reset(&mut self, ceiling_height: u32) {
+        *self = Self::new(ceiling_height);
+    }
+
+    /// Evaluates ABR state once per second during active playback.
+    /// `now_secs`: monotonic playback clock; `stall_count`: cumulative backend stalls;
+    /// `measured_kbps`: recent chunk throughput; `stream_bitrate_kbps`: current video stream bitrate.
+    pub fn evaluate(
+        &mut self,
+        now_secs: f64,
+        dt_secs: f64,
+        stall_count: u32,
+        measured_kbps: u32,
+        stream_bitrate_kbps: u32,
+    ) -> AbrDecision {
+        if stall_count > self.last_stall_count {
+            let delta = stall_count - self.last_stall_count;
+            self.last_stall_count = stall_count;
+            for _ in 0..delta.min(4) {
+                self.recent_stalls.push(now_secs);
+            }
+            self.smooth_secs = 0.0;
+        }
+        // Keep stalls within 30s sliding window
+        self.recent_stalls.retain(|&t| now_secs - t <= 30.0);
+
+        if measured_kbps > 0 && stream_bitrate_kbps > 0 {
+            if (measured_kbps as f64) < (stream_bitrate_kbps as f64) * 1.10 {
+                self.low_bw_streak += 1;
+                self.smooth_secs = 0.0;
+            } else {
+                self.low_bw_streak = 0;
+                if self.recent_stalls.is_empty() {
+                    self.smooth_secs += dt_secs.max(0.0);
+                }
+            }
+        } else if self.recent_stalls.is_empty() {
+            self.smooth_secs += dt_secs.max(0.0);
+        }
+
+        // Cooldown of 20s between quality switches to prevent oscillation
+        if now_secs - self.last_switch_secs < 20.0 {
+            return AbrDecision::Hold;
+        }
+
+        // Step down on >= 2 stalls in 30s OR 3 consecutive low-throughput seconds
+        if self.recent_stalls.len() >= 2 || self.low_bw_streak >= 3 {
+            if let Some(&lower) = ABR_LADDER.iter().find(|&&h| h < self.current_height) {
+                self.current_height = lower;
+                self.recent_stalls.clear();
+                self.low_bw_streak = 0;
+                self.smooth_secs = 0.0;
+                self.last_switch_secs = now_secs;
+                return AbrDecision::StepDown(lower);
+            }
+        }
+
+        // Cautious step up after 90s smooth playback & ample headroom
+        let bw_ok = measured_kbps == 0
+            || stream_bitrate_kbps == 0
+            || (measured_kbps as f64) > (stream_bitrate_kbps as f64) * 1.85;
+        if self.current_height < self.ceiling_height && self.smooth_secs >= 90.0 && bw_ok {
+            if let Some(&higher) = ABR_LADDER
+                .iter()
+                .rev()
+                .find(|&&h| h > self.current_height && h <= self.ceiling_height)
+            {
+                self.current_height = higher;
+                self.smooth_secs = 0.0;
+                self.last_switch_secs = now_secs;
+                return AbrDecision::StepUp(higher);
+            }
+        }
+
+        AbrDecision::Hold
+    }
+}
+
+#[cfg(test)]
+mod abr_tests {
+    use super::*;
+
+    #[test]
+    fn test_abr_steps_down_on_stalls_and_steps_up_after_smooth_playback() {
+        let mut abr = AbrController::new(1080);
+        assert_eq!(abr.evaluate(1.0, 1.0, 1, 2000, 3500), AbrDecision::Hold);
+        assert_eq!(abr.evaluate(5.0, 1.0, 2, 1800, 3500), AbrDecision::StepDown(720));
+        // Cooldown prevents immediate second switch
+        assert_eq!(abr.evaluate(10.0, 1.0, 4, 500, 2000), AbrDecision::Hold);
+        // Sustained smooth playback >= 90s with healthy throughput steps back up
+        let mut decision = AbrDecision::Hold;
+        for sec in 45..150 {
+            let d = abr.evaluate(sec as f64, 1.0, 4, 6000, 2000);
+            if d != AbrDecision::Hold {
+                decision = d;
+                break;
+            }
+        }
+        assert_eq!(decision, AbrDecision::StepUp(1080));
+    }
 }

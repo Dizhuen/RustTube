@@ -232,6 +232,13 @@ use rusttube_sponsorblock::SponsorSegment;
 pub struct DevModeModalInfo {
     pub local_url: String,
     pub status_text: String,
+    pub is_web_remote: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoungeModalInfo {
+    pub formatted_code: String,
+    pub status_text: String,
 }
 
 pub mod theme {
@@ -771,7 +778,7 @@ pub mod navigation {
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
                 },
-                FocusZone::SettingsList { index } => { let max_rows = if self.settings_tab == 1 { 5 } else { 10 }; match key {
+                FocusZone::SettingsList { index } => { let max_rows = if self.settings_tab == 1 { 5 } else { 15 }; match key {
                     RemoteKey::Up if index > 0 => self.focus = FocusZone::SettingsList { index: index - 1 },
                     RemoteKey::Down if index + 1 < max_rows => self.focus = FocusZone::SettingsList { index: index + 1 },
                     RemoteKey::Right if self.settings_tab == 0 => { self.settings_tab = 1; self.focus = FocusZone::SettingsList { index: index.min(4) }; } RemoteKey::Left if self.settings_tab == 1 => { self.settings_tab = 0; self.focus = FocusZone::SettingsList { index: index.min(8) }; } RemoteKey::Left | RemoteKey::Back => {
@@ -997,6 +1004,11 @@ pub mod screens {
         pub search_filter: SearchFilter,
         pub anim: Option<&'a crate::animation::UiAnimState>,
         pub devmode_modal: Option<&'a DevModeModalInfo>,
+        pub lounge_modal: Option<&'a LoungeModalInfo>,
+        pub storyboard_preview_key: Option<&'a str>,
+        pub ryd_dislikes_text: Option<&'a str>,
+        pub sleep_timer_label: Option<&'a str>,
+        pub audio_only: bool,
     }
 
     impl<'a> Default for FrameExtra<'a> {
@@ -1023,6 +1035,11 @@ pub mod screens {
                 search_filter: SearchFilter::All,
                 anim: None,
                 devmode_modal: None,
+                lounge_modal: None,
+                storyboard_preview_key: None,
+                ryd_dislikes_text: None,
+                sleep_timer_label: None,
+                audio_only: false,
             }
         }
     }
@@ -1281,6 +1298,25 @@ pub mod screens {
         }
     }
 
+
+    fn draw_lounge_modal(dl: &mut DrawList, lm: &LoungeModalInfo) {
+        dl.rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, [0x00, 0x00, 0x00, 0xCC]);
+        let mw = 980.0;
+        let mh = 420.0;
+        let mx = (LOGICAL_WIDTH - mw) * 0.5;
+        let my = (LOGICAL_HEIGHT - mh) * 0.5;
+        dl.rounded_rect(mx, my, mw, mh, 24.0, [0x1C, 0x1C, 0x1C, 0xFF], Some((2.0, DIVIDER)));
+        dl.text(mx + 48.0, my + 44.0, 32.0, TEXT_PRIMARY, true, "Связь с телефоном по ТВ-коду (YouTube Cast)");
+        dl.text(mx + 48.0, my + 102.0, 21.0, TEXT_SECONDARY, false, "1. Откройте YouTube на телефоне → Настройки → Просмотр на телевизоре");
+        dl.text(mx + 48.0, my + 138.0, 21.0, TEXT_SECONDARY, false, "2. Выберите «Связать с помощью ТВ-кода» и введите код ниже:");
+        dl.rounded_rect(mx + 48.0, my + 190.0, mw - 96.0, 96.0, 16.0, BG_SURFACE, Some((2.0, YT_RED)));
+        let code_txt = if lm.formatted_code.is_empty() { "Получение ТВ-кода..." } else { lm.formatted_code.as_str() };
+        let cw = measure_text(code_txt, 46.0, true);
+        dl.text(mx + (mw - cw) * 0.5, my + 216.0, 46.0, TEXT_PRIMARY, true, code_txt);
+        dl.text(mx + 48.0, my + 314.0, 20.0, TEXT_SECONDARY, false, &lm.status_text);
+        dl.text(mx + 48.0, my + 360.0, 18.0, TEXT_MUTED, false, "Нажмите Назад, чтобы закрыть (связь продолжит работать в фоне)");
+    }
+
     fn draw_devmode_modal(dl: &mut DrawList, dm: &DevModeModalInfo) {
         dl.rounded_rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, 0.0, [0, 0, 0, 185], None);
         let mw = 1060.0;
@@ -1290,9 +1326,11 @@ pub mod screens {
         dl.rounded_rect(mx, my, mw, mh, 24.0, [0x18, 0x18, 0x18, 0xF5], Some((3.0, FOCUS_RING)));
 
         let left_w = 540.0;
-        dl.text(mx + 44.0, my + 44.0, 30.0, TEXT_PRIMARY, true, "Продление LG DevMode");
+        let modal_title = if dm.is_web_remote { "Веб-пульт и поиск с телефона" } else { "Продление LG DevMode" };
+        dl.text(mx + 44.0, my + 44.0, 30.0, TEXT_PRIMARY, true, modal_title);
         dl.text(mx + 44.0, my + 110.0, 21.0, TEXT_SECONDARY, false, "1. Откройте ссылку или QR на телефоне");
-        dl.text(mx + 44.0, my + 146.0, 21.0, TEXT_SECONDARY, false, "2. Вставьте ссылку ResetDevModeSession.dev или токен");
+        let step2 = if dm.is_web_remote { "2. Вводите поиск, ссылки YouTube или управляйте плеером" } else { "2. Вставьте ссылку ResetDevModeSession.dev или токен" };
+        dl.text(mx + 44.0, my + 146.0, 21.0, TEXT_SECONDARY, false, step2);
         dl.rounded_rect(mx + 44.0, my + 196.0, left_w, 84.0, 16.0, BG_CANVAS, Some((1.5, DIVIDER)));
         dl.text_clipped(mx + 64.0, my + 224.0, 25.0, TEXT_PRIMARY, true, &dm.local_url, left_w - 40.0);
         dl.text_clipped(mx + 44.0, my + 314.0, 22.0, TEXT_PRIMARY, false, &dm.status_text, left_w);
@@ -1863,6 +1901,14 @@ pub mod screens {
             let ph = 36.0;
             let px = (knob_x - pw * 0.5).clamp(bar_x, bar_x + bar_w - pw);
             let py = bar_top - ph - 46.0;
+            if let Some(sb_key) = extra.storyboard_preview_key {
+                let sw = 240.0;
+                let sh = 135.0;
+                let sx = (knob_x - sw * 0.5).clamp(bar_x, bar_x + bar_w - sw);
+                let sy = py - sh - 12.0;
+                dl.rounded_rect(sx - 3.0, sy - 3.0, sw + 6.0, sh + 6.0, 12.0, mul_a([0x10, 0x10, 0x10, 0xF0], osd_t), Some((2.0, mul_a(FOCUS_RING, osd_t))));
+                dl.image(sb_key, sx, sy, sw, sh, 10.0);
+            }
             dl.rounded_rect(px, py, pw, ph, 12.0, mul_a([0x18, 0x18, 0x18, 0xF5], osd_t), Some((1.0, mul_a([0xFF, 0xFF, 0xFF, 0x2A], osd_t))));
             dl.text_clipped(px + 14.0, py + 7.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &pill_txt, pw - 28.0);
         }
@@ -1919,9 +1965,13 @@ pub mod screens {
         dl.rounded_rect(cap_x, ctrl_cy - cap_h * 0.5, cap_w, cap_h, 31.0, glass_bg, glass_stroke);
 
         let chat_lbl = if w.info.is_live { "Чат эфира" } else { "Комментарии" };
+        let dislike_lbl = match extra.ryd_dislikes_text {
+            Some(c) if !c.is_empty() => format!("Не нравится ({})", c),
+            _ => "Не нравится".to_string(),
+        };
         let right_btns: [(usize, IconKind, &str, Option<Rgba>); 6] = [
             (5, IconKind::ThumbUp, if is_liked { "Нравится ✓" } else { "Нравится" }, if is_liked { Some(YT_RED) } else { None }),
-            (6, IconKind::ThumbDown, "Не нравится", None),
+            (6, IconKind::ThumbDown, &dislike_lbl, None),
             (7, IconKind::Subscriptions, chat_lbl, None),
             (8, IconKind::Subtitles, "Субтитры", if w.subtitles_enabled { Some(YT_RED) } else { None }),
             (9, IconKind::Playlist, if is_wl { "В списке ✓" } else { "Сохранить" }, if is_wl { Some(YT_RED) } else { None }),
@@ -1960,6 +2010,15 @@ pub mod screens {
                     dl.gradient_rect(cx, strip_y, card_w, card_h, 16.0, mul_a([0x2A, 0x2D, 0x36, 235], osd_t), mul_a([0x17, 0x19, 0x1F, 235], osd_t)); } } for (i, _rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.gradient_rect(cx, strip_y, card_w, 64.0, 0.0, mul_a([0, 0, 0, 120], osd_t), [0, 0, 0, 0]); } for (i, rv) in w.info.related_videos.iter().take(4).enumerate() { let cx = 84.0 + (i as f32) * (card_w + gap); dl.text_clipped(cx + 14.0, strip_y + 14.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &rv.title, card_w - 28.0); if let Some(ref dur) = rv.duration_text { if !dur.is_empty() { let bw = measure_text(dur, 18.0, true) + 18.0; dl.rounded_rect(cx + card_w - bw - 10.0, strip_y + card_h - 38.0, bw, 28.0, 6.0, mul_a(BG_BADGE_DURATION, osd_t), None); dl.text(cx + card_w - bw - 1.0, strip_y + card_h - 33.0, 18.0, mul_a(TEXT_PRIMARY, osd_t), true, dur); } } }
         }
 
+        if let Some(st_lbl) = extra.sleep_timer_label {
+            if osd_t > 0.1 {
+                let txt = format!("Сон: {}", st_lbl);
+                let tw = measure_text(&txt, 20.0, true) + 28.0;
+                let bx = LOGICAL_WIDTH - 84.0 - tw;
+                dl.rounded_rect(bx, 42.0, tw, 38.0, 19.0, mul_a(BG_TOAST, osd_t), Some((1.5, mul_a([0xFF, 0xFF, 0xFF, 0x33], osd_t))));
+                dl.text(bx + 14.0, 51.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &txt);
+            }
+        }
         if let Some(pd) = pd {
             if pd.show_up_next { crate::panels::draw_up_next_shelf(dl, &w.info.related_videos, pd.up_next_idx); }
             if pd.panel != crate::panels::PlayerPanel::None { crate::panels::draw_player_panel(dl, w.info, cfg, pd); }
@@ -1991,7 +2050,7 @@ pub mod screens {
         let acc_desc = extra.account_name.map(|a| format!("Выполнен вход: {} (нажмите OK для смены аккаунта)", a)).unwrap_or_else(|| "Нажмите OK для выбора аккаунта или входа через youtube.com/activate".into());
         let autoplay_desc = if cfg.autoplay_next { "Включено — переход к следующему видео через 5 сек." } else { "Выключено (нажмите OK)" };
 
-        if nav.settings_tab == 0 { let items: [(&str, &str); 10] = [
+        if nav.settings_tab == 0 { let items: [(&str, &str); 15] = [
             ("Аккаунт YouTube", &acc_desc),
             ("SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро" } else { "Выключен (нажмите OK)" }),
             ("Блокировка рекламы", "Включена постоянно (нулевое внедрение рекламы)"),
@@ -2002,6 +2061,11 @@ pub mod screens {
             ("История и кэш", "Нажмите OK для очистки локальной истории просмотра"),
             ("О приложении / Выход", &about_desc),
             ("Продление DevMode", if cfg.devmode_renew_url.is_empty() { "Не настроено" } else { "Активно (QR)" }),
+            ("Связь по ТВ-коду", if cfg.lounge_screen_id.is_empty() { "Нажмите OK для привязки телефона (YouTube Cast)" } else { "Готово (нажмите OK, чтобы показать ТВ-код)" }),
+            ("Веб-пульт и поиск с телефона", if cfg.web_remote_enabled { "Активен (нажмите OK для QR-кода и адреса)" } else { "Выключен (нажмите OK для запуска)" }),
+            ("Адаптивное качество (ABR)", if cfg.abr_enabled { "Включено — автопонижение при слабой сети" } else { "Выключено (нажмите OK)" }),
+            ("Return YouTube Dislike", if cfg.ryd_enabled { "Включено — отображение счётчика дизлайков" } else { "Выключено (нажмите OK)" }),
+            ("DeArrow (без кликбейта)", if cfg.dearrow_enabled { "Включено — очистка заголовков видео" } else { "Выключено (нажмите OK)" }),
         ];
 
         let focused_idx = match nav.focus {
@@ -2063,6 +2127,9 @@ pub mod screens {
         }
         if let Some(dm) = extra.devmode_modal {
             draw_devmode_modal(dl, dm);
+        }
+        if let Some(lm) = extra.lounge_modal {
+            draw_lounge_modal(dl, lm);
         }
     }
 
