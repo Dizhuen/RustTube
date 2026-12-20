@@ -93,19 +93,80 @@ pub const SB_CATS: [(&str, &str, [u8; 4]); 8] = [
     ("filler", "Филлер / Отступление", [0x73, 0x00, 0xFF, 0xFF]),
 ];
 
+pub fn sponsor_category_label_ru(cat: &str) -> &'static str {
+    match cat {
+        "sponsor" => "Спонсор",
+        "selfpromo" => "Самореклама",
+        "interaction" => "Интерактив",
+        "intro" => "Интро",
+        "outro" => "Аутро",
+        "preview" => "Тизер",
+        "music_offtopic" => "Немузыкальный фрагмент",
+        "filler" => "Филлер",
+        _ => "Сегмент",
+    }
+}
+
+pub fn sponsor_category_color(cat: &str) -> Rgba {
+    for &(k, _, col) in &SB_CATS {
+        if k == cat {
+            return col;
+        }
+    }
+    [0x00, 0xD4, 0x00, 0xFF]
+}
+
+fn mul_a_col(c: Rgba, factor: f32) -> Rgba {
+    [
+        c[0],
+        c[1],
+        c[2],
+        ((c[3] as f32) * factor).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn wrap_two_lines_panel<'a>(text: &'a str, font_size: f32, bold: bool, max_w: f32) -> (&'a str, &'a str) {
+    if measure_text(text, font_size, bold) <= max_w {
+        return (text, "");
+    }
+    let mut split_at = 0usize;
+    let mut last_space = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        if ch.is_whitespace() {
+            last_space = idx;
+        }
+        if measure_text(&text[..end], font_size, bold) > max_w {
+            split_at = if last_space > 0 { last_space } else { idx.max(1) };
+            break;
+        }
+    }
+    if split_at == 0 || split_at >= text.len() {
+        return (text, "");
+    }
+    (text[..split_at].trim_end(), text[split_at..].trim_start())
+}
+
 pub fn draw_player_panel(
     dl: &mut DrawList,
     info: &PlaybackInfo,
     cfg: &AppConfig,
     pd: &PanelData<'_>,
+    slide_t: f32,
+    focus_pop: f32,
 ) {
-    if pd.panel == PlayerPanel::None {
+    if pd.panel == PlayerPanel::None && slide_t <= 0.01 {
         return;
     }
-    let px = 1320.0;
+    let t = slide_t.clamp(0.0, 1.0);
+    let _ = focus_pop;
     let pw = 600.0;
-    dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x18, 0x18, 0x18, 0xF5], None);
-    dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, DIVIDER, None);
+    let px = 1320.0 + (1.0 - t) * (pw + 24.0);
+    if t > 0.02 {
+        dl.rect(0.0, 0.0, px.max(0.0), LOGICAL_HEIGHT, mul_a_col([0, 0, 0, 110], t));
+    }
+    dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x16, 0x16, 0x16, 0xF7], None);
+    dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, mul_a_col(DIVIDER, t), None);
     let header_title = if pd.panel == PlayerPanel::Chapters && !info.chapters.is_empty() { format!("Эпизоды ({})", info.chapters.len()) } else { pd.panel.title_ru().to_string() }; dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, header_title);
     dl.text(px + 36.0, 92.0, 18.0, TEXT_SECONDARY, false, "Вверх/Вниз выбор • OK применить • Назад закрыть");
 
@@ -460,30 +521,225 @@ fn draw_panel_row(dl: &mut DrawList, x: f32, y: f32, w: f32, label: &str, checke
     dl.text(x + 20.0, y + 16.0, 21.0, fg, focused || checked, format!("{}{}", prefix, label));
 }
 
-/// Horizontal "Далее и похожие видео" shelf shown when pressing Down during playback.
-pub fn draw_up_next_shelf(dl: &mut DrawList, items: &[VideoItem], selected_idx: usize) {
-    if items.is_empty() { return; }
-    let y0 = 720.0;
-    dl.rounded_rect(0.0, y0 - 28.0, LOGICAL_WIDTH, LOGICAL_HEIGHT - (y0 - 28.0), 0.0, [0x0A, 0x0A, 0x0A, 0xEC], None);
-    dl.text(96.0, y0 - 6.0, 24.0, TEXT_PRIMARY, true, "Далее и похожие видео");
-    let scroll = selected_idx.saturating_sub(2);
-    for (vis, item) in items.iter().enumerate().skip(scroll).take(4) {
-        let col = vis - scroll;
-        let cx = 96.0 + col as f32 * 440.0;
-        let cy = y0 + 36.0;
-        let cw = 412.0;
-        let ch = 232.0;
-        let focused = vis == selected_idx;
+/// Smooth-scrolling horizontal "Далее и похожие видео" shelf styled identically to Home menu cards
+/// with smooth vertical lift (`lift_t`), smooth horizontal scroll (`scroll_x`), and spring focus pop (`focus_pop`).
+pub fn draw_up_next_shelf(
+    dl: &mut DrawList,
+    items: &[VideoItem],
+    selected_idx: usize,
+    osd_t: f32,
+    lift_t: f32,
+    scroll_x: f32,
+    focus_pop: f32,
+    live_lbl: &str,
+    mix_lbl: &str,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let vis_alpha = osd_t.max(lift_t).clamp(0.0, 1.0);
+    if vis_alpha <= 0.02 {
+        return;
+    }
+    let lift = lift_t.clamp(0.0, 1.0);
+    // Peek cleanly at bottom (y=866) when OSD is open, smoothly lift to y=604 when focused
+    let y0 = 866.0 + (1.0 - vis_alpha) * 220.0 - lift * 262.0;
+
+    // Smooth dark gradient scrim when lifted (never a harsh flat black box)
+    if lift > 0.02 {
+        dl.gradient_rect(
+            0.0,
+            (y0 - 150.0).max(0.0),
+            LOGICAL_WIDTH,
+            LOGICAL_HEIGHT - (y0 - 150.0).max(0.0),
+            0.0,
+            [0, 0, 0, 0],
+            mul_a_col([0x0A, 0x0A, 0x0A, 246], lift),
+        );
+    }
+
+    let left_margin = 84.0;
+    let title_alpha = vis_alpha * (0.72 + 0.28 * lift);
+    dl.text(
+        left_margin,
+        y0,
+        28.0,
+        mul_a_col(TEXT_PRIMARY, title_alpha),
+        true,
+        "Далее и похожие видео",
+    );
+
+    if lift > 0.15 {
+        let count_txt = format!("{} / {}", (selected_idx + 1).min(items.len()), items.len());
+        let title_w = measure_text("Далее и похожие видео", 28.0, true);
+        let cw_badge = measure_text(&count_txt, 18.0, true) + 22.0;
+        let bx = left_margin + title_w + 18.0;
+        dl.rounded_rect(
+            bx,
+            y0 + 3.0,
+            cw_badge,
+            28.0,
+            14.0,
+            mul_a_col([0xFF, 0xFF, 0xFF, 0x1E], lift),
+            None,
+        );
+        dl.text(
+            bx + 11.0,
+            y0 + 8.0,
+            18.0,
+            mul_a_col(TEXT_PRIMARY, lift),
+            true,
+            &count_txt,
+        );
+
+        let hint = "◀ ▶ прокрутка  •  OK смотреть  •  ▲ к плееру";
+        let hw = measure_text(hint, 18.0, false);
+        dl.text(
+            LOGICAL_WIDTH - left_margin - hw,
+            y0 + 8.0,
+            18.0,
+            mul_a_col(TEXT_SECONDARY, lift * 0.9),
+            false,
+            hint,
+        );
+    } else if osd_t > 0.25 {
+        let hint = "▼ открыть список";
+        let hw = measure_text(hint, 19.0, false);
+        dl.text(
+            LOGICAL_WIDTH - left_margin - hw,
+            y0 + 6.0,
+            19.0,
+            mul_a_col(TEXT_SECONDARY, osd_t * 0.8),
+            false,
+            hint,
+        );
+    }
+
+    let card_w = 420.0;
+    let card_h = 236.0;
+    let card_gap = 28.0;
+    let step_x = card_w + card_gap;
+    let card_y = y0 + 48.0;
+    let pop_curve = crate::animation::ease_out_back(focus_pop.clamp(0.0, 1.0));
+
+    // Render all cards within horizontal viewport bounds (smooth left/right partial peek)
+    for (idx, item) in items.iter().enumerate() {
+        let cx = left_margin + ((idx as f32) - scroll_x) * step_x;
+        if cx + card_w < -40.0 || cx > LOGICAL_WIDTH + 40.0 {
+            continue;
+        }
+        let focused = lift > 0.35 && idx == selected_idx;
+        let pad = if focused { 5.0 * pop_curve * lift } else { 0.0 };
+        let pad_y = pad * (card_h / card_w);
+        let rx = cx - pad;
+        let ry = card_y - pad_y;
+        let rw = card_w + pad * 2.0;
+        let rh = card_h + pad_y * 2.0;
+
+        // Card background + thumbnail (exact Home menu styling)
+        dl.rounded_rect(rx, ry, rw, rh, 16.0, mul_a_col([0x1E, 0x20, 0x26, 0xFF], vis_alpha), None);
+        if !item.thumbnail_url.is_empty() {
+            dl.image(&item.video_id, rx, ry, rw, rh, 16.0);
+        } else {
+            dl.gradient_rect(
+                rx,
+                ry,
+                rw,
+                rh,
+                16.0,
+                mul_a_col([0x2A, 0x2D, 0x36, 0xFF], vis_alpha),
+                mul_a_col([0x17, 0x19, 0x1F, 0xFF], vis_alpha),
+            );
+        }
+        dl.gradient_rect(
+            rx,
+            ry + rh - 58.0,
+            rw,
+            58.0,
+            16.0,
+            [0, 0, 0, 0],
+            mul_a_col([0, 0, 0, 140], vis_alpha),
+        );
+
+        // Watched progress bar
+        if item.watched_progress > 0.01 {
+            dl.rounded_rect(
+                rx + 8.0,
+                ry + rh - 7.0,
+                rw - 16.0,
+                4.0,
+                2.0,
+                mul_a_col([0xFF, 0xFF, 0xFF, 0x4D], vis_alpha),
+                None,
+            );
+            dl.rounded_rect(
+                rx + 8.0,
+                ry + rh - 7.0,
+                (rw - 16.0) * item.watched_progress.clamp(0.0, 1.0),
+                4.0,
+                2.0,
+                mul_a_col(YT_RED, vis_alpha),
+                None,
+            );
+        }
+
+        // LIVE / Mix / Duration badge
+        if item.is_live {
+            let bw = measure_text(live_lbl, 18.0, true) + 26.0;
+            dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 38.0, bw, 28.0, 6.0, mul_a_col(YT_LIVE_RED, vis_alpha), None);
+            dl.circle(rx + rw - bw, ry + rh - 24.0, 3.5, mul_a_col(TEXT_PRIMARY, vis_alpha));
+            dl.text(rx + rw - bw + 8.0, ry + rh - 33.0, 18.0, mul_a_col(TEXT_PRIMARY, vis_alpha), true, live_lbl);
+        } else if item.is_mix {
+            let bw = measure_text(mix_lbl, 18.0, true) + 18.0;
+            dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 38.0, bw, 28.0, 6.0, mul_a_col(BG_BADGE_DURATION, vis_alpha), None);
+            dl.text(rx + rw - bw - 1.0, ry + rh - 33.0, 18.0, mul_a_col(TEXT_PRIMARY, vis_alpha), true, mix_lbl);
+        } else if let Some(ref dur) = item.duration_text {
+            if !dur.is_empty() {
+                let bw = measure_text(dur, 19.0, true) + 18.0;
+                dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 38.0, bw, 28.0, 6.0, mul_a_col(BG_BADGE_DURATION, vis_alpha), None);
+                dl.text(rx + rw - bw - 1.0, ry + rh - 33.0, 19.0, mul_a_col(TEXT_PRIMARY, vis_alpha), true, dur);
+            }
+        }
+
+        // Crisp 4.5px pure white focus border (identical to Home menu)
         if focused {
-            dl.rounded_rect(cx - 4.0, cy - 4.0, cw + 8.0, ch + 8.0, 16.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
+            dl.rounded_rect(rx, ry, rw, rh, 16.0, [0, 0, 0, 0], Some((4.5, mul_a_col(FOCUS_RING, lift))));
         }
-        dl.image(&item.video_id, cx, cy, cw, ch, 12.0);
-        if let Some(dur) = &item.duration_text {
-            dl.rounded_rect(cx + cw - 78.0, cy + ch - 34.0, 68.0, 26.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(cx + cw - 70.0, cy + ch - 30.0, 16.0, TEXT_PRIMARY, true, dur);
+
+        // Clean 2-line title + channel + stats below thumbnail (fades in smoothly as shelf lifts)
+        if lift > 0.12 {
+            let meta_y = card_y + card_h + 14.0;
+            let text_w = card_w - 6.0;
+            let title_col = if focused {
+                mul_a_col(TEXT_PRIMARY, lift)
+            } else {
+                mul_a_col([0xD4, 0xD4, 0xD4, 0xFF], lift)
+            };
+            let (l1, l2) = wrap_two_lines_panel(&item.title, 23.0, true, text_w);
+            dl.text_clipped(cx, meta_y, 23.0, title_col, true, l1, text_w);
+            let sub_y = if !l2.is_empty() {
+                dl.text_clipped(cx, meta_y + 28.0, 23.0, title_col, true, l2, text_w);
+                meta_y + 62.0
+            } else {
+                meta_y + 34.0
+            };
+            if !item.channel_name.is_empty() {
+                dl.text_clipped(cx, sub_y, 19.0, mul_a_col(TEXT_SECONDARY, lift), false, &item.channel_name, text_w);
+            }
+            let mut stats = String::new();
+            if let Some(ref v) = item.views_text {
+                stats.push_str(v);
+            }
+            if let Some(ref pub_t) = item.published_text {
+                if !stats.is_empty() {
+                    stats.push_str(" • ");
+                }
+                stats.push_str(pub_t);
+            }
+            if !stats.is_empty() {
+                dl.text_clipped(cx, sub_y + 24.0, 18.0, mul_a_col(TEXT_SECONDARY, lift * 0.85), false, stats, text_w);
+            }
         }
-        dl.text(cx + 4.0, cy + ch + 10.0, 20.0, TEXT_PRIMARY, true, truncate_str(&item.title, 34));
-        dl.text(cx + 4.0, cy + ch + 38.0, 17.0, TEXT_SECONDARY, false, truncate_str(&item.channel_name, 34));
     }
 }
 
@@ -732,11 +988,67 @@ fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     out
 }
 
-pub fn draw_sponsor_prompt(dl: &mut DrawList, category: &str) {
-    let bx = 1360.0;
-    let by = 590.0;
-    let bw = 480.0;
-    let bh = 74.0;
-    dl.rounded_rect(bx, by, bw, bh, 37.0, [0x14, 0x14, 0x14, 0xEE], Some((2.5, FOCUS_RING)));
-    dl.text(bx + 28.0, by + 24.0, 22.0, TEXT_PRIMARY, true, format!("OK — Пропустить ({})", category));
+/// Sleek, non-intrusive YouTube TV "Пропустить" SponsorBlock chip with category accent dot,
+/// compact [OK] keycap, smooth slide/fade (`alpha`), and shrinking auto-hide progress bar (`progress`).
+pub fn draw_sponsor_prompt(dl: &mut DrawList, category: &str, alpha: f32, osd_t: f32, progress: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.02 {
+        return;
+    }
+    let label = format!("Пропустить: {}", sponsor_category_label_ru(category));
+    let accent = sponsor_category_color(category);
+    let text_w = measure_text(&label, 21.0, true);
+    let key_w = 50.0;
+    let bh = 54.0;
+    let bw = (38.0 + text_w + 18.0 + key_w + 18.0).clamp(260.0, 520.0);
+    let bx = LOGICAL_WIDTH - 64.0 - bw + (1.0 - a) * 28.0;
+    let by = 956.0 - osd_t.clamp(0.0, 1.0) * 344.0;
+
+    // Frosted dark glass pill with subtle hairline border
+    dl.rounded_rect(
+        bx,
+        by,
+        bw,
+        bh,
+        27.0,
+        mul_a_col([0x14, 0x14, 0x18, 0xE8], a),
+        Some((1.5, mul_a_col([0xFF, 0xFF, 0xFF, 0x38], a))),
+    );
+
+    // Subtle shrinking countdown bar along the bottom edge
+    let prog = progress.clamp(0.0, 1.0);
+    if prog > 0.01 {
+        let bar_max_w = bw - 44.0;
+        dl.rounded_rect(
+            bx + 22.0,
+            by + bh - 5.0,
+            bar_max_w,
+            3.0,
+            1.5,
+            mul_a_col([0xFF, 0xFF, 0xFF, 0x1E], a),
+            None,
+        );
+        dl.rounded_rect(
+            bx + 22.0,
+            by + bh - 5.0,
+            bar_max_w * prog,
+            3.0,
+            1.5,
+            mul_a_col(accent, a),
+            None,
+        );
+    }
+
+    // Category accent dot
+    dl.circle(bx + 22.0, by + bh * 0.5 - 1.0, 5.5, mul_a_col(accent, a));
+
+    // Clean localized label
+    dl.text(bx + 38.0, by + 15.0, 21.0, mul_a_col(TEXT_PRIMARY, a), true, &label);
+
+    // Compact [OK] keycap badge
+    let kx = bx + bw - key_w - 14.0;
+    let ky = by + 11.0;
+    dl.rounded_rect(kx, ky, key_w, 30.0, 15.0, mul_a_col([0xFF, 0xFF, 0xFF, 0x24], a), None);
+    let ok_w = measure_text("OK", 16.0, true);
+    dl.text(kx + (key_w - ok_w) * 0.5, ky + 6.0, 16.0, mul_a_col(TEXT_PRIMARY, a), true, "OK");
 }

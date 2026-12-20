@@ -259,6 +259,10 @@ fn main() {
     #[cfg(feature = "sponsorblock")]
     let mut sb_prompt_seg: Option<SponsorSegment> = None;
     #[cfg(feature = "sponsorblock")]
+    let mut sb_prompt_shown_at: Option<Instant> = None;
+    #[cfg(feature = "sponsorblock")]
+    let mut sb_prompt_dismissed_uuid: Option<String> = None;
+    #[cfg(feature = "sponsorblock")]
     let mut sb_muted_active = false;
 
     let mut sb_toast: Option<(String, Instant)> = None;
@@ -549,6 +553,8 @@ fn main() {
                         sb_engine.load_segments(segs.clone());
                         sb_segments = segs;
                         sb_prompt_seg = None;
+                        sb_prompt_shown_at = None;
+                        sb_prompt_dismissed_uuid = None;
                     }
                 }
                 AsyncMsg::SubtitlesLoaded(vid, track) => {
@@ -1331,15 +1337,21 @@ fn main() {
             if nav.screen == ActiveScreen::Watch {
                 #[cfg(feature = "sponsorblock")]
                 if let Some(seg) = sb_prompt_seg.clone() {
-                    if key == RemoteKey::Select {
+                    let no_overlay = active_panel == PlayerPanel::None && !show_up_next && autoplay_started.is_none();
+                    if no_overlay && ((key == RemoteKey::Select && !was_osd_visible) || key == RemoteKey::Green) {
                         last_sb_skip_from = Some(player.position_secs());
                         let _ = player.seek_absolute(seg.end_secs);
+                        sb_prompt_dismissed_uuid = Some(seg.uuid.clone());
                         sb_prompt_seg = None;
-                        sb_toast = Some((format!("SponsorBlock: пропущен {}", seg.category), Instant::now()));
+                        sb_prompt_shown_at = None;
+                        let lbl = rusttube_ui::panels::sponsor_category_label_ru(&seg.category);
+                        sb_toast = Some((format!("Пропущено: {}", lbl), Instant::now()));
                         continue;
                     } else if key == RemoteKey::Back {
+                        // Dismiss prompt for this segment UUID without blocking normal Back action
+                        sb_prompt_dismissed_uuid = Some(seg.uuid.clone());
                         sb_prompt_seg = None;
-                        continue;
+                        sb_prompt_shown_at = None;
                     }
                 }
 
@@ -1498,14 +1510,34 @@ fn main() {
                 }
 
                 if show_up_next {
+                    let up_items_len = active_watch
+                        .as_ref()
+                        .map(|w| w.related_videos.len())
+                        .filter(|&n| n > 0)
+                        .unwrap_or(watch_queue.len());
                     match key {
                         RemoteKey::Up | RemoteKey::Back => { show_up_next = false; }
                         RemoteKey::Left if up_next_idx > 0 => { up_next_idx -= 1; }
-                        RemoteKey::Right if up_next_idx + 1 < watch_queue.len() => { up_next_idx += 1; }
+                        RemoteKey::Right if up_next_idx + 1 < up_items_len => { up_next_idx += 1; }
                         RemoteKey::Select => {
-                            if let Some(next_item) = watch_queue.get(up_next_idx).cloned() {
+                            let picked = active_watch
+                                .as_ref()
+                                .and_then(|w| w.related_videos.get(up_next_idx).cloned())
+                                .or_else(|| watch_queue.get(up_next_idx).cloned());
+                            if let Some(next_item) = picked {
+                                if let Some(ref w) = active_watch {
+                                    if !w.related_videos.is_empty() {
+                                        watch_queue = w.related_videos.clone();
+                                    }
+                                }
                                 watch_queue_idx = up_next_idx;
                                 show_up_next = false;
+                                #[cfg(feature = "sponsorblock")]
+                                {
+                                    sb_prompt_seg = None;
+                                    sb_prompt_shown_at = None;
+                                    sb_prompt_dismissed_uuid = None;
+                                }
                                 save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                 start_video_watch(
                                     &next_item, true, &mut nav, &mut active_video_id,
@@ -1615,7 +1647,12 @@ fn main() {
                         continue;
                     } RemoteKey::Up | RemoteKey::Select if matches!(nav.focus, FocusZone::PlayerSeekbar) => { if let Some(ref info) = active_watch { if !info.chapters.is_empty() { let pos_secs = player.position_secs(); active_panel = PlayerPanel::Chapters; panel_idx = info.chapters.iter().rposition(|c| pos_secs >= c.start_secs).unwrap_or(0); continue; } } }
                     RemoteKey::Down if matches!(nav.focus, FocusZone::PlayerControls { .. }) => {
-                        if !watch_queue.is_empty() {
+                        let has_related = active_watch
+                            .as_ref()
+                            .map(|w| !w.related_videos.is_empty())
+                            .unwrap_or(false)
+                            || !watch_queue.is_empty();
+                        if has_related {
                             show_up_next = true;
                             up_next_idx = 0;
                             continue;
@@ -1685,6 +1722,8 @@ fn main() {
                         #[cfg(feature = "sponsorblock")]
                         {
                             sb_prompt_seg = None;
+                            sb_prompt_shown_at = None;
+                            sb_prompt_dismissed_uuid = None;
                             if sb_muted_active {
                                 let _ = player.set_muted(false);
                                 sb_muted_active = false;
@@ -2179,18 +2218,37 @@ fn main() {
         #[cfg(feature = "sponsorblock")]
         if nav.screen == ActiveScreen::Watch && player.state() == PlaybackState::Playing {
             let cur_pos = player.position_secs();
+            const SB_PROMPT_AUTO_HIDE_SECS: f32 = 6.0;
             match sb_engine.evaluate(cur_pos, &cfg.sponsorblock) {
                 SkipDirective::AutoSkip { target_secs, segment, .. } => {
                     last_sb_skip_from = Some(cur_pos);
+                    sb_prompt_dismissed_uuid = Some(segment.uuid.clone());
                     sb_prompt_seg = None;
+                    sb_prompt_shown_at = None;
                     let _ = player.seek_absolute(target_secs);
+                    let lbl = rusttube_ui::panels::sponsor_category_label_ru(&segment.category);
                     sb_toast = Some((
-                        format!("SponsorBlock: пропущен {} (Зелёная — отмена)", segment.category),
+                        format!("Пропущено: {} (Зелёная — отмена)", lbl),
                         Instant::now(),
                     ));
                 }
                 SkipDirective::PromptSkip(seg) => {
-                    sb_prompt_seg = Some(seg);
+                    if sb_prompt_dismissed_uuid.as_deref() == Some(seg.uuid.as_str()) {
+                        sb_prompt_seg = None;
+                        sb_prompt_shown_at = None;
+                    } else {
+                        let is_new = sb_prompt_seg.as_ref().map(|s| s.uuid.as_str()) != Some(seg.uuid.as_str());
+                        if is_new {
+                            sb_prompt_seg = Some(seg);
+                            sb_prompt_shown_at = Some(Instant::now());
+                        } else if let Some(shown) = sb_prompt_shown_at {
+                            if shown.elapsed().as_secs_f32() >= SB_PROMPT_AUTO_HIDE_SECS {
+                                sb_prompt_dismissed_uuid = Some(seg.uuid);
+                                sb_prompt_seg = None;
+                                sb_prompt_shown_at = None;
+                            }
+                        }
+                    }
                 }
                 SkipDirective::MuteAudio(m) => {
                     if m != sb_muted_active {
@@ -2200,6 +2258,7 @@ fn main() {
                 }
                 SkipDirective::None => {
                     sb_prompt_seg = None;
+                    sb_prompt_shown_at = None;
                     if sb_muted_active {
                         let _ = player.set_muted(false);
                         sb_muted_active = false;
@@ -2462,6 +2521,24 @@ last_osd_activity = Instant::now();
         } else {
             ui_anim.sub_slide_y = 0.0;
         }
+        let up_next_len = active_watch
+            .as_ref()
+            .map(|w| w.related_videos.len())
+            .unwrap_or(0);
+        #[cfg(feature = "sponsorblock")]
+        let (sb_prompt_visible, sb_prompt_prog) = if !has_panel && !show_up_next && autoplay_started.is_none() {
+            if sb_prompt_seg.is_some() {
+                let elapsed = sb_prompt_shown_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+                (true, (1.0 - elapsed / 6.0).clamp(0.0, 1.0))
+            } else {
+                (false, 0.0)
+            }
+        } else {
+            (false, 0.0)
+        };
+        #[cfg(not(feature = "sponsorblock"))]
+        let (sb_prompt_visible, sb_prompt_prog) = (false, 0.0);
+        ui_anim.notify_watch_ui(show_up_next, up_next_idx, up_next_len, panel_idx, sb_prompt_visible, sb_prompt_prog);
         let animating = !ui_anim.is_settled(&nav, watch_show_osd, show_up_next, has_panel);
         last_animating = animating;
         let splash_active = nav.screen == ActiveScreen::Splash;
@@ -2519,7 +2596,7 @@ last_osd_activity = Instant::now();
             format!("{}p", cfg.max_video_height)
         };
         #[cfg(feature = "sponsorblock")]
-        let sb_prompt_txt = sb_prompt_seg.as_ref().map(|s| format!("Пропустить {}?", s.category));
+        let sb_prompt_txt = sb_prompt_seg.as_ref().map(|s| s.category.clone());
         #[cfg(not(feature = "sponsorblock"))]
         let sb_prompt_txt: Option<String> = None;
 
