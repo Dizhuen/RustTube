@@ -307,31 +307,44 @@ impl InnerTubeClient {
                 }
                 // SmartTube FormatInfoWrapper: fresh unique CPN per /player request
                 let cpn = generate_cpn(video_id);
-                let playback_ctx = JsonValue::object(vec![
-                    (
+                let playback_ctx = if profile.is_native_jsless() {
+                    // yt-dlp _video.py: minimal contentPlaybackContext for IOS_PRODUCER / VISIONOS / IOS / ANDROID_VR
+                    JsonValue::object(vec![(
                         "contentPlaybackContext",
-                        JsonValue::object(vec![
-                            ("html5Preference", JsonValue::String("HTML5_PREF_WANTS".into())),
-                            ("lactMilliseconds", JsonValue::Number(60000.0)),
-                            ("isInlinePlaybackNoAd", JsonValue::Bool(true)),
-                        ]),
-                    ),
-                    (
-                        "devicePlaybackCapabilities",
-                        JsonValue::object(vec![
-                            ("supportsVp9Encoding", JsonValue::Bool(true)),
-                            // SmartTube QueryBuilder: supportXhr=false for TV clients restores direct URLs
-                            ("supportXhr", JsonValue::Bool(!profile.is_tv_client())),
-                        ]),
-                    ),
-                ]);
-                let fields = vec![
+                        JsonValue::object(vec![(
+                            "html5Preference",
+                            JsonValue::String("HTML5_PREF_WANTS".into()),
+                        )]),
+                    )])
+                } else {
+                    JsonValue::object(vec![
+                        (
+                            "contentPlaybackContext",
+                            JsonValue::object(vec![
+                                ("html5Preference", JsonValue::String("HTML5_PREF_WANTS".into())),
+                                ("lactMilliseconds", JsonValue::Number(60000.0)),
+                                ("isInlinePlaybackNoAd", JsonValue::Bool(true)),
+                            ]),
+                        ),
+                        (
+                            "devicePlaybackCapabilities",
+                            JsonValue::object(vec![
+                                ("supportsVp9Encoding", JsonValue::Bool(true)),
+                                // SmartTube QueryBuilder: supportXhr=false for TV clients restores direct URLs
+                                ("supportXhr", JsonValue::Bool(!profile.is_tv_client())),
+                            ]),
+                        ),
+                    ])
+                };
+                let mut fields = vec![
                     ("videoId", JsonValue::String(video_id.into())),
-                    ("cpn", JsonValue::String(cpn.clone())),
                     ("contentCheckOk", JsonValue::Bool(true)),
                     ("racyCheckOk", JsonValue::Bool(true)),
                     ("playbackContext", playback_ctx),
                 ];
+                if !profile.is_native_jsless() {
+                    fields.push(("cpn", JsonValue::String(cpn.clone())));
+                }
                 match self.post("player", profile, fields) {
                     Ok(mut json) => {
                         ad_filter::strip_player_ads(&mut json);
@@ -353,6 +366,26 @@ impl InnerTubeClient {
                             if !info.video_streams.is_empty() || has_hls {
                                 info.stream_user_agent = profile.user_agent().to_string();
                                 info.stream_profile = profile.profile_key().to_string();
+                                if info.video_streams.is_empty() && has_hls {
+                                    if let Some(hls_url) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_deref()) {
+                                        let hls_res = self.probe_url_range(hls_url, &info.stream_user_agent);
+                                        if let ProbeOutcome::Forbidden(code) = hls_res {
+                                            saw_403 = true;
+                                            rusttube_core::rt_warn!(
+                                                "innertube",
+                                                "HLS probe HTTP {} for video_id={} via {} — rotating client",
+                                                code,
+                                                video_id,
+                                                profile.profile_key()
+                                            );
+                                            last_err = Error::HttpStatus {
+                                                status: code,
+                                                body: format!("HTTP {} при проверке HLS потока ({})", code, profile.profile_key()),
+                                            };
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if !has_hls && !info.video_streams.is_empty() {
                                     match self.probe_selected_streams(&info) {
                                         ProbeOutcome::Ok => {
@@ -415,11 +448,31 @@ impl InnerTubeClient {
                                 return Ok(info);
                             }
                         } else {
-                            rusttube_core::rt_debug!(
+                            let p_status = json.path(&["playabilityStatus", "status"]).and_then(JsonValue::as_str).unwrap_or("NONE");
+                            let p_reason = json.path(&["playabilityStatus", "reason"]).and_then(JsonValue::as_str).unwrap_or("");
+                            let mut cipher_cnt = 0usize;
+                            let mut total_fmt = 0usize;
+                            if let Some(sd) = json.get("streamingData") {
+                                for k in ["formats", "adaptiveFormats"] {
+                                    if let Some(arr) = sd.get(k).and_then(JsonValue::as_array) {
+                                        total_fmt += arr.len();
+                                        for f in arr {
+                                            if f.get("signatureCipher").is_some() || f.get("cipher").is_some() {
+                                                cipher_cnt += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            rusttube_core::rt_warn!(
                                 "innertube",
-                                "pass={} profile={} returned no playable streams",
+                                "pass={} profile={} no playable streams (status={} reason='{}' fmts={} cipher={})",
                                 pass,
-                                profile.profile_key()
+                                profile.profile_key(),
+                                p_status,
+                                p_reason,
+                                total_fmt,
+                                cipher_cnt
                             );
                         }
                     }

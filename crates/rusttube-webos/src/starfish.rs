@@ -1376,7 +1376,15 @@ fn run_hls_loop(
     shared: &Arc<SharedState>,
     ua: &str,
 ) {
-    let master_resp = match http.execute(&HttpRequest::get(hls_url).with_header("User-Agent", ua).with_timeout_ms(10000)) {
+    let master_resp = match http.execute(
+        &HttpRequest::get(hls_url)
+            .with_header("User-Agent", ua)
+            .with_header("Accept", "*/*")
+            .with_header("Origin", "https://www.youtube.com")
+            .with_header("Referer", "https://www.youtube.com/")
+            .with_header("DNT", "?1")
+            .with_timeout_ms(10000),
+    ) {
         Ok(r) => r,
         Err(e) => { shared.set_error(format!("HLS manifest error: {}", e)); return; }
     };
@@ -1404,7 +1412,21 @@ fn run_hls_loop(
     shared.set_state(PlaybackState::Playing);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
-        match http.execute(&HttpRequest::get(&media_url).with_header("User-Agent", ua).with_timeout_ms(8000)) {
+        if shared.paused.load(Ordering::Relaxed) {
+            shared.set_state(PlaybackState::Paused);
+            sleep_interruptible(&shared.stop_flag, 100);
+            continue;
+        }
+        shared.set_state(PlaybackState::Playing);
+        match http.execute(
+            &HttpRequest::get(&media_url)
+                .with_header("User-Agent", ua)
+                .with_header("Accept", "*/*")
+                .with_header("Origin", "https://www.youtube.com")
+                .with_header("Referer", "https://www.youtube.com/")
+                .with_header("DNT", "?1")
+                .with_timeout_ms(8000),
+        ) {
             Ok(resp) if resp.status == 403 || resp.status == 410 => {
                 http.reset_connections();
                 shared.set_error(format!("HTTP {}: срок действия HLS плейлиста истёк", resp.status));
@@ -1414,6 +1436,7 @@ fn run_hls_loop(
                 consecutive_errs = 0;
                 if let Ok(txt) = resp.text() {
                     let segs = parse_media_playlist(&media_url, &txt);
+                    let is_vod_endlist = txt.contains("#EXT-X-ENDLIST");
                     for seg in segs {
                         if shared.stop_flag.load(Ordering::Relaxed) { return; }
                         if !seen.insert(seg.url.clone()) { continue; }
@@ -1421,7 +1444,21 @@ fn run_hls_loop(
                             seen.clear();
                             seen.insert(seg.url.clone());
                         }
-                        match http.execute(&HttpRequest::get(&seg.url).with_header("User-Agent", ua).with_timeout_ms(8000)) {
+                        while shared.paused.load(Ordering::Relaxed) && !shared.stop_flag.load(Ordering::Relaxed) {
+                            shared.set_state(PlaybackState::Paused);
+                            sleep_interruptible(&shared.stop_flag, 100);
+                        }
+                        if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                        shared.set_state(PlaybackState::Playing);
+                        match http.execute(
+                            &HttpRequest::get(&seg.url)
+                                .with_header("User-Agent", ua)
+                                .with_header("Accept", "*/*")
+                                .with_header("Origin", "https://www.youtube.com")
+                                .with_header("Referer", "https://www.youtube.com/")
+                                .with_header("DNT", "?1")
+                                .with_timeout_ms(8000),
+                        ) {
                             Ok(ts) if ts.status == 403 || ts.status == 410 => {
                                 http.reset_connections();
                                 shared.set_error(format!("HTTP {}: срок действия HLS сегмента истёк", ts.status));
@@ -1443,6 +1480,10 @@ fn run_hls_loop(
                             }
                             _ => {}
                         }
+                    }
+                    if is_vod_endlist {
+                        shared.set_state(PlaybackState::Ended);
+                        return;
                     }
                 }
             }

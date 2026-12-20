@@ -133,7 +133,11 @@ pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
             if ad_filter::is_ad_node(node) { return; }
             if let Some(tile) = map.get("tileRenderer") {
                 let vid_opt = tile.path(&["onSelectCommand", "watchEndpoint", "videoId"]).and_then(JsonValue::as_str)
-                    .or_else(|| tile.get("contentId").and_then(JsonValue::as_str));
+                    .or_else(|| {
+                        tile.get("contentId")
+                            .and_then(JsonValue::as_str)
+                            .filter(|id| id.len() == 11 && !id.starts_with("UC") && !id.starts_with("VL") && !id.starts_with("PL"))
+                    });
                 if let Some(vid) = vid_opt {
                     let playlist_id = tile.path(&["onSelectCommand", "watchEndpoint", "playlistId"]).and_then(JsonValue::as_str)
                         .or_else(|| tile.path(&["onSelectCommand", "browseEndpoint", "browseId"]).and_then(JsonValue::as_str).filter(|b| b.starts_with("VL")))

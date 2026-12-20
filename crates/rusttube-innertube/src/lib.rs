@@ -67,20 +67,23 @@ pub enum ClientProfile {
     VisionOs,
     AndroidVr,
     Ios,
+    IosProducer,
     TvEmbedded,
     WebEmbedded,
 }
 
-/// Ordered playback client rotation aligned with original SmartTube (MediaServiceCore):
-/// AndroidVr (1.65.10, pinned <= 1.65 to avoid SABR-only) first (no PO token or JS cipher),
-/// followed by TvSamsung / TvDowngraded (direct DASH URLs with supportXhr=false),
-/// VisionOs, iOS, WebEmbedded, TvEmbedded, TvHtml5, and Android.
-pub const PLAYBACK_PROFILES: [ClientProfile; 9] = [
+/// Ordered playback client rotation for pure-Rust (JS-less) playback:
+/// 1. IosProducer (client 92): NO JS player, NO PO Token, direct H.264 + AAC (ideal for webOS 3.5 Starfish)
+/// 2. VisionOs (client 101): NO JS player, NO PO Token, HLS/direct streams
+/// 3. Ios / AndroidVr: JS-less fallbacks
+/// 4. TvSamsung / TvDowngraded / WebEmbedded / TvEmbedded / TvHtml5 / Android: additional fallbacks
+pub const PLAYBACK_PROFILES: [ClientProfile; 10] = [
+    ClientProfile::IosProducer,
+    ClientProfile::VisionOs,
+    ClientProfile::Ios,
     ClientProfile::AndroidVr,
     ClientProfile::TvSamsung,
     ClientProfile::TvDowngraded,
-    ClientProfile::VisionOs,
-    ClientProfile::Ios,
     ClientProfile::WebEmbedded,
     ClientProfile::TvEmbedded,
     ClientProfile::TvHtml5,
@@ -98,6 +101,7 @@ impl ClientProfile {
             ClientProfile::VisionOs => "VISIONOS",
             ClientProfile::AndroidVr => "ANDROID_VR",
             ClientProfile::Ios => "IOS",
+            ClientProfile::IosProducer => "IOS_PRODUCER",
             ClientProfile::TvEmbedded => "TV_EMBEDDED",
             ClientProfile::WebEmbedded => "WEB_EMBEDDED",
         }
@@ -109,7 +113,8 @@ impl ClientProfile {
             ClientProfile::Android => "ANDROID",
             ClientProfile::VisionOs => "VISIONOS",
             ClientProfile::AndroidVr => "ANDROID_VR",
-            ClientProfile::Ios => "iOS",
+            ClientProfile::Ios => "IOS",
+            ClientProfile::IosProducer => "IOS_PRODUCER",
             ClientProfile::TvEmbedded => "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
             ClientProfile::WebEmbedded => "WEB_EMBEDDED_PLAYER",
         }
@@ -125,6 +130,7 @@ impl ClientProfile {
             // SmartTube Constants.kt: version > 1.65 may return SABR-only streams
             ClientProfile::AndroidVr => "1.65.10",
             ClientProfile::Ios => "21.26.4",
+            ClientProfile::IosProducer => "0.147.945",
             ClientProfile::TvEmbedded => "2.0",
             ClientProfile::WebEmbedded => "2.20260908.01.00",
         }
@@ -137,6 +143,7 @@ impl ClientProfile {
             ClientProfile::VisionOs => "101",
             ClientProfile::AndroidVr => "28",
             ClientProfile::Ios => "5",
+            ClientProfile::IosProducer => "92",
             ClientProfile::TvEmbedded => "85",
             ClientProfile::WebEmbedded => "56",
         }
@@ -152,6 +159,18 @@ impl ClientProfile {
     }
     pub fn is_embedded(self) -> bool {
         matches!(self, ClientProfile::TvEmbedded | ClientProfile::WebEmbedded)
+    }
+    /// Native mobile/XR clients that do not require JS player deciphering and must not
+    /// receive TVHTML5 OAuth tokens or TVHTML5 visitorData.
+    pub fn is_native_jsless(self) -> bool {
+        matches!(
+            self,
+            ClientProfile::IosProducer
+                | ClientProfile::VisionOs
+                | ClientProfile::Ios
+                | ClientProfile::AndroidVr
+                | ClientProfile::Android
+        )
     }
     pub fn supports_auth(self) -> bool {
         matches!(
@@ -182,6 +201,8 @@ impl ClientProfile {
                 "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             ClientProfile::Ios =>
                 "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            ClientProfile::IosProducer =>
+                "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         }
     }
 }
@@ -297,10 +318,12 @@ impl InnerTubeClient {
             ("hl", JsonValue::String(hl)),
             ("gl", JsonValue::String(gl)),
         ];
-        client_fields.push((
-            "clientScreen",
-            JsonValue::String(if profile.is_embedded() { "EMBED" } else { "WATCH" }.into()),
-        ));
+        if !profile.is_native_jsless() {
+            client_fields.push((
+                "clientScreen",
+                JsonValue::String(if profile.is_embedded() { "EMBED" } else { "WATCH" }.into()),
+            ));
+        }
         match profile {
             ClientProfile::TvHtml5 | ClientProfile::TvDowngraded | ClientProfile::TvEmbedded => {
                 client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
@@ -318,9 +341,12 @@ impl InnerTubeClient {
                 // Minimal web client context
             }
             ClientProfile::Android => {
+                client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
                 client_fields.push(("osName", JsonValue::String("Android".into())));
                 client_fields.push(("osVersion", JsonValue::String("11".into())));
                 client_fields.push(("androidSdkVersion", JsonValue::Number(30.0)));
+                client_fields.push(("timeZone", JsonValue::String("UTC".into())));
+                client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
             }
             ClientProfile::VisionOs => {
                 client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
@@ -328,38 +354,51 @@ impl InnerTubeClient {
                 client_fields.push(("deviceModel", JsonValue::String("RealityDevice17,1".into())));
                 client_fields.push(("osName", JsonValue::String("visionOS".into())));
                 client_fields.push(("osVersion", JsonValue::String("26.5.23O471".into())));
+                client_fields.push(("timeZone", JsonValue::String("UTC".into())));
+                client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
             }
             ClientProfile::AndroidVr => {
+                client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
                 client_fields.push(("deviceMake", JsonValue::String("Oculus".into())));
                 client_fields.push(("deviceModel", JsonValue::String("Quest 3".into())));
                 client_fields.push(("osName", JsonValue::String("Android".into())));
-                client_fields.push(("osVersion", JsonValue::String("12".into())));
+                client_fields.push(("osVersion", JsonValue::String("12L".into())));
                 client_fields.push(("androidSdkVersion", JsonValue::Number(32.0)));
+                client_fields.push(("timeZone", JsonValue::String("UTC".into())));
+                client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
             }
-            ClientProfile::Ios => {
+            ClientProfile::Ios | ClientProfile::IosProducer => {
+                client_fields.push(("userAgent", JsonValue::String(profile.user_agent().into())));
                 client_fields.push(("deviceMake", JsonValue::String("Apple".into())));
                 client_fields.push(("deviceModel", JsonValue::String("iPhone16,2".into())));
                 client_fields.push(("osName", JsonValue::String("iPhone".into())));
                 client_fields.push(("osVersion", JsonValue::String("18.3.2.22D82".into())));
+                client_fields.push(("timeZone", JsonValue::String("UTC".into())));
+                client_fields.push(("utcOffsetMinutes", JsonValue::Number(0.0)));
             }
         }
-        if let Ok(g) = self.visitor_data.read() {
-            if let Some(vd) = g.as_ref() {
-                if !vd.is_empty() {
-                    client_fields.push(("visitorData", JsonValue::String(vd.clone())));
+        // Do NOT send TVHTML5/authenticated visitorData to unauthenticated native JS-less clients
+        // (IOS_PRODUCER, VISIONOS, IOS, ANDROID_VR, ANDROID) — mixing visitorData across client
+        // families causes YouTube to return empty/rejected player responses.
+        if !profile.is_native_jsless() {
+            if let Ok(g) = self.visitor_data.read() {
+                if let Some(vd) = g.as_ref() {
+                    if !vd.is_empty() {
+                        client_fields.push(("visitorData", JsonValue::String(vd.clone())));
+                    }
                 }
             }
         }
-        let mut ctx_fields = vec![
-            ("client", JsonValue::object(client_fields)),
-            (
+        let mut ctx_fields = vec![("client", JsonValue::object(client_fields))];
+        if !profile.is_native_jsless() {
+            ctx_fields.push((
                 "user",
                 JsonValue::object(vec![
                     ("enableSafetyMode", JsonValue::Bool(false)),
                     ("lockedSafetyMode", JsonValue::Bool(false)),
                 ]),
-            ),
-        ];
+            ));
+        }
         if profile.is_embedded() {
             // SmartTube QueryBuilder.kt: thirdParty.embedUrl should be a non-YouTube URL
             ctx_fields.push((
@@ -396,10 +435,12 @@ impl InnerTubeClient {
             }
         }
           
-        if let Ok(g) = self.visitor_data.read() {
-            if let Some(vd) = g.as_ref() {
-                if !vd.is_empty() {
-                    req = req.with_header("X-Goog-Visitor-Id", vd.clone());
+        if !profile.is_native_jsless() {
+            if let Ok(g) = self.visitor_data.read() {
+                if let Some(vd) = g.as_ref() {
+                    if !vd.is_empty() {
+                        req = req.with_header("X-Goog-Visitor-Id", vd.clone());
+                    }
                 }
             }
         }
@@ -410,9 +451,11 @@ impl InnerTubeClient {
             return Err(Error::HttpStatus { status: resp.status, body: text });
         }
         let parsed = JsonValue::parse(&text)?;
-        if let Some(vd) = parsed.path(&["responseContext", "visitorData"]).and_then(JsonValue::as_str) {
-            if !vd.is_empty() {
-                if let Ok(mut g) = self.visitor_data.write() { *g = Some(vd.to_string()); }
+        if !profile.is_native_jsless() {
+            if let Some(vd) = parsed.path(&["responseContext", "visitorData"]).and_then(JsonValue::as_str) {
+                if !vd.is_empty() {
+                    if let Ok(mut g) = self.visitor_data.write() { *g = Some(vd.to_string()); }
+                }
             }
         }
         Ok(parsed)
