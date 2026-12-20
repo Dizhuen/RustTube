@@ -1062,4 +1062,42 @@ mod tests {
         assert!(updated.contains("n=newN"));
         assert!(!updated.contains("n=oldN"));
     }
+
+    #[test]
+    fn test_quickjs_cross_thread_eval_updates_stack_top() {
+        use std::sync::Arc;
+        // Initialize runtime on a dedicated warmup thread, just like app startup warmup_decipherer()
+        let rt = std::thread::spawn(|| {
+            let r = QuickJsRuntime::new(32 * 1024 * 1024, JS_STACK_LIMIT).expect("QuickJS init");
+            r.eval(
+                "globalThis.fib = function(n) { return n <= 1 ? n : fib(n-1) + fib(n-2); };",
+                2000,
+            )
+            .expect("define fib");
+            r
+        })
+        .join()
+        .expect("warmup thread join");
+
+        let shared = Arc::new(Mutex::new(rt));
+        // Execute across 16 freshly spawned worker threads (each with its own OS stack address)
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let shared_c = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let guard = shared_c.lock().expect("lock");
+                guard
+                    .set_global_str("__rt_tid", &i.to_string())
+                    .expect("set_global_str");
+                let out = guard
+                    .eval("String(fib(10)) + ':' + String(globalThis.__rt_tid)", 2000)
+                    .expect("cross-thread eval must not trigger Maximum call stack size exceeded");
+                guard.clear_global("__rt_tid");
+                assert_eq!(out, format!("55:{}", i));
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread join");
+        }
+    }
 }

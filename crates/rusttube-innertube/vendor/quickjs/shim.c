@@ -56,6 +56,7 @@ void *rt_js_new(size_t mem_limit, size_t stack_limit) {
 void rt_js_free(void *handle) {
     if (!handle) return;
     RtJsHandle *h = (RtJsHandle *)handle;
+    if (h->rt) JS_UpdateStackTop(h->rt);
     if (h->ctx) JS_FreeContext(h->ctx);
     if (h->rt) JS_FreeRuntime(h->rt);
     free(h);
@@ -64,6 +65,7 @@ void rt_js_free(void *handle) {
 int rt_js_set_global_str(void *handle, const char *name, const char *val, size_t val_len) {
     if (!handle || !name || !val) return -1;
     RtJsHandle *h = (RtJsHandle *)handle;
+    JS_UpdateStackTop(h->rt);
     JSValue global = JS_GetGlobalObject(h->ctx);
     JSValue jstr = JS_NewStringLen(h->ctx, val, val_len);
     int rc = JS_SetPropertyStr(h->ctx, global, name, jstr);
@@ -74,6 +76,7 @@ int rt_js_set_global_str(void *handle, const char *name, const char *val, size_t
 void rt_js_clear_global(void *handle, const char *name) {
     if (!handle || !name) return;
     RtJsHandle *h = (RtJsHandle *)handle;
+    JS_UpdateStackTop(h->rt);
     JSValue global = JS_GetGlobalObject(h->ctx);
     JS_SetPropertyStr(h->ctx, global, name, JS_UNDEFINED);
     JS_FreeValue(h->ctx, global);
@@ -93,6 +96,7 @@ char *rt_js_eval_str(void *handle, const char *code, size_t code_len, unsigned i
     if (is_err) *is_err = 1;
     if (!handle || !code) return dup_cstr("invalid js handle");
     RtJsHandle *h = (RtJsHandle *)handle;
+    JS_UpdateStackTop(h->rt);
     h->deadline_ms = timeout_ms > 0 ? (now_monotonic_ms() + (uint64_t)timeout_ms) : 0;
 
     char *nul_code = (char *)malloc(code_len + 1);
