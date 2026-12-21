@@ -18,6 +18,7 @@ pub struct VideoItem {
     pub playlist_id: Option<String>,
     pub watched_progress: f32,
     pub badges: Vec<String>,
+    pub feedback_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,6 +337,8 @@ pub struct StoryboardSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoryboardFrame {
+    pub level_index: usize,
+    pub sheet_idx: u32,
     pub sheet_url: String,
     pub col: u32,
     pub row: u32,
@@ -350,14 +353,19 @@ impl StoryboardSpec {
     /// `https://i.ytimg.com/sb/.../storyboard3_L$L/$N.jpg?sqp=...|<w>#<h>#<count>#<cols>#<rows>#<interval>#<name>#<sigh>|...`
     pub fn parse(spec: &str) -> Option<Self> {
         let mut parts = spec.split('|');
-        let base_template = parts.next()?.trim();
-        if base_template.is_empty() {
+        let raw_base = parts.next()?.trim();
+        if raw_base.is_empty() {
             return None;
         }
+        let base_template = if raw_base.starts_with("//") {
+            format!("https:{}", raw_base)
+        } else {
+            raw_base.to_string()
+        };
         let mut levels = Vec::new();
         for (idx, seg) in parts.enumerate() {
             let fields: Vec<&str> = seg.split('#').collect();
-            if fields.len() < 8 {
+            if fields.len() < 7 {
                 continue;
             }
             let frame_width = fields[0].parse::<u32>().unwrap_or(0);
@@ -366,14 +374,18 @@ impl StoryboardSpec {
             let cols = fields[3].parse::<u32>().unwrap_or(0);
             let rows = fields[4].parse::<u32>().unwrap_or(0);
             let interval_ms = fields[5].parse::<u32>().unwrap_or(0);
-            let name = fields[6].to_string();
-            let sigh = fields[7].to_string();
-            if frame_width == 0 || frame_height == 0 || cols == 0 || rows == 0 {
+            let name = fields[6].trim().to_string();
+            let sigh = if fields.len() >= 8 {
+                fields[7].trim().to_string()
+            } else {
+                String::new()
+            };
+            if frame_width == 0 || frame_height == 0 || cols == 0 || rows == 0 || name.is_empty() {
                 continue;
             }
             levels.push(StoryboardLevel {
                 level_index: idx,
-                url_template: base_template.to_string(),
+                url_template: base_template.clone(),
                 frame_width,
                 frame_height,
                 frame_count,
@@ -391,20 +403,61 @@ impl StoryboardSpec {
         }
     }
 
-    /// Selects the optimal storyboard level (~160px wide for webOS 3.5 RAM efficiency)
-    /// and computes the exact sprite sheet URL and tile `(col, row)` for `time_secs`.
-    pub fn frame_at(&self, time_secs: f64, duration_secs: f64) -> Option<StoryboardFrame> {
+    /// Selects a TV-friendly medium resolution level (preferring 120..=200px wide, e.g. L2 160x90)
+    /// to avoid decoding oversized 320x180 sheets on Mali-450 / webOS 3.5.
+    pub fn select_level(&self) -> Option<&StoryboardLevel> {
         if self.levels.is_empty() {
             return None;
         }
-        let level = self
+        if let Some(l) = self
             .levels
             .iter()
-            .filter(|l| l.frame_width >= 120 && l.frame_width <= 240)
+            .filter(|l| l.frame_width >= 120 && l.frame_width <= 200)
             .max_by_key(|l| l.frame_width)
-            .or_else(|| self.levels.last())?;
+        {
+            return Some(l);
+        }
+        if let Some(l) = self
+            .levels
+            .iter()
+            .filter(|l| l.frame_width >= 80 && l.frame_width < 120)
+            .max_by_key(|l| l.frame_width)
+        {
+            return Some(l);
+        }
+        if let Some(l) = self
+            .levels
+            .iter()
+            .filter(|l| l.frame_width > 200 && l.frame_width <= 320)
+            .min_by_key(|l| l.frame_width)
+        {
+            return Some(l);
+        }
+        self.levels.first()
+    }
 
-        let t = time_secs.max(0.0);
+    pub fn build_sheet_url(&self, level: &StoryboardLevel, sheet_idx: u32) -> String {
+        let resolved_name = level.name.replace("$M", &sheet_idx.to_string());
+        let mut url = level
+            .url_template
+            .replace("$L", &level.level_index.to_string())
+            .replace("$N", &resolved_name);
+        if !level.sigh.is_empty() && !url.contains("sigh=") {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            url.push_str("sigh=");
+            url.push_str(&level.sigh);
+        }
+        url
+    }
+
+    /// Computes the exact sprite sheet URL and tile `(col, row)` for `time_secs`.
+    pub fn frame_at(&self, time_secs: f64, duration_secs: f64) -> Option<StoryboardFrame> {
+        let level = self.select_level()?;
+        let mut t = time_secs.max(0.0);
+        if duration_secs > 0.0 {
+            t = t.min(duration_secs);
+        }
         let frame_idx = if level.interval_ms > 0 {
             ((t * 1000.0) / level.interval_ms as f64).floor() as u32
         } else if duration_secs > 0.0 && level.frame_count > 1 {
@@ -417,24 +470,15 @@ impl StoryboardSpec {
         } else {
             frame_idx
         };
-        let per_sheet = (level.cols * level.rows).max(1);
+        let per_sheet = level.cols.saturating_mul(level.rows).max(1);
         let sheet_idx = clamped_idx / per_sheet;
         let in_sheet = clamped_idx % per_sheet;
         let row = in_sheet / level.cols;
         let col = in_sheet % level.cols;
-
-        let resolved_name = level.name.replace("$M", &sheet_idx.to_string());
-        let mut url = level
-            .url_template
-            .replace("$L", &level.level_index.to_string())
-            .replace("$N", &resolved_name);
-        if !level.sigh.is_empty() {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            url.push(sep);
-            url.push_str("sigh=");
-            url.push_str(&level.sigh);
-        }
+        let url = self.build_sheet_url(level, sheet_idx);
         Some(StoryboardFrame {
+            level_index: level.level_index,
+            sheet_idx,
             sheet_url: url,
             col,
             row,
@@ -443,6 +487,24 @@ impl StoryboardSpec {
             frame_width: level.frame_width,
             frame_height: level.frame_height,
         })
+    }
+
+    /// Returns the URL of an adjacent sheet (`sheet_idx + delta`) for background prefetching.
+    pub fn adjacent_sheet_url(&self, current_sheet_idx: u32, delta: i32) -> Option<String> {
+        let level = self.select_level()?;
+        let target = (current_sheet_idx as i64) + (delta as i64);
+        if target < 0 {
+            return None;
+        }
+        let target_u32 = target as u32;
+        if level.frame_count > 0 {
+            let per_sheet = level.cols.saturating_mul(level.rows).max(1);
+            let max_sheet = level.frame_count.saturating_sub(1) / per_sheet;
+            if target_u32 > max_sheet {
+                return None;
+            }
+        }
+        Some(self.build_sheet_url(level, target_u32))
     }
 }
 
@@ -456,11 +518,27 @@ mod storyboard_tests {
         let sb = StoryboardSpec::parse(spec).unwrap();
         assert_eq!(sb.levels.len(), 3);
         let f = sb.frame_at(52.0, 180.0).unwrap();
+        assert_eq!(f.level_index, 2);
+        assert_eq!(f.sheet_idx, 1);
         assert_eq!(f.frame_width, 160);
         assert_eq!(f.frame_height, 90);
         // 52s / 2s = frame 26; per_sheet = 25 -> sheet 1, in_sheet = 1 -> row 0, col 1
         assert_eq!(f.col, 1);
         assert_eq!(f.row, 0);
         assert_eq!(f.sheet_url, "https://i.ytimg.com/sb/abc/storyboard3_L2/M1.jpg?sqp=123&sigh=sig2");
+        assert_eq!(
+            sb.adjacent_sheet_url(1, 1).as_deref(),
+            Some("https://i.ytimg.com/sb/abc/storyboard3_L2/M2.jpg?sqp=123&sigh=sig2")
+        );
+    }
+
+    #[test]
+    fn test_storyboard_protocol_relative_and_level_guard() {
+        // Only L0 (48x27), L1 (80x45), L3 (320x180) -> should prefer L1 (80x45) over huge L3 (320x180)
+        let spec = "//i.ytimg.com/sb/xyz/storyboard3_L$L/$N.jpg?sigh=already|48#27#10#10#10#0#default#s0|80#45#50#10#10#5000#M$M#s1|320#180#50#3#3#5000#M$M#s3";
+        let sb = StoryboardSpec::parse(spec).unwrap();
+        let f = sb.frame_at(15.0, 250.0).unwrap();
+        assert_eq!(f.frame_width, 80);
+        assert_eq!(f.sheet_url, "https://i.ytimg.com/sb/xyz/storyboard3_L1/M0.jpg?sigh=already");
     }
 }

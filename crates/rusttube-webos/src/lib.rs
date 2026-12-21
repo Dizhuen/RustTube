@@ -82,19 +82,25 @@ pub mod keymap {
         }
     }
 
-    pub fn decode_sdl_keydown(raw: &[u8; 64], webos_abi: bool) -> Option<RemoteKey> {
+    pub fn decode_sdl_key_with_repeat(raw: &[u8; 64], webos_abi: bool) -> Option<(RemoteKey, bool)> {
         let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
         let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
         let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
         let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
 
-        let looks_like_webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0;
+        let looks_like_webos_abi = (raw[16] == 1 || raw[16] == 0) && raw[18] == 0 && raw[19] == 0 && (raw[24] != 0 || raw[20] != 0);
         if webos_abi || looks_like_webos_abi {
             if let Some(k) = map_sdl_keycode(sym_webos).or_else(|| map_sdl_scancode(sc_webos)) {
-                return Some(k);
+                return Some((k, raw[17] != 0));
             }
         }
-        map_sdl_keycode(sym_std).or_else(|| map_sdl_scancode(sc_std))
+        map_sdl_keycode(sym_std)
+            .or_else(|| map_sdl_scancode(sc_std))
+            .map(|k| (k, raw[13] != 0))
+    }
+
+    pub fn decode_sdl_keydown(raw: &[u8; 64], webos_abi: bool) -> Option<RemoteKey> {
+        decode_sdl_key_with_repeat(raw, webos_abi).map(|(k, _)| k)
     }
 }
 
@@ -112,6 +118,8 @@ union SdlEventRaw { event_type: u32, raw: [u8; 64] }
 pub enum PlatformEvent {
     Quit,
     Key(RemoteKey),
+    KeyRepeat(RemoteKey),
+    KeyUp(RemoteKey),
     Background,
     Foreground,
     PointerClick { x: i32, y: i32 },
@@ -134,7 +142,7 @@ enum DrawRunKind {
     AlphaTex(c_uint),
     RgbaTex(c_uint),
     SdfRect { w: f32, h: f32, radius: f32, top: Rgba, bot: Rgba, sc: Rgba, sw: f32 },
-    RoundedTex { tex: c_uint, w: f32, h: f32, radius: f32 },
+    RoundedTex { tex: c_uint, w: f32, h: f32, radius: f32, alpha: u8 },
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +217,7 @@ pub struct Gles2Renderer {
     font_tex: c_uint,
     icon_tex: c_uint,
     thumb_textures: ByteBoundedLru<String, c_uint>,
+    thumb_uploaded_at: std::collections::HashMap<String, std::time::Instant>,
 
     gl_viewport: unsafe extern "C" fn(c_int, c_int, c_int, c_int),
     gl_clear_color: unsafe extern "C" fn(c_float, c_float, c_float, c_float),
@@ -497,6 +506,7 @@ precision mediump float;
                 font_tex,
                 icon_tex,
                 thumb_textures: ByteBoundedLru::new(48 * 1024 * 1024),
+                thumb_uploaded_at: std::collections::HashMap::new(),
                 gl_viewport: sym!("glViewport", unsafe extern "C" fn(c_int, c_int, c_int, c_int)),
                 gl_clear_color: sym!("glClearColor", unsafe extern "C" fn(c_float, c_float, c_float, c_float)),
                 gl_clear: sym!("glClear", unsafe extern "C" fn(c_uint)),
@@ -542,6 +552,33 @@ precision mediump float;
         if self.thumb_textures.contains_key(key) || img.width == 0 || img.height == 0 {
             return Vec::new();
         }
+        self.upload_image_inner(key, img, true)
+    }
+
+    /// Replaces (or inserts) a texture in GLES2 VRAM without fade-in (used for live storyboard tiles).
+    pub fn replace_image(&mut self, key: &str, img: &RgbaImage) -> Vec<String> {
+        if img.width == 0 || img.height == 0 {
+            return Vec::new();
+        }
+        self.upload_image_inner(key, img, false)
+    }
+
+    /// Removes a specific texture from GLES2 VRAM (e.g. clearing storyboard preview on video switch).
+    pub fn remove_image(&mut self, key: &str) {
+        self.thumb_uploaded_at.remove(key);
+        if let Some(tex) = self.thumb_textures.remove(key) {
+            if self.active_tex == tex {
+                self.active_tex = 0;
+            }
+            unsafe { (self.gl_delete_textures)(1, &tex); }
+        }
+    }
+
+    pub fn has_fading_textures(&self) -> bool {
+        !self.thumb_uploaded_at.is_empty()
+    }
+
+    fn upload_image_inner(&mut self, key: &str, img: &RgbaImage, with_fade: bool) -> Vec<String> {
         let size_bytes = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
         unsafe {
             let mut tex: c_uint = 0;
@@ -555,13 +592,21 @@ precision mediump float;
             (self.gl_tex_param_i)(0x0DE1, 0x2803, 0x812F);
             (self.gl_tex_image_2d)(0x0DE1, 0, 0x1908, img.width as c_int, img.height as c_int, 0, 0x1908, 0x1401, img.data.as_ptr() as *const c_void);
             let evicted = self.thumb_textures.insert_with_keys(key.to_string(), tex, size_bytes);
+            if with_fade {
+                self.thumb_uploaded_at.insert(key.to_string(), std::time::Instant::now());
+            } else {
+                self.thumb_uploaded_at.remove(key);
+            }
             if evicted.is_empty() {
                 return Vec::new();
             }
             let mut evicted_keys = Vec::with_capacity(evicted.len());
             let mut evicted_tex = Vec::with_capacity(evicted.len());
             for (k, t) in evicted {
-                evicted_keys.push(k);
+                if k != key {
+                    self.thumb_uploaded_at.remove(&k);
+                    evicted_keys.push(k);
+                }
                 evicted_tex.push(t);
             }
             (self.gl_delete_textures)(evicted_tex.len() as c_int, evicted_tex.as_ptr());
@@ -718,12 +763,33 @@ if sc[3] > 0 {
                 DrawCmd::Image { key, x, y, w, h, radius } => {
                     if is_offscreen(*x, *y, *w, *h) { continue; }
                     if let Some(tex) = self.thumb_textures.get(key).copied() {
-                        let gpu_r = if key.starts_with("acc:") { *radius } else { 0.0 };
-                        let white = [255, 255, 255, 255];
+                        let gpu_r = if key.starts_with("acc:") || key == "__storyboard_preview" { *radius } else { 0.0 };
+                        let mut fade_done = false;
+                        let alpha_f = match self.thumb_uploaded_at.get(key) {
+                            Some(t) => {
+                                let p = (t.elapsed().as_secs_f32() / 0.18).min(1.0);
+                                if p >= 1.0 {
+                                    fade_done = true;
+                                    1.0
+                                } else {
+                                    let inv = 1.0 - p;
+                                    1.0 - inv * inv * inv
+                                }
+                            }
+                            None => 1.0,
+                        };
+                        if fade_done {
+                            self.thumb_uploaded_at.remove(key);
+                        }
+                        let alpha_u8 = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
+                        if alpha_u8 < 255 {
+                            self.push_9slice_rounded_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF]);
+                        }
+                        let tint = [255, 255, 255, alpha_u8];
                         if gpu_r < 0.5 {
-                            self.push_quad(DrawRunKind::RgbaTex(tex), ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, white, white);
+                            self.push_quad(DrawRunKind::RgbaTex(tex), ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, tint, tint);
                         } else {
-                            self.push_quad(DrawRunKind::RoundedTex { tex, w: *w, h: *h, radius: gpu_r }, ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, white, white);
+                            self.push_quad(DrawRunKind::RoundedTex { tex, w: *w, h: *h, radius: gpu_r, alpha: alpha_u8 }, ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, tint, tint);
                         }
                     } else {
                         self.push_9slice_rounded_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF]);
@@ -848,11 +914,11 @@ if sc[3] > 0 {
                         (self.gl_uniform4f)(self.rect_u_stroke_col, sc[0] as f32 * INV_255, sc[1] as f32 * INV_255, sc[2] as f32 * INV_255, sc[3] as f32 * INV_255);
                         (self.gl_uniform1f)(self.rect_u_stroke_w, sw);
                     }
-                    DrawRunKind::RoundedTex { tex, w, h, radius } => {
+                    DrawRunKind::RoundedTex { tex, w, h, radius, alpha } => {
                         self.use_prog(self.tex_prog);
                         self.bind_tex(tex);
                         (self.gl_uniform1i)(self.tex_u_tex, 0);
-                        (self.gl_uniform4f)(self.tex_u_tint, 1.0, 1.0, 1.0, 1.0);
+                        (self.gl_uniform4f)(self.tex_u_tint, 1.0, 1.0, 1.0, alpha as f32 * INV_255);
                         (self.gl_uniform1i)(self.tex_u_mode, 0);
                         (self.gl_uniform2f)(self.tex_u_size, w, h);
                         (self.gl_uniform1f)(self.tex_u_radius, radius);
@@ -1013,7 +1079,10 @@ impl WebOsWindow {
                 0x100 => Some(PlatformEvent::Quit),
                 0x103 => Some(PlatformEvent::Background),
                 0x106 => Some(PlatformEvent::Foreground), 0x200 => if ev.raw[12] == 14 { Some(PlatformEvent::Quit) } else { None },
-                0x300 => keymap::decode_sdl_keydown_event(&ev.raw, is_webos_runtime()),
+                0x300 => keymap::decode_sdl_key_with_repeat(&ev.raw, is_webos_runtime()).map(|(k, rep)| {
+                    if rep { PlatformEvent::KeyRepeat(k) } else { PlatformEvent::Key(k) }
+                }),
+                0x301 => keymap::decode_sdl_keydown(&ev.raw, is_webos_runtime()).map(PlatformEvent::KeyUp),
                 0x401 => {
                     let off = if is_webos_runtime() { 24 } else { 20 };
                     let x = i32::from_ne_bytes([ev.raw[off], ev.raw[off + 1], ev.raw[off + 2], ev.raw[off + 3]]);

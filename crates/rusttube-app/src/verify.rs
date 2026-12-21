@@ -27,7 +27,7 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         is_mix: false,
                         playlist_id: None,
                         watched_progress: 0.0,
-                        badges: vec![],
+                        badges: vec![], feedback_token: None,
                     },
                     VideoItem {
                         video_id: "vid2".into(),
@@ -45,7 +45,7 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         is_mix: false,
                         playlist_id: None,
                         watched_progress: 0.0,
-                        badges: vec![],
+                        badges: vec![], feedback_token: None,
                     },
                     VideoItem {
                         video_id: "vid3".into(),
@@ -63,7 +63,7 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         is_mix: false,
                         playlist_id: None,
                         watched_progress: 0.35,
-                        badges: vec!["4K".into()],
+                        badges: vec!["4K".into()], feedback_token: None,
                     },
                 ],
             },
@@ -89,7 +89,7 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         is_mix: false,
                         playlist_id: None,
                         watched_progress: 0.0,
-                        badges: vec![],
+                        badges: vec![], feedback_token: None,
                     },
                     VideoItem {
                         video_id: "vid5".into(),
@@ -107,7 +107,7 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         is_mix: false,
                         playlist_id: None,
                         watched_progress: 0.0,
-                        badges: vec![],
+                        badges: vec![], feedback_token: None,
                     },
                     VideoItem {
                         video_id: "vid6".into(),
@@ -125,7 +125,7 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         is_mix: false,
                         playlist_id: None,
                         watched_progress: 0.0,
-                        badges: vec![],
+                        badges: vec![], feedback_token: None,
                     },
                 ],
             },
@@ -245,6 +245,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         sponsor_toast: Some("SponsorBlock: пропущен спонсор"),
         sponsor_prompt: None,
         show_osd: true,
+        seek_preview_secs: None,
     };
     build_frame(&mut dl, &nav_w, cfg, &feed, "", Some(&watch), &extra);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("05_watch_osd.png")).unwrap();
@@ -367,7 +368,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         is_mix: false,
         playlist_id: None,
         watched_progress: 0.0,
-        badges: vec![],
+        badges: vec![], feedback_token: None,
     }];
     let extra_sh = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),

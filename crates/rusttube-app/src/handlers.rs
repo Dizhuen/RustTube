@@ -45,34 +45,94 @@ pub(crate) fn prepend_local_library_shelves(store: &UserStore, feed: &mut FeedPa
     feed.shelves = local;
 }
 
-pub(crate) fn apply_watched_progress(store: &UserStore, feed: &mut FeedPage) {
-    for shelf in &mut feed.shelves {
-        for item in &mut shelf.items {
-            let p = store.watched_progress(&item.video_id);
-            if p > 0.0 {
-                item.watched_progress = p;
-                continue;
-            }
-            if item.watched_progress <= 0.0 {
-                let pos = store.resume_position(&item.video_id);
-                if pos > 5.0 {
-                    let duration = item
-                        .duration_secs
-                        .or_else(|| {
-                            store
-                                .history
-                                .iter()
-                                .find(|h| h.video.video_id == item.video_id)
-                                .and_then(|h| h.video.duration_secs)
-                        })
-                        .map(|d| d as f64)
-                        .unwrap_or(0.0);
-                    if duration > 0.0 {
-                        item.watched_progress = (pos / duration).clamp(0.02, 1.0) as f32;
-                    }
+
+pub(crate) const PRELOAD_TTL_SECS: u64 = 300;
+
+pub(crate) struct PreloadedWatch {
+    pub video_id: String,
+    pub info: PlaybackInfo,
+    pub fetched_at: Instant,
+}
+
+impl PreloadedWatch {
+    pub fn is_fresh_for(&self, video_id: &str) -> bool {
+        self.video_id == video_id
+            && self.fetched_at.elapsed() < Duration::from_secs(PRELOAD_TTL_SECS)
+    }
+}
+
+pub(crate) fn resolve_next_video(
+    active_video_id: &str,
+    watch_queue: &[VideoItem],
+    watch_queue_idx: usize,
+    loop_mode: LoopMode,
+    active_watch: Option<&PlaybackInfo>,
+) -> Option<VideoItem> {
+    let q_next = if watch_queue_idx + 1 < watch_queue.len() {
+        watch_queue.get(watch_queue_idx + 1).cloned()
+    } else if loop_mode == LoopMode::Playlist && !watch_queue.is_empty() {
+        watch_queue.first().cloned()
+    } else {
+        None
+    };
+    q_next
+        .filter(|v| v.video_id != active_video_id)
+        .or_else(|| {
+            active_watch.and_then(|w| {
+                w.related_videos
+                    .iter()
+                    .find(|v| v.video_id != active_video_id)
+                    .cloned()
+            })
+        })
+}
+
+pub(crate) fn apply_progress_to_items(store: &UserStore, items: &mut [VideoItem]) {
+    for item in items {
+        let p = store.watched_progress(&item.video_id);
+        if p > 0.0 {
+            item.watched_progress = p;
+            continue;
+        }
+        if item.watched_progress <= 0.0 {
+            let pos = store.resume_position(&item.video_id);
+            if pos > 5.0 {
+                let duration = item
+                    .duration_secs
+                    .or_else(|| {
+                        store
+                            .history
+                            .iter()
+                            .find(|h| h.video.video_id == item.video_id)
+                            .and_then(|h| h.video.duration_secs)
+                    })
+                    .map(|d| d as f64)
+                    .unwrap_or(0.0);
+                if duration > 0.0 {
+                    item.watched_progress = (pos / duration).clamp(0.02, 1.0) as f32;
                 }
             }
         }
+    }
+}
+
+pub(crate) fn filter_hidden_items(store: &UserStore, items: &mut Vec<VideoItem>) {
+    if !store.hidden_video_ids.is_empty() {
+        items.retain(|v| !store.is_hidden(&v.video_id));
+    }
+}
+
+pub(crate) fn filter_hidden_feed(store: &UserStore, feed: &mut FeedPage) {
+    if !store.hidden_video_ids.is_empty() {
+        for shelf in &mut feed.shelves {
+            shelf.items.retain(|v| !store.is_hidden(&v.video_id));
+        }
+    }
+}
+
+pub(crate) fn apply_watched_progress(store: &UserStore, feed: &mut FeedPage) {
+    for shelf in &mut feed.shelves {
+        apply_progress_to_items(store, &mut shelf.items);
     }
 }
 
@@ -86,7 +146,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Comments => comments_len.min(12).max(1),
         PlayerPanel::SponsorBlock => 3 + SB_CATS.len(),
         PlayerPanel::Description => 60,
-        PlayerPanel::Settings => 9,
+        PlayerPanel::Settings => 11,
         PlayerPanel::SleepTimer => rusttube_core::models::SleepTimerPreset::ALL.len(),
         PlayerPanel::AudioQuality => 3,
         PlayerPanel::Loop => 2,
@@ -131,6 +191,8 @@ pub(crate) fn apply_panel_selection(
         PlayerPanel::Speed => {
             if let Some(&sp) = SPEEDS.get(idx) {
                 let _ = player.set_speed(sp);
+                cfg.default_playback_speed = sp;
+                let _ = cfg.save(cfg_path);
                 *toast = Some((format!("Скорость: {}x", sp), Instant::now()));
             }
         }
@@ -139,11 +201,16 @@ pub(crate) fn apply_panel_selection(
             if idx == 0 {
                 *subtitles_enabled = false;
                 *active_caption_idx = None;
+                cfg.subtitles.enabled_by_default = false;
+                let _ = cfg.save(cfg_path);
                 *toast = Some(("Субтитры выключены".into(), Instant::now()));
             } else if idx <= track_n {
                 if let Some(track) = info.and_then(|i| i.captions.get(idx - 1)) {
                     *subtitles_enabled = true;
                     *active_caption_idx = Some(idx - 1);
+                    cfg.subtitles.enabled_by_default = true;
+                    cfg.subtitles.preferred_language = track.language_code.clone();
+                    let _ = cfg.save(cfg_path);
                     spawn_fetch_subtitles(http, track, &track.language_code, vid, tx);
                     *toast = Some((format!("Субтитры: {}", track.name), Instant::now()));
                 }
@@ -285,6 +352,8 @@ pub(crate) fn start_video_watch(
     live_chat_token: &mut Option<String>,
     innertube: &Arc<InnerTubeClient>,
     msg_tx: &mpsc::Sender<AsyncMsg>,
+    preloaded: &mut Option<PreloadedWatch>,
+    preload_gen: &Arc<std::sync::atomic::AtomicU32>,
     #[cfg(feature = "sponsorblock")] sb_client: &Arc<SponsorBlockClient>,
     #[cfg(feature = "sponsorblock")] sb_segments: &mut Vec<SponsorSegment>,
     #[cfg(feature = "sponsorblock")] sb_cfg: &rusttube_core::config::SponsorBlockConfig,
@@ -327,13 +396,24 @@ pub(crate) fn start_video_watch(
         nav.push_screen(ActiveScreen::Watch);
     }
 
+    let preloaded_hit = match preloaded.take() {
+        Some(pw) if pw.is_fresh_for(&item.video_id) => Some(pw.info),
+        _ => None,
+    };
+    preload_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
     let vid = item.video_id.clone();
-    let it = innertube.clone();
-    let tx = msg_tx.clone();
-    std::thread::spawn(move || {
-        let res = it.fetch_playback(&vid).map_err(|e| e.to_string());
-        let _ = tx.send(AsyncMsg::PlaybackReady(vid, res));
-    });
+    if let Some(info) = preloaded_hit {
+        rusttube_core::rt_info!("watch", "preload HIT video_id={} (0ms handoff)", vid);
+        let _ = msg_tx.send(AsyncMsg::PlaybackReady(vid, Ok(info)));
+    } else {
+        let it = innertube.clone();
+        let tx = msg_tx.clone();
+        std::thread::spawn(move || {
+            let res = it.fetch_playback(&vid).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncMsg::PlaybackReady(vid, res));
+        });
+    }
 
     #[cfg(feature = "sponsorblock")]
     {
@@ -555,18 +635,27 @@ pub(crate) struct ThumbnailLoader {
 }
 
 impl ThumbnailLoader {
-    pub(crate) fn new(http: Arc<dyn HttpClient>, tx: mpsc::Sender<(String, RgbaImage)>) -> Self {
+    pub(crate) fn new(
+        http: Arc<dyn HttpClient>,
+        tx: mpsc::Sender<(String, RgbaImage)>,
+        cache_dir: PathBuf,
+    ) -> Self {
         let state = Arc::new((
             std::sync::Mutex::new(std::collections::VecDeque::<ThumbJob>::new()),
             std::sync::Condvar::new(),
         ));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disk_cache: Arc<std::sync::Mutex<Option<rusttube_core::cache::DiskLruCache>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let cache_dir_shared = Arc::new(cache_dir);
         let mut workers = Vec::with_capacity(2);
         for _ in 0..2 {
             let st = state.clone();
             let sd = shutdown.clone();
             let http_c = http.clone();
             let tx_c = tx.clone();
+            let dc = disk_cache.clone();
+            let cdir = cache_dir_shared.clone();
             workers.push(std::thread::spawn(move || loop {
                 let job = {
                     let mut q = match st.0.lock() {
@@ -585,14 +674,40 @@ impl ThumbnailLoader {
                     q.pop_front()
                 };
                 if let Some(j) = job {
-                    if let Ok(resp) = http_c.execute(&HttpRequest::get(&j.url).with_timeout_ms(6000)) {
-                        if resp.status == 200 {
-                            if let Some(mut img) = decode_image_rgba(&resp.body, j.max_w, j.max_h) {
-                                if j.round_corners {
-                                    round_image_corners(&mut img, 10.0);
+                    // Lazy background-thread open of 24 MB disk LRU cache (zero UI-thread I/O)
+                    let cached_bytes = if let Ok(mut guard) = dc.lock() {
+                        if guard.is_none() {
+                            *guard = Some(rusttube_core::cache::DiskLruCache::open(
+                                (*cdir).clone(),
+                                24 * 1024 * 1024,
+                            ));
+                        }
+                        guard.as_mut().and_then(|c| c.get(&j.url))
+                    } else {
+                        None
+                    };
+                    let raw_bytes = if let Some(b) = cached_bytes {
+                        Some(b)
+                    } else if let Ok(resp) = http_c.execute(&HttpRequest::get(&j.url).with_timeout_ms(6000)) {
+                        if resp.status == 200 && !resp.body.is_empty() {
+                            if let Ok(mut guard) = dc.lock() {
+                                if let Some(c) = guard.as_mut() {
+                                    c.put(&j.url, &resp.body);
                                 }
-                                let _ = tx_c.send((j.key, img));
                             }
+                            Some(resp.body)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(body) = raw_bytes {
+                        if let Some(mut img) = decode_image_rgba(&body, j.max_w, j.max_h) {
+                            if j.round_corners {
+                                round_image_corners(&mut img, 10.0);
+                            }
+                            let _ = tx_c.send((j.key, img));
                         }
                     }
                 }

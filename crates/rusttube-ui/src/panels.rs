@@ -81,7 +81,7 @@ pub struct PanelData<'a> {
 }
 
 pub const SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-pub const QUALITIES: [u32; 6] = [0, 1080, 720, 480, 360, 240];
+pub const QUALITIES: [u32; 8] = [0, 2160, 1440, 1080, 720, 480, 360, 240];
 pub const SB_CATS: [(&str, &str, [u8; 4]); 8] = [
     ("sponsor", "Спонсорская интеграция", [0x00, 0xD4, 0x00, 0xFF]),
     ("selfpromo", "Самореклама", [0xFF, 0xFF, 0x00, 0xFF]),
@@ -181,7 +181,7 @@ pub fn draw_player_panel(
                 let label = if h == 0 {
                     "Авто (рекомендуется для webOS 3.5)".to_string()
                 } else {
-                    format!("{}p (H.264 Hardware)", h)
+                    format!("{}p ({})", h, cfg.preferred_codec.label_ru())
                 };
                 draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, active, focused);
             }
@@ -456,7 +456,9 @@ pub fn draw_player_panel(
             let sleep_val = pd.sleep_timer_label.unwrap_or("Выкл").to_string();
             let audio_only_val = if pd.audio_only { "Вкл" } else { "Выкл" }.to_string();
             let sb_val = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }.to_string();
-            let rows: [(IconKind, &str, String); 9] = [
+            let codec_val = cfg.preferred_codec.label_ru().to_string();
+            let fps_val = format!("{} fps", cfg.max_video_fps);
+            let rows: [(IconKind, &str, String); 11] = [
                 (IconKind::Settings, "Качество", qual_val),
                 (IconKind::Subtitles, "Субтитры", cap_val),
                 (IconKind::Music, "Качество звука", aq_val.to_string()),
@@ -466,10 +468,14 @@ pub fn draw_player_panel(
                 (IconKind::Pause, "Таймер сна", sleep_val),
                 (IconKind::Music, "Только аудио", audio_only_val),
                 (IconKind::Shield, "SponsorBlock", sb_val),
+                (IconKind::Settings, "Кодек видео", codec_val),
+                (IconKind::Play, "Макс. FPS", fps_val),
             ];
-            for (i, (icon, title, val)) in rows.iter().enumerate() {
+            let scroll_off = pd.selected_idx.saturating_sub(9);
+            for (vis_i, (icon, title, val)) in rows.iter().skip(scroll_off).take(10).enumerate() {
+                let i = scroll_off + vis_i;
                 let x = px + 28.0;
-                let y = start_y + i as f32 * row_h;
+                let y = start_y + vis_i as f32 * row_h;
                 let w = pw - 56.0;
                 let focused = pd.selected_idx == i;
                 let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
@@ -1000,7 +1006,7 @@ pub fn draw_sponsor_prompt(dl: &mut DrawList, category: &str, alpha: f32, osd_t:
     let text_w = measure_text(&label, 21.0, true);
     let key_w = 50.0;
     let bh = 54.0;
-    let bw = (38.0 + text_w + 18.0 + key_w + 18.0).clamp(260.0, 520.0);
+    let bw = (38.0_f32 + text_w + 18.0 + key_w + 18.0).clamp(260.0, 520.0);
     let bx = LOGICAL_WIDTH - 64.0 - bw + (1.0 - a) * 28.0;
     let by = 956.0 - osd_t.clamp(0.0, 1.0) * 344.0;
 
@@ -1051,4 +1057,206 @@ pub fn draw_sponsor_prompt(dl: &mut DrawList, category: &str, alpha: f32, osd_t:
     dl.rounded_rect(kx, ky, key_w, 30.0, 15.0, mul_a_col([0xFF, 0xFF, 0xFF, 0x24], a), None);
     let ok_w = measure_text("OK", 16.0, true);
     dl.text(kx + (key_w - ok_w) * 0.5, ky + 6.0, 16.0, mul_a_col(TEXT_PRIMARY, a), true, "OK");
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    GoToChannel,
+    WatchLater,
+    AddToPlaylist,
+    AddToQueue,
+    ToggleLike,
+    NotInterested,
+}
+
+impl ContextMenuAction {
+    pub const ALL: [ContextMenuAction; 6] = [
+        ContextMenuAction::GoToChannel,
+        ContextMenuAction::WatchLater,
+        ContextMenuAction::AddToPlaylist,
+        ContextMenuAction::AddToQueue,
+        ContextMenuAction::ToggleLike,
+        ContextMenuAction::NotInterested,
+    ];
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            ContextMenuAction::GoToChannel => IconKind::User,
+            ContextMenuAction::WatchLater => IconKind::Plus,
+            ContextMenuAction::AddToPlaylist => IconKind::Playlist,
+            ContextMenuAction::AddToQueue => IconKind::Next,
+            ContextMenuAction::ToggleLike => IconKind::ThumbUp,
+            ContextMenuAction::NotInterested => IconKind::ThumbDown,
+        }
+    }
+
+    pub fn label_ru(self, is_wl: bool, is_liked: bool) -> &'static str {
+        match self {
+            ContextMenuAction::GoToChannel => "Перейти на канал",
+            ContextMenuAction::WatchLater => {
+                if is_wl { "Убрать из «Смотреть позже»" } else { "Смотреть позже" }
+            }
+            ContextMenuAction::AddToPlaylist => "Добавить в плейлист",
+            ContextMenuAction::AddToQueue => "Добавить в очередь",
+            ContextMenuAction::ToggleLike => {
+                if is_liked { "Убрать отметку «Нравится»" } else { "Нравится" }
+            }
+            ContextMenuAction::NotInterested => "Не рекомендовать",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextMenuMode {
+    Actions,
+    PlaylistPicker {
+        playlists: Vec<(String, String)>,
+        loading: bool,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub item: VideoItem,
+    pub selected_idx: usize,
+    pub is_watch_later: bool,
+    pub is_liked: bool,
+    pub mode: ContextMenuMode,
+}
+
+impl ContextMenuState {
+    pub fn new(item: VideoItem, is_watch_later: bool, is_liked: bool) -> Self {
+        Self {
+            item,
+            selected_idx: 0,
+            is_watch_later,
+            is_liked,
+            mode: ContextMenuMode::Actions,
+        }
+    }
+
+    pub fn row_count(&self) -> usize {
+        match &self.mode {
+            ContextMenuMode::Actions => ContextMenuAction::ALL.len(),
+            ContextMenuMode::PlaylistPicker { playlists, .. } => playlists.len().max(1),
+        }
+    }
+}
+
+pub fn draw_context_menu(dl: &mut DrawList, menu: &ContextMenuState, focus_pop: f32) {
+    let pop = crate::animation::ease_out_back(focus_pop.clamp(0.0, 1.0));
+    dl.rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, [0x00, 0x00, 0x00, 152]);
+
+    let card_w = 660.0_f32;
+    let is_picker = matches!(menu.mode, ContextMenuMode::PlaylistPicker { .. });
+    let vis_rows = match &menu.mode {
+        ContextMenuMode::Actions => ContextMenuAction::ALL.len(),
+        ContextMenuMode::PlaylistPicker { playlists, .. } => playlists.len().clamp(1, 6),
+    };
+    let row_h = 66.0_f32;
+    let header_h = 148.0_f32;
+    let footer_h = 52.0_f32;
+    let card_h = header_h + (vis_rows as f32) * row_h + footer_h + 20.0;
+    let cx = (LOGICAL_WIDTH - card_w) * 0.5;
+    let cy = (LOGICAL_HEIGHT - card_h) * 0.5;
+
+    dl.rounded_rect(
+        cx,
+        cy,
+        card_w,
+        card_h,
+        24.0,
+        [0x18, 0x18, 0x1C, 0xF5],
+        Some((1.5, [0xFF, 0xFF, 0xFF, 44])),
+    );
+
+    // Header: thumbnail + title + channel
+    let thumb_x = cx + 28.0;
+    let thumb_y = cy + 26.0;
+    let thumb_w = 152.0_f32;
+    let thumb_h = 86.0_f32;
+    dl.image(&menu.item.video_id, thumb_x, thumb_y, thumb_w, thumb_h, 10.0);
+    let tx = thumb_x + thumb_w + 20.0;
+    let max_tw = card_w - (tx - cx) - 28.0;
+    let (l1, l2) = wrap_two_lines_panel(&menu.item.title, 22.0, true, max_tw);
+    dl.text_clipped(tx, thumb_y + 2.0, 22.0, TEXT_PRIMARY, true, l1, max_tw);
+    if !l2.is_empty() {
+        dl.text_clipped(tx, thumb_y + 30.0, 22.0, TEXT_PRIMARY, true, l2, max_tw);
+    }
+    let sub_line = if is_picker {
+        "Выберите плейлист для сохранения"
+    } else if !menu.item.channel_name.is_empty() {
+        menu.item.channel_name.as_str()
+    } else {
+        "Действия с видео"
+    };
+    dl.text_clipped(tx, thumb_y + 62.0, 18.0, TEXT_SECONDARY, false, sub_line, max_tw);
+
+    dl.rect(cx + 28.0, cy + header_h - 14.0, card_w - 56.0, 1.0, DIVIDER);
+
+    let list_y = cy + header_h;
+    match &menu.mode {
+        ContextMenuMode::Actions => {
+            for (i, action) in ContextMenuAction::ALL.iter().enumerate() {
+                let focused = menu.selected_idx == i;
+                let disabled = matches!(action, ContextMenuAction::GoToChannel) && menu.item.channel_id.is_none();
+                let grow = if focused { 6.0 * pop } else { 0.0 };
+                let rx = cx + 28.0 - grow * 0.5;
+                let ry = list_y + (i as f32) * row_h;
+                let rw = card_w - 56.0 + grow;
+                let rh = 56.0_f32;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg = if disabled {
+                    if focused { [0x55, 0x55, 0x55, 0xFF] } else { TEXT_MUTED }
+                } else if focused {
+                    TEXT_ON_LIGHT
+                } else {
+                    TEXT_PRIMARY
+                };
+                let border = if focused { Some((3.5, FOCUS_RING)) } else { None };
+                dl.rounded_rect(rx, ry, rw, rh, 14.0, bg, border);
+                dl.icon(action.icon(), rx + 28.0, ry + rh * 0.5, 22.0, fg);
+                let label = action.label_ru(menu.is_watch_later, menu.is_liked);
+                dl.text_clipped(rx + 58.0, ry + 16.0, 22.0, fg, focused, label, rw - 88.0);
+                if matches!(action, ContextMenuAction::AddToPlaylist) {
+                    dl.text(rx + rw - 32.0, ry + 15.0, 22.0, fg, true, "›");
+                }
+            }
+        }
+        ContextMenuMode::PlaylistPicker { playlists, loading, error } => {
+            if *loading {
+                dl.text(cx + 36.0, list_y + 18.0, 21.0, TEXT_SECONDARY, false, "Загрузка плейлистов...");
+            } else if let Some(err) = error {
+                dl.text_clipped(cx + 36.0, list_y + 18.0, 20.0, [0xFF, 0x8A, 0x80, 0xFF], false, err, card_w - 72.0);
+            } else if playlists.is_empty() {
+                dl.text(cx + 36.0, list_y + 18.0, 21.0, TEXT_SECONDARY, false, "Доступные плейлисты не найдены");
+            } else {
+                let scroll_off = menu.selected_idx.saturating_sub(5);
+                for (vis_i, (_pid, title)) in playlists.iter().skip(scroll_off).take(6).enumerate() {
+                    let i = scroll_off + vis_i;
+                    let focused = menu.selected_idx == i;
+                    let grow = if focused { 6.0 * pop } else { 0.0 };
+                    let rx = cx + 28.0 - grow * 0.5;
+                    let ry = list_y + (vis_i as f32) * row_h;
+                    let rw = card_w - 56.0 + grow;
+                    let rh = 56.0_f32;
+                    let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                    let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                    let border = if focused { Some((3.5, FOCUS_RING)) } else { None };
+                    dl.rounded_rect(rx, ry, rw, rh, 14.0, bg, border);
+                    dl.icon(IconKind::Playlist, rx + 28.0, ry + rh * 0.5, 22.0, fg);
+                    dl.text_clipped(rx + 58.0, ry + 16.0, 22.0, fg, focused, title, rw - 82.0);
+                }
+            }
+        }
+    }
+
+    let hint = if is_picker {
+        "OK — сохранить в плейлист  •  Назад — вернуться"
+    } else {
+        "Вверх/Вниз — выбор  •  OK — выполнить  •  Назад — закрыть"
+    };
+    dl.text(cx + 32.0, cy + card_h - 36.0, 17.0, TEXT_MUTED, false, hint);
 }

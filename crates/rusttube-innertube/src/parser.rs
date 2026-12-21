@@ -212,11 +212,13 @@ let channel_id = tile
                                     })
                                 }))
                         });
+                    let feedback_token = extract_feedback_token(tile);
                     push_unique(out, VideoItem {
                         video_id: vid.to_string(), title, channel_name, channel_id,
                         channel_avatar_url: None, thumbnail_url: real_thumb.unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)),
                         duration_text, duration_secs: None, views_text, published_text,
                         is_live, is_short: false, is_mix, playlist_id, watched_progress, badges: Vec::new(),
+                        feedback_token,
                     });
                 }
                 return;
@@ -243,11 +245,13 @@ let channel_id = tile
                                     .and_then(JsonValue::as_str)
                                     .map(str::to_string)
                             });
+                        let feedback_token = extract_feedback_token(vr);
                         push_unique(out, VideoItem {
                             video_id: vid.to_string(), title, channel_name, channel_id,
                             channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
                             duration_text, duration_secs: None, views_text, published_text,
                             is_live, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                            feedback_token,
                         });
                     }
                     return;
@@ -262,6 +266,7 @@ let channel_id = tile
                         channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
                         duration_text: Some("SHORTS".into()), duration_secs: Some(60), views_text, published_text: None,
                         is_live: false, is_short: true, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                        feedback_token: extract_feedback_token(reel),
                     });
                 }
                 return;
@@ -283,6 +288,7 @@ let channel_id = tile
                             channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
                             duration_text: None, duration_secs: None, views_text: None, published_text: None,
                             is_live: false, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                            feedback_token: extract_feedback_token(vm),
                         });
                     }
                 }
@@ -293,6 +299,28 @@ let channel_id = tile
         JsonValue::Array(arr) => for i in arr { collect_videos(i, out); },
         _ => {}
     }
+}
+
+fn extract_feedback_token(node: &JsonValue) -> Option<String> {
+    let menu_paths: [&[&str]; 2] = [
+        &["onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items"],
+        &["menu", "menuRenderer", "items"],
+    ];
+    for path in menu_paths.iter() {
+        if let Some(arr) = node.path(path).and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(tok) = item
+                    .path(&["menuServiceItemRenderer", "serviceEndpoint", "feedbackEndpoint", "feedbackToken"])
+                    .and_then(JsonValue::as_str)
+                {
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn push_unique(out: &mut Vec<VideoItem>, item: VideoItem) {
@@ -406,10 +434,13 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         playback_url,
         watchtime_url,
         tracking_cpn: String::new(),
-        storyboard: root
-            .path(&["storyboards", "playerStoryboardSpecRenderer", "spec"])
-            .and_then(JsonValue::as_str)
-            .and_then(StoryboardSpec::parse),
+        storyboard: if is_live {
+            None
+        } else {
+            root.path(&["storyboards", "playerStoryboardSpecRenderer", "spec"])
+                .and_then(JsonValue::as_str)
+                .and_then(StoryboardSpec::parse)
+        },
     })
 }
 

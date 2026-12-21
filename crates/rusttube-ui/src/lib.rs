@@ -782,7 +782,7 @@ pub mod navigation {
                     let max_rows = match self.settings_tab {
                         1 => 5,
                         2 => 3 + crate::panels::SB_CATS.len(),
-                        _ => 15,
+                        _ => 19,
                     };
                     match key {
                     RemoteKey::Up if index > 0 => self.focus = FocusZone::SettingsList { index: index - 1 },
@@ -794,7 +794,7 @@ pub mod navigation {
                     }
                     RemoteKey::Left if self.settings_tab > 0 => {
                         self.settings_tab -= 1;
-                        let new_max = if self.settings_tab == 1 { 5 } else { 15 };
+                        let new_max = if self.settings_tab == 1 { 5 } else { 19 };
                         self.focus = FocusZone::SettingsList { index: index.min(new_max - 1) };
                     }
                     RemoteKey::Left | RemoteKey::Back => {
@@ -1074,6 +1074,7 @@ pub mod screens {
         pub sponsor_toast: Option<&'a str>,
         pub sponsor_prompt: Option<&'a str>,
         pub show_osd: bool,
+        pub seek_preview_secs: Option<f64>,
     }
 
     pub struct FrameExtra<'a> {
@@ -1103,6 +1104,7 @@ pub mod screens {
         pub ryd_dislikes_text: Option<&'a str>,
         pub sleep_timer_label: Option<&'a str>,
         pub audio_only: bool,
+        pub context_menu: Option<&'a crate::panels::ContextMenuState>,
     }
 
     impl<'a> Default for FrameExtra<'a> {
@@ -1134,6 +1136,7 @@ pub mod screens {
                 ryd_dislikes_text: None,
                 sleep_timer_label: None,
                 audio_only: false,
+                context_menu: None,
             }
         }
     }
@@ -1181,6 +1184,11 @@ pub mod screens {
                 draw_home_screen(dl, nav, cfg, feed, extra);
                 draw_sidebar(dl, nav, cfg, extra);
             }
+        }
+
+        if let Some(cm) = extra.context_menu {
+            let pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
+            crate::panels::draw_context_menu(dl, cm, pop);
         }
 
         // Global non-watch toast notification (OAuth errors, account switch, etc.)
@@ -1945,9 +1953,11 @@ pub mod screens {
         let bar_w = LOGICAL_WIDTH - 168.0;
         let dur = w.info.length_secs.max(1.0);
 
-        let cur_time = fmt_time(w.position_secs);
+        let display_secs = w.seek_preview_secs.unwrap_or(w.position_secs);
+        let is_scrubbing = w.seek_preview_secs.is_some();
+        let cur_time = fmt_time(display_secs);
         let mut left_lbl = cur_time;
-        if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| w.position_secs >= c.start_secs) {
+        if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| display_secs >= c.start_secs) {
             left_lbl.push_str(" • ");
             left_lbl.push_str(&active_ch.title);
         }
@@ -1967,44 +1977,64 @@ pub mod screens {
             dl.text(qx + 12.0, bar_y - 34.0, 18.0, mul_a(TEXT_PRIMARY, osd_t), true, q);
         }
 
-        let bar_h = 6.0 + 6.0 * seek_t;
+        let effective_seek_t = if is_scrubbing { 1.0 } else { seek_t };
+        let bar_h = 6.0 + 6.0 * effective_seek_t;
         let bar_top = bar_y - (bar_h - 6.0) * 0.5;
+        // 1. Base track & buffered bar
         dl.rounded_rect(bar_x, bar_top, bar_w, bar_h, bar_h * 0.5, mul_a(SEEKBAR_TRACK, osd_t), None);
         dl.rounded_rect(bar_x, bar_top, bar_w * (w.buffered_secs / dur).clamp(0.0, 1.0) as f32, bar_h, bar_h * 0.5, mul_a(SEEKBAR_BUFFERED, osd_t), None);
-        dl.rounded_rect(bar_x, bar_top, bar_w * (w.position_secs / dur).clamp(0.0, 1.0) as f32, bar_h, bar_h * 0.5, mul_a(YT_RED, osd_t), None);
-        if !w.info.chapters.is_empty() && matches!(nav.focus, FocusZone::PlayerSeekbar) {
-            if let Some(cur_idx) = w.info.chapters.iter().rposition(|c| w.position_secs >= c.start_secs) {
+        // 2. Actual playback fill (slightly translucent if SB markers present so watched SB segments stay visible)
+        let play_fill_col = if !w.sponsor_segments.is_empty() { [YT_RED[0], YT_RED[1], YT_RED[2], 228] } else { YT_RED };
+        dl.rounded_rect(bar_x, bar_top, bar_w * (w.position_secs / dur).clamp(0.0, 1.0) as f32, bar_h, bar_h * 0.5, mul_a(play_fill_col, osd_t), None);
+        // 3. Ghost target fill during active scrub preview
+        if let Some(target_s) = w.seek_preview_secs {
+            let p0 = (w.position_secs / dur).clamp(0.0, 1.0) as f32;
+            let p1 = (target_s / dur).clamp(0.0, 1.0) as f32;
+            let gx = bar_x + p0.min(p1) * bar_w;
+            let gw = ((p1 - p0).abs() * bar_w).max(2.0);
+            dl.rounded_rect(gx, bar_top, gw, bar_h, bar_h * 0.5, mul_a([0xFF, 0xFF, 0xFF, 0x55], osd_t), None);
+        }
+        // 4. SponsorBlock colored segment overlays directly on the progress bar
+        for seg in w.sponsor_segments {
+            let sx = bar_x + ((seg.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
+            let sw = (((seg.end_secs - seg.start_secs) / dur).clamp(0.0, 1.0) as f32 * bar_w).max(4.0);
+            dl.rounded_rect(sx, bar_top, sw, bar_h, 0.0, mul_a(seg.marker_rgba(), osd_t), None);
+        }
+        // 5. Active chapter highlight when seekbar focused or scrubbing
+        if !w.info.chapters.is_empty() && (matches!(nav.focus, FocusZone::PlayerSeekbar) || is_scrubbing) {
+            if let Some(cur_idx) = w.info.chapters.iter().rposition(|c| display_secs >= c.start_secs) {
                 let start_s = w.info.chapters[cur_idx].start_secs;
                 let next_s = w.info.chapters.get(cur_idx + 1).map(|c| c.start_secs).unwrap_or(dur);
                 let csx = bar_x + ((start_s / dur).clamp(0.0, 1.0) as f32) * bar_w;
                 let cex = bar_x + ((next_s / dur).clamp(0.0, 1.0) as f32) * bar_w;
                 let csw = (cex - csx).max(2.0);
-                dl.rounded_rect(csx, bar_top - 1.0, csw, bar_h + 2.0, (bar_h + 2.0) * 0.5, mul_a([0xFF, 0xFF, 0xFF, 0x50], osd_t), None);
+                dl.rounded_rect(csx, bar_top - 1.0, csw, bar_h + 2.0, (bar_h + 2.0) * 0.5, mul_a([0xFF, 0xFF, 0xFF, 0x38], osd_t), None);
             }
         }
-        for seg in w.sponsor_segments {
-            let sx = bar_x + ((seg.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
-            let sw = (((seg.end_secs - seg.start_secs) / dur).clamp(0.0, 1.0) as f32 * bar_w).max(6.0);
-            dl.rounded_rect(sx, bar_top, sw, bar_h, 2.0, mul_a(seg.marker_rgba(), osd_t), None);
-        }
+        // 6. Chapter boundary gaps/ticks (skipping t <= 0.5s so left rounded cap stays intact)
         if !w.info.chapters.is_empty() {
             for ch in &w.info.chapters {
+                if ch.start_secs <= 0.5 {
+                    continue;
+                }
                 let cx = bar_x + ((ch.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
-                dl.rounded_rect(cx - 1.5, bar_top, 3.0, bar_h, 0.0, mul_a(BG_CANVAS, osd_t), None);
+                dl.rounded_rect(cx - 1.5, bar_top - 1.0, 3.0, bar_h + 2.0, 0.0, mul_a([0x0F, 0x0F, 0x12, 0xE8], osd_t), None);
             }
         }
-        let knob_x = bar_x + bar_w * (w.position_secs / dur).clamp(0.0, 1.0) as f32;
-        let knob_r = 9.0 + 6.0 * seek_t;
+        let knob_x = bar_x + bar_w * (display_secs / dur).clamp(0.0, 1.0) as f32;
+        let knob_r = 9.0 + 6.0 * effective_seek_t;
         dl.circle(knob_x, bar_top + bar_h * 0.5, knob_r, mul_a(TEXT_PRIMARY, osd_t));
-        if matches!(nav.focus, FocusZone::PlayerSeekbar) {
-            let mut pill_txt = fmt_time(w.position_secs);
-            if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| w.position_secs >= c.start_secs) {
+
+        // 7. Floating storyboard preview card + timestamp & chapter pill
+        if matches!(nav.focus, FocusZone::PlayerSeekbar) || is_scrubbing {
+            let mut pill_txt = fmt_time(display_secs);
+            if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| display_secs >= c.start_secs) {
                 if !active_ch.title.is_empty() {
                     pill_txt.push_str(" • ");
                     pill_txt.push_str(&active_ch.title);
                 }
             }
-            if !w.info.chapters.is_empty() {
+            if !is_scrubbing && !w.info.chapters.is_empty() {
                 pill_txt.push_str("  •  OK/▲ Эпизоды");
             }
             let tw = measure_text(&pill_txt, 20.0, true);
@@ -2012,13 +2042,18 @@ pub mod screens {
             let ph = 36.0;
             let px = (knob_x - pw * 0.5).clamp(bar_x, bar_x + bar_w - pw);
             let py = bar_top - ph - 46.0;
+            let sw = 256.0_f32;
+            let sh = 144.0_f32;
+            let sx = (knob_x - sw * 0.5).clamp(bar_x, bar_x + bar_w - sw);
+            let sy = py - sh - 12.0;
             if let Some(sb_key) = extra.storyboard_preview_key {
-                let sw = 240.0;
-                let sh = 135.0;
-                let sx = (knob_x - sw * 0.5).clamp(bar_x, bar_x + bar_w - sw);
-                let sy = py - sh - 12.0;
-                dl.rounded_rect(sx - 3.0, sy - 3.0, sw + 6.0, sh + 6.0, 12.0, mul_a([0x10, 0x10, 0x10, 0xF0], osd_t), Some((2.0, mul_a(FOCUS_RING, osd_t))));
+                dl.rounded_rect(sx - 3.0, sy - 3.0, sw + 6.0, sh + 6.0, 12.0, mul_a([0x10, 0x10, 0x10, 0xF2], osd_t), Some((2.0, mul_a(FOCUS_RING, osd_t))));
                 dl.image(sb_key, sx, sy, sw, sh, 10.0);
+            } else if is_scrubbing && w.info.storyboard.is_some() {
+                dl.rounded_rect(sx - 3.0, sy - 3.0, sw + 6.0, sh + 6.0, 12.0, mul_a([0x14, 0x14, 0x18, 0xEA], osd_t), Some((2.0, mul_a([0xFF, 0xFF, 0xFF, 0x60], osd_t))));
+                let lt = fmt_time(display_secs);
+                let ltw = measure_text(&lt, 26.0, true);
+                dl.text(sx + (sw - ltw) * 0.5, sy + sh * 0.5 - 14.0, 26.0, mul_a(TEXT_SECONDARY, osd_t), true, &lt);
             }
             dl.rounded_rect(px, py, pw, ph, 12.0, mul_a([0x18, 0x18, 0x18, 0xF5], osd_t), Some((1.0, mul_a([0xFF, 0xFF, 0xFF, 0x2A], osd_t))));
             dl.text_clipped(px + 14.0, py + 7.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &pill_txt, pw - 28.0);
@@ -2221,12 +2256,25 @@ pub mod screens {
         let mut detail_status = String::new();
         let mut detail_body = String::new();
 
+        let qual_badge = if cfg.max_video_height == 0 {
+            "Авто".to_string()
+        } else {
+            format!("{}p", cfg.max_video_height)
+        };
+        let codec_badge = cfg.preferred_codec.label_ru();
+        let fps_badge = format!("{} fps", cfg.max_video_fps);
+        let speed_badge = if (cfg.default_playback_speed - 1.0).abs() < 0.01 {
+            "1.0x".to_string()
+        } else {
+            format!("{:.2}x", cfg.default_playback_speed)
+        };
+        let sub_lang_badge = cfg.subtitles.preferred_language.to_uppercase();
         if nav.settings_tab == 0 {
-            let items: [(IconKind, &str, &str, &str); 15] = [
+            let items: [(IconKind, &str, &str, &str); 19] = [
                 (IconKind::User, "Аккаунт YouTube", &acc_desc, if extra.account_name.is_some() { "Вход выполнен" } else { "Гость" }),
                 (IconKind::Shield, "SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро (подробно во вкладке SponsorBlock)" } else { "Выключен (нажмите OK или перейдите во вкладку SponsorBlock)" }, if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }),
                 (IconKind::Shield, "Блокировка рекламы", "Включена постоянно: рекламные слоты удаляются на уровне InnerTube API", "Всегда вкл"),
-                (IconKind::Settings, "Качество видео", &qual_desc, if cfg.max_video_height == 0 { "Авто" } else if cfg.max_video_height >= 1080 { "1080p" } else if cfg.max_video_height >= 720 { "720p" } else { "480p" }),
+                (IconKind::Settings, "Качество видео", &qual_desc, &qual_badge),
                 (IconKind::Subtitles, "Субтитры", &sub_desc, if cfg.subtitles.enabled_by_default { "Вкл" } else { "Выкл" }),
                 (IconKind::Search, "Язык и регион", &lang_desc, if is_ru { "RU" } else { "EN" }),
                 (IconKind::Next, "Автовоспроизведение", autoplay_desc, if cfg.autoplay_next { "Вкл" } else { "Выкл" }),
@@ -2238,6 +2286,10 @@ pub mod screens {
                 (IconKind::Settings, "Адаптивное качество (ABR)", if cfg.abr_enabled { "Включено — автоматическое понижение разрешения при слабой сети" } else { "Выключено (нажмите OK)" }, if cfg.abr_enabled { "Вкл" } else { "Выкл" }),
                 (IconKind::ThumbDown, "Return YouTube Dislike", if cfg.ryd_enabled { "Включено — отображение счётчика дизлайков в плеере и описании" } else { "Выключено (нажмите OK)" }, if cfg.ryd_enabled { "Вкл" } else { "Выкл" }),
                 (IconKind::Play, "DeArrow (без кликбейта)", if cfg.dearrow_enabled { "Включено — замена кликбейтных заголовков на точные от сообщества" } else { "Выключено (нажмите OK)" }, if cfg.dearrow_enabled { "Вкл" } else { "Выкл" }),
+                (IconKind::Settings, "Кодек видео", "Предпочитаемый видеокодек для аппаратного декодера Starfish (Авто / H.264 / VP9)", codec_badge),
+                (IconKind::Play, "Макс. частота кадров", "Ограничение FPS потока (30 fps снижает нагрузку на Mali-450 / webOS 3.5)", &fps_badge),
+                (IconKind::Next, "Скорость по умолчанию", "Сохранённая скорость воспроизведения, применяемая при открытии новых видео", &speed_badge),
+                (IconKind::Subtitles, "Язык субтитров", "Предпочитаемый язык дорожки субтитров (RU / EN / UK / DE / ES / FR / JA)", &sub_lang_badge),
             ];
 
             if let Some(&(ic, ti, de, st)) = items.get(focused_idx) {

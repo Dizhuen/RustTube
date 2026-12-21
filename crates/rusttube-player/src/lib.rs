@@ -4,6 +4,7 @@
 pub mod hls;
 pub mod mp4;
 
+use rusttube_core::config::{PlaybackProfile, PreferredCodec};
 use rusttube_core::error::Result;
 use rusttube_core::models::{AudioStream, PlaybackInfo, Playlist, VideoStream};
 
@@ -27,26 +28,70 @@ pub mod selector {
         prefer_avc_hw: bool,
         audio_stream_index: Option<usize>,
     ) -> SelectedStreams {
+        let profile = PlaybackProfile {
+            max_height,
+            max_fps: 60,
+            preferred_codec: if prefer_avc_hw { PreferredCodec::Auto } else { PreferredCodec::Vp9 },
+        };
+        select_streams_with_profile(info, profile, audio_stream_index)
+    }
+
+    pub fn select_streams_with_profile(
+        info: &PlaybackInfo,
+        profile: PlaybackProfile,
+        audio_stream_index: Option<usize>,
+    ) -> SelectedStreams {
         if info.is_live {
             if let Some(hls) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.clone()) {
                 return SelectedStreams { video: None, audio: None, hls_live_url: Some(hls) };
             }
         }
-        // On webOS 3.5 (NDL v1), strictly prefer hardware-decodable H.264 (avc1) up to max_height
-        let avc_only: Vec<&VideoStream> = info.video_streams.iter()
-            .filter(|s| s.codec.starts_with("avc1") || s.mime_type.contains("avc1") || s.itag == 18 || s.itag == 22 || s.itag == 136 || s.itag == 137)
-            .collect();
-        let pool: Vec<&VideoStream> = if prefer_avc_hw && !avc_only.is_empty() {
-            avc_only
-        } else {
-            info.video_streams.iter().collect()
+        let is_avc = |s: &&VideoStream| {
+            s.codec.starts_with("avc1")
+                || s.mime_type.contains("avc1")
+                || matches!(s.itag, 18 | 22 | 133 | 134 | 135 | 136 | 137 | 298 | 299)
+        };
+        let is_vp9 = |s: &&VideoStream| {
+            s.codec.starts_with("vp9")
+                || s.codec.starts_with("vp09")
+                || s.mime_type.contains("vp9")
+                || s.mime_type.contains("webm")
+        };
+        let avc_only: Vec<&VideoStream> = info.video_streams.iter().filter(is_avc).collect();
+        let vp9_only: Vec<&VideoStream> = info.video_streams.iter().filter(is_vp9).collect();
+        let pool: Vec<&VideoStream> = match profile.preferred_codec {
+            PreferredCodec::H264 => {
+                if !avc_only.is_empty() { avc_only } else { info.video_streams.iter().collect() }
+            }
+            PreferredCodec::Vp9 => {
+                if !vp9_only.is_empty() { vp9_only } else if !avc_only.is_empty() { avc_only } else { info.video_streams.iter().collect() }
+            }
+            PreferredCodec::Auto => {
+                // On webOS 3.5, prefer hardware-decodable H.264 up to 1080p, allow VP9 when higher resolution requested
+                if (profile.max_height == 0 || profile.max_height <= 1080) && !avc_only.is_empty() {
+                    avc_only
+                } else {
+                    info.video_streams.iter().collect()
+                }
+            }
         };
 
+        let height_ok = |s: &&VideoStream| profile.max_height == 0 || s.height == 0 || s.height <= profile.max_height;
+        let fps_ok = |s: &&VideoStream| profile.max_fps == 0 || s.fps == 0 || s.fps <= profile.max_fps;
+        let score = |s: &&VideoStream| (s.height as u64) * 10_000_000 + (s.fps as u64) * 10_000 + s.bitrate / 1000;
+
         let video = pool.iter()
-            .filter(|s| max_height == 0 || s.height == 0 || s.height <= max_height)
-            .max_by_key(|s| (s.height as u64) * 10_000_000 + (s.fps as u64) * 10_000 + s.bitrate / 1000)
+            .filter(|s| height_ok(s) && fps_ok(s))
+            .max_by_key(|s| score(s))
             .copied()
             .cloned()
+            .or_else(|| {
+                pool.iter()
+                    .filter(|s| height_ok(s))
+                    .max_by_key(|s| score(s))
+                    .copied()
+                    .cloned()
+            })
             .or_else(|| pool.first().copied().cloned())
             .or_else(|| info.video_streams.first().cloned());
 
@@ -85,6 +130,7 @@ pub trait MediaBackend: Send {
     }
     fn set_video_area(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) -> Result<()> { Ok(()) }
     fn set_stream_user_agent(&mut self, _ua: &str) {}
+    fn set_playback_profile(&mut self, _profile: PlaybackProfile) {}
     fn play(&mut self) -> Result<()>;
     fn pause(&mut self) -> Result<()>;
     fn seek_secs(&mut self, position_secs: f64) -> Result<()>;
@@ -144,10 +190,15 @@ impl PlayerController {
     pub fn open_playback(&mut self, info: PlaybackInfo, max_height: u32) -> Result<()> {
         self.open_playback_with_audio(info, max_height, None)
     }
+    pub fn set_playback_profile(&mut self, profile: PlaybackProfile) {
+        self.backend.set_playback_profile(profile);
+    }
     pub fn open_playback_with_audio(&mut self, info: PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
-        self.speed = 1.0;
         self.backend.set_stream_user_agent(&info.stream_user_agent);
         let res = self.backend.open_playback_with_audio(&info, max_height, audio_idx);
+        if (self.speed - 1.0).abs() > 0.01 {
+            let _ = self.backend.set_speed(self.speed);
+        }
         self.current = Some(info);
         res
     }

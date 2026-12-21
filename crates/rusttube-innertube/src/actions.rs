@@ -534,6 +534,47 @@ impl InnerTubeClient {
         }
     }
 
+    /// Background pre-resolve variant with cooperative `AtomicU32` cancellation.
+    /// Does not flush active visitorData or mutate active profile if cancelled.
+    pub fn fetch_playback_cancellable(
+        &self,
+        video_id: &str,
+        gen_tok: &std::sync::atomic::AtomicU32,
+        expected_gen: u32,
+    ) -> Result<PlaybackInfo> {
+        use std::sync::atomic::Ordering;
+        let is_cancelled = || gen_tok.load(Ordering::Acquire) != expected_gen;
+        if is_cancelled() {
+            return Err(Error::Api("preload cancelled".into()));
+        }
+        let profiles = self.playback_profiles();
+        let start_idx = self.active_playback_profile_idx();
+        let mut last_err = Error::Api("No InnerTube player profile returned playable streams".into());
+
+        // Try up to 2 primary profiles in background preload to keep CPU/network light on webOS 3.5.
+        let max_attempts = profiles.len().min(2);
+        for offset in 0..max_attempts {
+            if is_cancelled() {
+                return Err(Error::Api("preload cancelled".into()));
+            }
+            let prof_idx = (start_idx + offset) % profiles.len();
+            let profile = profiles[prof_idx];
+            match self.try_playback_profile(video_id, profile, "preload") {
+                Ok((cpn, mut info)) => {
+                    if is_cancelled() {
+                        return Err(Error::Api("preload cancelled".into()));
+                    }
+                    self.hydrate_playback_info(video_id, &cpn, profile, &mut info);
+                    return Ok(info);
+                }
+                Err((_, err, _)) => {
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn fetch_playback_excluding(&self, video_id: &str, excluded_profiles: &[&str]) -> Result<PlaybackInfo> {
         let profiles = self.playback_profiles();
         let start_idx = self.active_playback_profile_idx();
@@ -856,6 +897,83 @@ impl InnerTubeClient {
             ("playlistId", JsonValue::String("WL".into())),
             ("actions", JsonValue::Array(vec![action])),
         ])?;
+        Ok(())
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: &str, video_id: &str) -> Result<()> {
+        let action = JsonValue::object(vec![
+            ("action", JsonValue::String("ACTION_ADD_VIDEO".into())),
+            ("addedVideoId", JsonValue::String(video_id.into())),
+        ]);
+        let _ = self.post("browse/edit_playlist", ClientProfile::TvHtml5, vec![
+            ("playlistId", JsonValue::String(playlist_id.into())),
+            ("actions", JsonValue::Array(vec![action])),
+        ])?;
+        Ok(())
+    }
+
+    pub fn fetch_user_playlists(&self, video_id: &str) -> Result<Vec<(String, String)>> {
+        fn collect_add_to_options(node: &JsonValue, out: &mut Vec<(String, String)>) {
+            match node {
+                JsonValue::Object(map) => {
+                    if let Some(opt) = map.get("playlistAddToOptionRenderer") {
+                        let pid = opt.get("playlistId").and_then(JsonValue::as_str).unwrap_or("");
+                        let title = opt.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
+                        if !pid.is_empty() && !title.is_empty() && !out.iter().any(|(id, _)| id == pid) {
+                            out.push((pid.to_string(), title));
+                        }
+                    }
+                    if let Some(pl) = map.get("playlistRenderer").or_else(|| map.get("gridPlaylistRenderer")) {
+                        let pid = pl.get("playlistId").and_then(JsonValue::as_str).unwrap_or("");
+                        let title = pl.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
+                        if !pid.is_empty() && !title.is_empty() && !out.iter().any(|(id, _)| id == pid) {
+                            out.push((pid.to_string(), title));
+                        }
+                    }
+                    for v in map.values() {
+                        collect_add_to_options(v, out);
+                    }
+                }
+                JsonValue::Array(arr) => {
+                    for it in arr {
+                        collect_add_to_options(it, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        if let Ok(root) = self.post(
+            "playlist/get_add_to_playlist",
+            ClientProfile::TvHtml5,
+            vec![("videoIds", JsonValue::Array(vec![JsonValue::String(video_id.into())]))],
+        ) {
+            collect_add_to_options(&root, &mut out);
+        }
+        if out.is_empty() {
+            if let Ok(root) = self.post(
+                "browse",
+                ClientProfile::TvHtml5,
+                vec![("browseId", JsonValue::String("FEplaylist_aggregation".into()))],
+            ) {
+                collect_add_to_options(&root, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn send_feedback(&self, feedback_token: &str) -> Result<()> {
+        if feedback_token.is_empty() {
+            return Ok(());
+        }
+        let _ = self.post(
+            "feedback",
+            ClientProfile::TvHtml5,
+            vec![(
+                "feedbackTokens",
+                JsonValue::Array(vec![JsonValue::String(feedback_token.into())]),
+            )],
+        )?;
         Ok(())
     }
 

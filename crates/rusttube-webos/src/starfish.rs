@@ -12,7 +12,8 @@ use rusttube_player::mp4::{
     avcc_to_annexb, parse_fragment, parse_init, wrap_adts, AacConfig, AvcConfig, Mp4Init,
     Mp4Sample,
 };
-use rusttube_player::selector::select_streams_with_audio;
+use rusttube_core::config::PlaybackProfile;
+use rusttube_player::selector::select_streams_with_profile;
 use rusttube_player::{MediaBackend, PlaybackState};
 use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
@@ -700,6 +701,7 @@ pub struct StarfishMediaBackend {
     shared: Arc<SharedState>,
     worker: Option<JoinHandle<()>>,
     stream_ua: String,
+    playback_profile: PlaybackProfile,
 }
 
 impl StarfishMediaBackend {
@@ -713,6 +715,7 @@ impl StarfishMediaBackend {
             shared: Arc::new(SharedState::new(desired_area)),
             worker: None,
             stream_ua: "Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1".to_string(),
+            playback_profile: PlaybackProfile::default(),
         }
     }
 
@@ -738,7 +741,9 @@ impl MediaBackend for StarfishMediaBackend {
 
     fn open_playback_with_audio(&mut self, info: &PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
         let _ = self.stop();
-        let selected = select_streams_with_audio(info, max_height, true, audio_idx);
+        let mut prof = self.playback_profile;
+        prof.max_height = max_height;
+        let selected = select_streams_with_profile(info, prof, audio_idx);
         if selected.video.is_none() && selected.hls_live_url.is_none() {
             return Err(Error::Media("Нет поддерживаемого аппаратного H.264/AAC или HLS потока".into()));
         }
@@ -766,6 +771,10 @@ impl MediaBackend for StarfishMediaBackend {
         if !ua.is_empty() {
             self.stream_ua = ua.to_string();
         }
+    }
+
+    fn set_playback_profile(&mut self, profile: PlaybackProfile) {
+        self.playback_profile = profile;
     }
 
     fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {

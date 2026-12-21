@@ -5,7 +5,8 @@ use rusttube_core::http::{HttpClient, HttpRequest};
 use rusttube_core::models::{AudioStream, PlaybackInfo, VideoStream};
 use rusttube_player::hls::{demux_mpegts, parse_master_playlist, parse_media_playlist, select_best_variant};
 use rusttube_player::mp4::{avcc_to_annexb, parse_fragment, parse_init, wrap_adts, AacConfig, AvcConfig, Mp4Init};
-use rusttube_player::selector::select_streams_with_audio;
+use rusttube_core::config::PlaybackProfile;
+use rusttube_player::selector::select_streams_with_profile;
 use rusttube_player::{MediaBackend, PlaybackState};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -231,13 +232,14 @@ pub struct NdlMediaBackend {
     http: Arc<dyn HttpClient>, ffi: Option<Arc<NdlV1Ffi>>, app_id: String,
     shared: Arc<SharedState>, worker: Option<JoinHandle<()>>,
     desired_area: (i32, i32, i32, i32),
+    playback_profile: PlaybackProfile,
 }
 
 impl NdlMediaBackend {
     pub fn new(http: Arc<dyn HttpClient>) -> Self {
         let app_id = std::env::var("APPID").or_else(|_| std::env::var("WEBOS_APP_ID")).unwrap_or_else(|_| "com.rusttube.app".into());
         let desired_area = (0, 0, 1920, 1080);
-        Self { http, ffi: NdlV1Ffi::try_load().map(Arc::new), app_id, shared: Arc::new(SharedState::new(desired_area)), worker: None, desired_area }
+        Self { http, ffi: NdlV1Ffi::try_load().map(Arc::new), app_id, shared: Arc::new(SharedState::new(desired_area)), worker: None, desired_area, playback_profile: PlaybackProfile::default() }
     }
     pub fn has_hardware_ndl(&self) -> bool { self.ffi.is_some() }
 }
@@ -249,7 +251,9 @@ impl MediaBackend for NdlMediaBackend {
     }
     fn open_playback_with_audio(&mut self, info: &PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
         let _ = self.stop();
-        let selected = select_streams_with_audio(info, max_height, true, audio_idx);
+        let mut prof = self.playback_profile;
+        prof.max_height = max_height;
+        let selected = select_streams_with_profile(info, prof, audio_idx);
         if selected.video.is_none() && selected.hls_live_url.is_none() { return Err(Error::Media("No playable H.264 or HLS stream found".into())); }
         self.shared = Arc::new(SharedState::new(self.desired_area));
         self.shared.set_state(PlaybackState::Buffering);
@@ -260,6 +264,7 @@ impl MediaBackend for NdlMediaBackend {
         }));
         Ok(())
     }
+    fn set_playback_profile(&mut self, profile: PlaybackProfile) { self.playback_profile = profile; }
     fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
         self.desired_area = (x, y, w, h);
         if let Ok(mut g) = self.shared.video_area.lock() {

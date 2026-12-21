@@ -13,7 +13,7 @@ impl SponsorAction {
     pub fn from_str(s: &str) -> Self {
         match s {
             "auto_skip" => SponsorAction::AutoSkip,
-            "manual_prompt" => SponsorAction::ManualPrompt,
+            "manual_prompt" | "prompt" => SponsorAction::ManualPrompt,
             "mute" => SponsorAction::Mute,
             _ => SponsorAction::Off,
         }
@@ -43,6 +43,65 @@ impl SponsorAction {
             SponsorAction::ManualPrompt => "Кнопка пропуска",
             SponsorAction::Mute => "Без звука",
             SponsorAction::Off => "Выкл.",
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferredCodec {
+    Auto,
+    H264,
+    Vp9,
+}
+
+impl PreferredCodec {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "h264" => PreferredCodec::H264,
+            "vp9" => PreferredCodec::Vp9,
+            _ => PreferredCodec::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PreferredCodec::Auto => "auto",
+            PreferredCodec::H264 => "h264",
+            PreferredCodec::Vp9 => "vp9",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            PreferredCodec::Auto => PreferredCodec::H264,
+            PreferredCodec::H264 => PreferredCodec::Vp9,
+            PreferredCodec::Vp9 => PreferredCodec::Auto,
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            PreferredCodec::Auto => "Авто",
+            PreferredCodec::H264 => "H.264 (HW)",
+            PreferredCodec::Vp9 => "VP9",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackProfile {
+    pub max_height: u32,
+    pub max_fps: u32,
+    pub preferred_codec: PreferredCodec,
+}
+
+impl Default for PlaybackProfile {
+    fn default() -> Self {
+        Self {
+            max_height: 1080,
+            max_fps: 60,
+            preferred_codec: PreferredCodec::Auto,
         }
     }
 }
@@ -157,6 +216,9 @@ pub struct AppConfig {
     pub language: Language,
     pub region_code: String,
     pub max_video_height: u32,
+    pub max_video_fps: u32,
+    pub preferred_codec: PreferredCodec,
+    pub default_playback_speed: f32,
     pub prefer_avc_hw: bool,
     pub autoplay_next: bool,
     pub texture_cache_mb: usize,
@@ -181,6 +243,9 @@ impl Default for AppConfig {
             language: Language::Ru,
             region_code: "RU".into(),
             max_video_height: 1080,
+            max_video_fps: 60,
+            preferred_codec: PreferredCodec::Auto,
+            default_playback_speed: 1.0,
             prefer_avc_hw: true,
             autoplay_next: true,
             texture_cache_mb: 48,
@@ -202,6 +267,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn playback_profile(&self) -> PlaybackProfile {
+        PlaybackProfile {
+            max_height: self.max_video_height,
+            max_fps: self.max_video_fps,
+            preferred_codec: self.preferred_codec,
+        }
+    }
+
     /// Returns a writable persistent directory for config & user data on LG webOS 3.5 and Linux.
     pub fn persistent_dir() -> PathBuf {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
@@ -318,6 +391,17 @@ impl AppConfig {
                 if let Some(b) = v.get("dearrow_enabled").and_then(JsonValue::as_bool) {
                     cfg.dearrow_enabled = b;
                 }
+                if let Some(c) = v.get("preferred_codec").and_then(JsonValue::as_str) {
+                    cfg.preferred_codec = PreferredCodec::from_str(c);
+                } else if let Some(avc) = v.get("prefer_avc_hw").and_then(JsonValue::as_bool) {
+                    cfg.preferred_codec = if avc { PreferredCodec::Auto } else { PreferredCodec::Vp9 };
+                }
+                if let Some(fps) = v.get("max_video_fps").and_then(JsonValue::as_u64) {
+                    cfg.max_video_fps = if fps <= 30 { 30 } else { 60 };
+                }
+                if let Some(sp) = v.get("default_playback_speed").and_then(JsonValue::as_f64) {
+                    cfg.default_playback_speed = (sp as f32).clamp(0.25, 2.0);
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -339,7 +423,10 @@ impl AppConfig {
             ("language", JsonValue::String(self.language.code().into())),
             ("region_code", JsonValue::String(self.region_code.clone())),
             ("max_video_height", JsonValue::Number(self.max_video_height as f64)),
-            ("prefer_avc_hw", JsonValue::Bool(self.prefer_avc_hw)),
+            ("max_video_fps", JsonValue::Number(self.max_video_fps as f64)),
+            ("preferred_codec", JsonValue::String(self.preferred_codec.as_str().into())),
+            ("default_playback_speed", JsonValue::Number(self.default_playback_speed as f64)),
+            ("prefer_avc_hw", JsonValue::Bool(self.preferred_codec != PreferredCodec::Vp9)),
             ("autoplay_next", JsonValue::Bool(self.autoplay_next)),
             ("texture_cache_mb", JsonValue::Number(self.texture_cache_mb as f64)),
             ("sponsorblock_enabled", JsonValue::Bool(self.sponsorblock.enabled)),

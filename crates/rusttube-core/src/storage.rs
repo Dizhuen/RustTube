@@ -21,6 +21,7 @@ pub struct UserStore {
     pub watch_later: Vec<VideoItem>,
     pub liked_ids: HashSet<String>,
     pub liked_videos: Vec<VideoItem>,
+    pub hidden_video_ids: HashSet<String>,
     pub subscribed_channels: HashMap<String, String>,
     pub search_history: Vec<String>,
     pub auth_tokens: Option<AuthTokens>,
@@ -58,6 +59,11 @@ impl UserStore {
                 if let Some(arr) = root.get("search_history").and_then(JsonValue::as_array) {
                     for e in arr {
                         if let Some(q) = e.as_str() { s.search_history.push(q.to_string()); }
+                    }
+                }
+                if let Some(arr) = root.get("hidden_video_ids").and_then(JsonValue::as_array) {
+                    for e in arr {
+                        if let Some(id) = e.as_str() { s.hidden_video_ids.insert(id.to_string()); }
                     }
                 }
                 if let Some(obj) = root.get("subscribed_channels").and_then(JsonValue::as_object) {
@@ -119,8 +125,25 @@ impl UserStore {
         if let Some(t) = &self.auth_tokens {
             root_fields.push(("auth_tokens", auth_to_json(t)));
         }
+        let hidden_json = JsonValue::Array(
+            self.hidden_video_ids.iter().take(500).map(|id| JsonValue::String(id.clone())).collect(),
+        );
+        root_fields.push(("hidden_video_ids", hidden_json));
         let out = JsonValue::object(root_fields).to_json_string();
-        let _ = fs::write(self.dir.join("user_data.json"), out);
+        let final_path = self.dir.join("user_data.json");
+        let tmp_path = self.dir.join("user_data.json.tmp");
+        let wrote = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(out.as_bytes())?;
+            f.flush()?;
+            fs::rename(&tmp_path, &final_path)?;
+            Ok(())
+        })();
+        if wrote.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::write(&final_path, out);
+        }
     }
 
     pub fn add_or_update_account(&mut self, tokens: AuthTokens) -> usize {
@@ -173,12 +196,38 @@ impl UserStore {
     }
 
     pub fn record_watch(&mut self, mut video: VideoItem, position_secs: f64, duration_secs: f64) {
-        let prog = if duration_secs > 5.0 { (position_secs / duration_secs).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let existing = self.history.iter().find(|h| h.video.video_id == video.video_id).cloned();
+        let (final_pos, prog) = if duration_secs > 5.0 {
+            let p = (position_secs / duration_secs).clamp(0.0, 1.0) as f32;
+            (position_secs.max(0.0), p)
+        } else if let Some(prev) = existing {
+            if position_secs <= 1.0 && prev.video.watched_progress > 0.0 {
+                (prev.position_secs, prev.video.watched_progress)
+            } else {
+                (position_secs.max(0.0), prev.video.watched_progress)
+            }
+        } else {
+            (position_secs.max(0.0), 0.0)
+        };
+        if duration_secs > 1.0 && video.duration_secs.is_none() {
+            video.duration_secs = Some(duration_secs.round() as u64);
+        }
         video.watched_progress = prog;
         self.history.retain(|h| h.video.video_id != video.video_id);
-        self.history.insert(0, WatchHistoryEntry { video, position_secs });
+        self.history.insert(0, WatchHistoryEntry { video, position_secs: final_pos });
         self.history.truncate(60);
         self.save();
+    }
+
+    pub fn hide_video(&mut self, video_id: &str) {
+        if !video_id.is_empty() {
+            self.hidden_video_ids.insert(video_id.to_string());
+            self.save();
+        }
+    }
+
+    pub fn is_hidden(&self, video_id: &str) -> bool {
+        self.hidden_video_ids.contains(video_id)
     }
 
     pub fn resume_position(&self, video_id: &str) -> f64 {
@@ -300,6 +349,7 @@ fn video_to_fields(v: &VideoItem) -> Vec<(&'static str, JsonValue)> {
     ];
     if let Some(cid) = &v.channel_id { f.push(("channel_id", JsonValue::String(cid.clone()))); }
     if let Some(dt) = &v.duration_text { f.push(("duration_text", JsonValue::String(dt.clone()))); }
+    if let Some(ds) = v.duration_secs { f.push(("duration_secs", JsonValue::Number(ds as f64))); }
     if let Some(vt) = &v.views_text { f.push(("views_text", JsonValue::String(vt.clone()))); }
     if let Some(pt) = &v.published_text { f.push(("published_text", JsonValue::String(pt.clone()))); }
     if let Some(pid) = &v.playlist_id { f.push(("playlist_id", JsonValue::String(pid.clone()))); }
@@ -316,7 +366,7 @@ fn parse_video_json(e: &JsonValue) -> Option<VideoItem> {
         channel_avatar_url: None,
         thumbnail_url: e.get("thumbnail_url").and_then(JsonValue::as_str).unwrap_or("").to_string(),
         duration_text: e.get("duration_text").and_then(JsonValue::as_str).map(String::from),
-        duration_secs: None,
+        duration_secs: e.get("duration_secs").and_then(JsonValue::as_u64),
         views_text: e.get("views_text").and_then(JsonValue::as_str).map(String::from),
         published_text: e.get("published_text").and_then(JsonValue::as_str).map(String::from),
         is_live: e.get("is_live").and_then(JsonValue::as_bool).unwrap_or(false),
@@ -325,5 +375,6 @@ fn parse_video_json(e: &JsonValue) -> Option<VideoItem> {
         playlist_id: e.get("playlist_id").and_then(JsonValue::as_str).map(String::from),
         watched_progress: e.get("watched_progress").and_then(JsonValue::as_f64).unwrap_or(0.0) as f32,
         badges: Vec::new(),
+        feedback_token: None,
     })
 }
