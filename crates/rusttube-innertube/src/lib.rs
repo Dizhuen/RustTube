@@ -538,6 +538,9 @@ impl InnerTubeClient {
     }
 
     pub fn execute_tv_authed_get(&self, url: &str) -> Result<rusttube_core::http::HttpResponse> {
+        if !is_allowed_youtube_auth_url(url) {
+            return Err(Error::Api(format!("Refused authenticated request to untrusted URL host: {}", url)));
+        }
         let build_req = |token: Option<&str>| {
             let mut req = HttpRequest::get(url)
                 .with_timeout_ms(10000)
@@ -796,31 +799,51 @@ impl InnerTubeClient {
         Ok(None)
     }
 
-    /// Leantube `refresh_auth`: POST oauth2.googleapis.com/token with JSON payload.
+    /// Refreshes OAuth2 access token via standard `application/x-www-form-urlencoded` POST.
     pub fn refresh_access_token(&self, client_id: &str, secret: &str, refresh_token: &str) -> Result<AuthTokens> {
-        let body = JsonValue::object(vec![
-            ("client_id", JsonValue::String(client_id.into())),
-            (concat!("client_", "secret"), JsonValue::String(secret.into())),
-            ("refresh_token", JsonValue::String(refresh_token.into())),
-            ("grant_type", JsonValue::String("refresh_token".into())),
-        ])
-        .to_json_string();
-        let req = HttpRequest::post_json(
+        let form = format!(
+            "client_id={}&{}={}&refresh_token={}&grant_type=refresh_token",
+            url_encode(client_id),
+            concat!("client_", "secret"),
+            url_encode(secret),
+            url_encode(refresh_token),
+        );
+        let req = HttpRequest::post_form(
             concat!("https:", "/", "/oauth2.googleapis.com/token"),
-            body,
+            form,
         )
         .with_timeout_ms(5000);
         let resp = self.http.execute(&req)?;
+        if resp.status != 200 {
+            let err_msg = resp
+                .text()
+                .ok()
+                .and_then(|t| JsonValue::parse(&t).ok())
+                .and_then(|j| {
+                    j.get("error_description")
+                        .and_then(JsonValue::as_str)
+                        .or_else(|| j.get("error").and_then(JsonValue::as_str))
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("HTTP {}", resp.status));
+            return Err(Error::Api(format!("OAuth2 refresh failed: {}", err_msg)));
+        }
         let json = JsonValue::parse(&resp.text()?)?;
         let tok = json.get("access_token").and_then(JsonValue::as_str).filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::Api("OAuth2 refresh failed".into()))?;
+            .ok_or_else(|| Error::Api("OAuth2 refresh failed: missing access_token".into()))?;
+        let rotated_rt = json
+            .get("refresh_token")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(refresh_token)
+            .to_string();
         let expires = json.get("expires_in").and_then(JsonValue::as_u64).unwrap_or(3600);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         self.set_access_token(Some(tok.to_string()));
-        self.set_refresh_token(Some(refresh_token.to_string()));
+        self.set_refresh_token(Some(rotated_rt.clone()));
         Ok(AuthTokens {
             access_token: tok.to_string(),
-            refresh_token: Some(refresh_token.to_string()),
+            refresh_token: Some(rotated_rt),
             expires_at_unix: now + expires,
             account_name: None,
             account_handle: None,
@@ -894,5 +917,90 @@ mod tests {
         let res = client.fetch_playback("dQw4w9WgXcQ");
         assert!(res.is_err(), "403 streams must not be returned as playable");
         assert!(mock.reset_count() >= 1, "clear_visitor_data must flush pooled HTTP connections on 403");
+    }
+}
+
+
+pub fn is_allowed_youtube_auth_url(url: &str) -> bool {
+    let rest = match url.strip_prefix("https://") {
+        Some(r) => r,
+        None => return false,
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "s.youtube.com" | "youtubei.googleapis.com"
+    )
+}
+
+
+#[cfg(test)]
+mod p0_innertube_tests {
+    use super::*;
+    use rusttube_core::http::MockHttpClient;
+    use std::sync::Arc;
+
+    #[test]
+    fn tz004_extract_alr_factory_utf8_boundary_no_panic() {
+        let pad_before = "я".repeat(150);
+        let pad_after = "🔥".repeat(100);
+        let js = format!("{}JP=function(a,b,c){{a=new X();a.set(\"alr\",\"yes\");return a}}{}", pad_before, pad_after);
+        assert_eq!(decipher::extract_alr_factory_name(&js).as_deref(), Some("JP"));
+    }
+
+    #[test]
+    fn tz006_search_suggestions_inverted_brackets_no_panic() {
+        let mock = Arc::new(MockHttpClient::new());
+        mock.stub("suggestqueries-clients6.youtube.com", 200, b"]invalid[".to_vec());
+        let client = InnerTubeClient::new(mock, Language::Ru, "RU");
+        assert!(client.fetch_search_suggestions("test").is_empty());
+    }
+
+    #[test]
+    fn tz015_authed_get_host_allowlist() {
+        assert!(is_allowed_youtube_auth_url("https://www.youtube.com/api/stats/watchtime"));
+        assert!(is_allowed_youtube_auth_url("https://s.youtube.com/api/stats/playback"));
+        assert!(is_allowed_youtube_auth_url("https://youtubei.googleapis.com/youtubei/v1/browse"));
+        assert!(!is_allowed_youtube_auth_url("http://www.youtube.com/api/stats/watchtime"));
+        assert!(!is_allowed_youtube_auth_url("https://attacker.example/track"));
+        assert!(!is_allowed_youtube_auth_url("https://www.youtube.com@attacker.example/x"));
+
+        let mock = Arc::new(MockHttpClient::new());
+        let client = InnerTubeClient::new(mock, Language::Ru, "RU");
+        client.set_access_token(Some("secret_tok".into()));
+        assert!(client.execute_tv_authed_get("https://attacker.example/track").is_err());
+    }
+
+    #[test]
+    fn tz033_parser_deep_tree_no_stack_overflow() {
+        let mut node = JsonValue::Object(std::collections::BTreeMap::new());
+        for _ in 0..64 {
+            node = JsonValue::Array(vec![node]);
+        }
+        let feed = parser::parse_feed_page(&node);
+        assert!(feed.shelves.is_empty());
+    }
+
+    #[test]
+    fn tz035_refresh_access_token_status_and_rotation() {
+        let mock = Arc::new(MockHttpClient::new());
+        mock.stub(
+            "oauth2.googleapis.com/token",
+            200,
+            br#"{"access_token":"new_acc","refresh_token":"rotated_rt","expires_in":3600}"#.to_vec(),
+        );
+        let client = InnerTubeClient::new(mock, Language::Ru, "RU");
+        let tok = client.refresh_access_token("cid", "csec", "old_rt").unwrap();
+        assert_eq!(tok.access_token, "new_acc");
+        assert_eq!(tok.refresh_token.as_deref(), Some("rotated_rt"));
+
+        let mock_err = Arc::new(MockHttpClient::new());
+        mock_err.stub("oauth2.googleapis.com/token", 400, br#"{"error":"invalid_grant"}"#.to_vec());
+        let client_err = InnerTubeClient::new(mock_err, Language::Ru, "RU");
+        assert!(client_err.refresh_access_token("cid", "csec", "old_rt").is_err());
     }
 }

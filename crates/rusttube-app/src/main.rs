@@ -2490,10 +2490,10 @@ fn main() {
                                 let _ = cfg.save(&cfg_path);
                             }
                             2 => {
-                                cfg.sponsorblock.enabled = !cfg.sponsorblock.enabled;
-                                let _ = cfg.save(&cfg_path);
-                                let state = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" };
-                                sb_toast = Some((format!("Блокировка рекламы и интеграций: {}", state), Instant::now()));
+                                sb_toast = Some((
+                                    "Блокировка рекламы в InnerTube всегда активна".into(),
+                                    Instant::now(),
+                                ));
                             }
                             3 => {
                                 let pos = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0);
@@ -2744,6 +2744,10 @@ fn main() {
             const SB_PROMPT_AUTO_HIDE_SECS: f32 = 6.0;
             match sb_engine.evaluate(cur_pos, &cfg.sponsorblock) {
                 SkipDirective::AutoSkip { target_secs, segment, .. } => {
+                    if sb_muted_active {
+                        let _ = player.set_muted(false);
+                        sb_muted_active = false;
+                    }
                     last_sb_skip_from = Some(cur_pos);
                     sb_prompt_dismissed_uuid = Some(segment.uuid.clone());
                     sb_prompt_seg = None;
@@ -2756,6 +2760,10 @@ fn main() {
                     ));
                 }
                 SkipDirective::PromptSkip(seg) => {
+                    if sb_muted_active {
+                        let _ = player.set_muted(false);
+                        sb_muted_active = false;
+                    }
                     if sb_prompt_dismissed_uuid.as_deref() == Some(seg.uuid.as_str()) {
                         sb_prompt_seg = None;
                         sb_prompt_shown_at = None;

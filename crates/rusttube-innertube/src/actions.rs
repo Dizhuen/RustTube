@@ -729,6 +729,9 @@ impl InnerTubeClient {
         let text = match resp.text() { Ok(t) => t, Err(_) => return Vec::new() };
         let start = match text.find('[') { Some(i) => i, None => return Vec::new() };
         let end = match text.rfind(']') { Some(i) => i, None => return Vec::new() };
+        if start > end {
+            return Vec::new();
+        }
         let json = match JsonValue::parse(&text[start..=end]) { Ok(v) => v, Err(_) => return Vec::new() };
         let mut out = Vec::new();
         if let Some(arr) = json.as_array().and_then(|a| a.get(1)).and_then(JsonValue::as_array) {
@@ -913,7 +916,11 @@ impl InnerTubeClient {
     }
 
     pub fn fetch_user_playlists(&self, video_id: &str) -> Result<Vec<(String, String)>> {
-        fn collect_add_to_options(node: &JsonValue, out: &mut Vec<(String, String)>) {
+        const MAX_WALK_DEPTH: usize = 48;
+        fn collect_add_to_options(node: &JsonValue, out: &mut Vec<(String, String)>, depth: usize) {
+            if depth >= MAX_WALK_DEPTH {
+                return;
+            }
             match node {
                 JsonValue::Object(map) => {
                     if let Some(opt) = map.get("playlistAddToOptionRenderer") {
@@ -931,12 +938,12 @@ impl InnerTubeClient {
                         }
                     }
                     for v in map.values() {
-                        collect_add_to_options(v, out);
+                        collect_add_to_options(v, out, depth + 1);
                     }
                 }
                 JsonValue::Array(arr) => {
                     for it in arr {
-                        collect_add_to_options(it, out);
+                        collect_add_to_options(it, out, depth + 1);
                     }
                 }
                 _ => {}
@@ -948,7 +955,7 @@ impl InnerTubeClient {
             ClientProfile::TvHtml5,
             vec![("videoIds", JsonValue::Array(vec![JsonValue::String(video_id.into())]))],
         ) {
-            collect_add_to_options(&root, &mut out);
+            collect_add_to_options(&root, &mut out, 0);
         }
         if out.is_empty() {
             if let Ok(root) = self.post(
@@ -956,7 +963,7 @@ impl InnerTubeClient {
                 ClientProfile::TvHtml5,
                 vec![("browseId", JsonValue::String("FEplaylist_aggregation".into()))],
             ) {
-                collect_add_to_options(&root, &mut out);
+                collect_add_to_options(&root, &mut out, 0);
             }
         }
         Ok(out)

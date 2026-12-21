@@ -26,6 +26,9 @@ fn be16(b: &[u8], o: usize) -> u16 { if o + 2 > b.len() { 0 } else { u16::from_b
 fn be32(b: &[u8], o: usize) -> u32 { if o + 4 > b.len() { 0 } else { u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) } }
 fn be64(b: &[u8], o: usize) -> u64 { if o + 8 > b.len() { 0 } else { u64::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]) } }
 
+const MAX_MP4_SAMPLES: usize = 500_000;
+const MAX_TRUN_SAMPLES: usize = 100_000;
+
 pub struct BoxIter<'a> { data: &'a [u8], pos: usize, base_offset: u64 }
 impl<'a> BoxIter<'a> { pub fn new(data: &'a [u8], base_offset: u64) -> Self { Self { data, pos: 0, base_offset } } }
 impl<'a> Iterator for BoxIter<'a> {
@@ -41,10 +44,16 @@ impl<'a> Iterator for BoxIter<'a> {
         } else if raw_size == 0 { (8usize, (self.data.len() - start) as u64) }
         else if raw_size < 8 { return None; }
         else { (8usize, raw_size) };
-        let end = (start as u64 + total).min(self.data.len() as u64) as usize;
-        if end < start + header { return None; }
+        let body_start = start.checked_add(header)?;
+        let end_u64 = match (start as u64).checked_add(total) {
+            Some(v) => v.min(self.data.len() as u64),
+            None => return None,
+        };
+        let end = end_u64 as usize;
+        if end < body_start || end > self.data.len() { return None; }
+        let abs = self.base_offset.checked_add(start as u64)?;
         self.pos = end;
-        Some((kind, &self.data[start + header..end], self.base_offset + start as u64))
+        Some((kind, &self.data[body_start..end], abs))
     }
 }
 
@@ -91,8 +100,11 @@ fn parse_sidx(body: &[u8], box_end: u64, out: &mut Vec<SidxSegment>) {
         if body.len() < 32 { return; }
         (be64(body, 12), be64(body, 20), 28usize)
     };
-    let count = be16(body, ref_off + 2) as usize;
-    let mut cur_byte = box_end + first_off;
+    let count = (be16(body, ref_off + 2) as usize).min(MAX_MP4_SAMPLES);
+    let mut cur_byte = match box_end.checked_add(first_off) {
+        Some(v) => v,
+        None => return,
+    };
     let mut cur_time = earliest as f64 / timescale;
     let mut p = ref_off + 4;
     for _ in 0..count {
@@ -100,7 +112,9 @@ fn parse_sidx(body: &[u8], box_end: u64, out: &mut Vec<SidxSegment>) {
         let sz = (be32(body, p) & 0x7FFF_FFFF) as u64;
         let dur = be32(body, p + 4) as f64 / timescale;
         out.push(SidxSegment { byte_offset: cur_byte, byte_size: sz, start_secs: cur_time, duration_secs: dur });
-        cur_byte += sz; cur_time += dur; p += 12;
+        cur_byte = match cur_byte.checked_add(sz) { Some(v) => v, None => break };
+        cur_time += dur;
+        p += 12;
     }
 }
 
@@ -142,17 +156,40 @@ fn parse_stbl(stbl: &[u8], info: &mut Mp4TrackInfo) {
                     }
                 }
             }
-            b"stts" if b.len() >= 8 => { for i in 0..be32(b, 4) as usize { let o = 8 + i * 8; if o + 8 > b.len() { break; } stts.push((be32(b, o), be32(b, o + 4))); } }
-            b"stsc" if b.len() >= 8 => { for i in 0..be32(b, 4) as usize { let o = 8 + i * 12; if o + 12 > b.len() { break; } stsc.push((be32(b, o), be32(b, o + 4))); } }
-            b"stsz" if b.len() >= 12 => {
-                let (def_sz, n) = (be32(b, 4), be32(b, 8) as usize);
-                if def_sz != 0 { stsz.resize(n, def_sz); }
-                else { for i in 0..n { let o = 12 + i * 4; if o + 4 > b.len() { break; } stsz.push(be32(b, o)); } }
+            b"stts" if b.len() >= 8 => {
+                let cnt = (be32(b, 4) as usize).min((b.len() - 8) / 8).min(MAX_MP4_SAMPLES);
+                for i in 0..cnt { let o = 8 + i * 8; stts.push((be32(b, o), be32(b, o + 4))); }
             }
-            b"stco" if b.len() >= 8 => { for i in 0..be32(b, 4) as usize { let o = 8 + i * 4; if o + 4 > b.len() { break; } stco.push(be32(b, o) as u64); } }
-            b"co64" if b.len() >= 8 => { for i in 0..be32(b, 4) as usize { let o = 8 + i * 8; if o + 8 > b.len() { break; } stco.push(be64(b, o)); } }
-            b"stss" if b.len() >= 8 => { for i in 0..be32(b, 4) as usize { let o = 8 + i * 4; if o + 4 > b.len() { break; } stss.push(be32(b, o)); } }
-            b"ctts" if b.len() >= 8 => { for i in 0..be32(b, 4) as usize { let o = 8 + i * 8; if o + 8 > b.len() { break; } ctts.push((be32(b, o), be32(b, o + 4) as i32)); } }
+            b"stsc" if b.len() >= 8 => {
+                let cnt = (be32(b, 4) as usize).min((b.len() - 8) / 12).min(MAX_MP4_SAMPLES);
+                for i in 0..cnt { let o = 8 + i * 12; stsc.push((be32(b, o), be32(b, o + 4))); }
+            }
+            b"stsz" if b.len() >= 12 => {
+                let (def_sz, raw_n) = (be32(b, 4), be32(b, 8) as usize);
+                if def_sz != 0 {
+                    let n = raw_n.min(MAX_MP4_SAMPLES);
+                    stsz.resize(n, def_sz);
+                } else {
+                    let n = raw_n.min((b.len() - 12) / 4).min(MAX_MP4_SAMPLES);
+                    for i in 0..n { let o = 12 + i * 4; stsz.push(be32(b, o)); }
+                }
+            }
+            b"stco" if b.len() >= 8 => {
+                let cnt = (be32(b, 4) as usize).min((b.len() - 8) / 4).min(MAX_MP4_SAMPLES);
+                for i in 0..cnt { let o = 8 + i * 4; stco.push(be32(b, o) as u64); }
+            }
+            b"co64" if b.len() >= 8 => {
+                let cnt = (be32(b, 4) as usize).min((b.len() - 8) / 8).min(MAX_MP4_SAMPLES);
+                for i in 0..cnt { let o = 8 + i * 8; stco.push(be64(b, o)); }
+            }
+            b"stss" if b.len() >= 8 => {
+                let cnt = (be32(b, 4) as usize).min((b.len() - 8) / 4).min(MAX_MP4_SAMPLES);
+                for i in 0..cnt { let o = 8 + i * 4; stss.push(be32(b, o)); }
+            }
+            b"ctts" if b.len() >= 8 => {
+                let cnt = (be32(b, 4) as usize).min((b.len() - 8) / 8).min(MAX_MP4_SAMPLES);
+                for i in 0..cnt { let o = 8 + i * 8; ctts.push((be32(b, o), be32(b, o + 4) as i32)); }
+            }
             _ => {}
         }
     }
@@ -299,7 +336,9 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                             let flags = be32(cb, 0) & 0x00FF_FFFF;
                             let mut p = 8usize;
                             if (flags & 0x01) != 0 && p + 8 <= cb.len() { base_data_offset = Some(be64(cb, p)); p += 8; }
-                            if (flags & 0x02) != 0 { p += 4; }
+                            if (flags & 0x02) != 0 {
+                                if p + 4 <= cb.len() { p += 4; } else { p = cb.len(); }
+                            }
                             if (flags & 0x08) != 0 && p + 4 <= cb.len() { def_dur = be32(cb, p); p += 4; }
                             if (flags & 0x10) != 0 && p + 4 <= cb.len() { def_sz = be32(cb, p); p += 4; }
                             if (flags & 0x20) != 0 && p + 4 <= cb.len() { def_flags = be32(cb, p); }
@@ -308,7 +347,7 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                             base_decode_time = if ver == 1 && cb.len() >= 12 { be64(cb, 4) } else { be32(cb, 4) as u64 };
                         } else if &ck == b"trun" && cb.len() >= 8 {
                             let flags = be32(cb, 0) & 0x00FF_FFFF;
-                            let count = be32(cb, 4) as usize;
+                            let raw_count = be32(cb, 4) as usize;
                             let mut p = 8usize;
                             if (flags & 0x01) != 0 && p + 4 <= cb.len() {
                                 trun_data_offset = Some(be32(cb, p) as i32);
@@ -319,9 +358,24 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                                 first_flags = be32(cb, p);
                                 p += 4;
                             }
+                            let entry_bytes: usize =
+                                (if (flags & 0x100) != 0 { 4 } else { 0 })
+                                + (if (flags & 0x200) != 0 { 4 } else { 0 })
+                                + (if (flags & 0x400) != 0 { 4 } else { 0 })
+                                + (if (flags & 0x800) != 0 { 4 } else { 0 });
+                            let max_by_bytes = if entry_bytes > 0 {
+                                cb.len().saturating_sub(p) / entry_bytes
+                            } else {
+                                MAX_TRUN_SAMPLES
+                            };
+                            let count = raw_count.min(max_by_bytes).min(MAX_TRUN_SAMPLES);
                             let base_off = base_data_offset.unwrap_or(moof_start);
                             let mut cur_off = match trun_data_offset {
-                                Some(rel) => (base_off as i64 + rel as i64).max(0) as u64,
+                                Some(rel) if rel >= 0 => match base_off.checked_add(rel as u64) {
+                                    Some(v) => v,
+                                    None => continue,
+                                },
+                                Some(rel) => base_off.saturating_sub(rel.unsigned_abs() as u64),
                                 None => next_mdat_payload,
                             };
                             let mut cur_dts = base_decode_time;
@@ -332,7 +386,12 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                                 let cts = if (flags & 0x800) != 0 && p + 4 <= cb.len() { let v = be32(cb, p) as i32; p += 4; v } else { 0 };
                                 let is_kf = if !track.is_video { true } else if i == 0 { true } else if (flags & 0x400) != 0 || def_flags != 0 { (sflags & 0x0001_0000) == 0 } else { false };
                                 let dts_s = cur_dts as f64 / ts;
-                                let pts_s = (cur_dts as i64 + cts as i64).max(0) as f64 / ts;
+                                let pts_ticks = if cts >= 0 {
+                                    cur_dts.saturating_add(cts as u64)
+                                } else {
+                                    cur_dts.saturating_sub(cts.unsigned_abs() as u64)
+                                };
+                                let pts_s = pts_ticks as f64 / ts;
                                 out.push(Mp4Sample {
                                     offset: cur_off,
                                     size: sz,
@@ -342,8 +401,11 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                                     is_keyframe: is_kf,
                                     is_video: track.is_video,
                                 });
-                                cur_off += sz as u64;
-                                cur_dts += dur as u64;
+                                cur_off = match cur_off.checked_add(sz as u64) {
+                                    Some(v) => v,
+                                    None => break,
+                                };
+                                cur_dts = cur_dts.saturating_add(dur as u64);
                             }
                         }
                     }
@@ -404,5 +466,49 @@ mod tests {
         assert_eq!(adts.len(), 10);
         assert_eq!(adts[0], 0xFF);
         assert_eq!(adts[1], 0xF1);
+    }
+}
+
+
+#[cfg(test)]
+mod p0_mp4_tests {
+    use super::*;
+
+    #[test]
+    fn tz011_box_iter_u64_max_no_panic() {
+        let mut bad = Vec::new();
+        // First valid 8-byte box so start=8 for the second box
+        bad.extend_from_slice(&8u32.to_be_bytes());
+        bad.extend_from_slice(b"free");
+        // Second box with raw_size=1 and 64-bit size = u64::MAX (8 + u64::MAX overflows)
+        bad.extend_from_slice(&1u32.to_be_bytes());
+        bad.extend_from_slice(b"mdat");
+        bad.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(BoxIter::new(&bad, 0).count(), 1);
+    }
+
+    #[test]
+    fn tz011_trun_huge_count_bounded() {
+        let mut trun = Vec::new();
+        trun.extend_from_slice(&0x0000_0200u32.to_be_bytes()); // sample_size_present
+        trun.extend_from_slice(&u32::MAX.to_be_bytes()); // malicious huge count
+        let mut traf = Vec::new();
+        let trun_len = (8 + trun.len()) as u32;
+        traf.extend_from_slice(&trun_len.to_be_bytes());
+        traf.extend_from_slice(b"trun");
+        traf.extend_from_slice(&trun);
+        let mut moof = Vec::new();
+        let traf_len = (8 + traf.len()) as u32;
+        moof.extend_from_slice(&traf_len.to_be_bytes());
+        moof.extend_from_slice(b"traf");
+        moof.extend_from_slice(&traf);
+        let mut buf = Vec::new();
+        let moof_len = (8 + moof.len()) as u32;
+        buf.extend_from_slice(&moof_len.to_be_bytes());
+        buf.extend_from_slice(b"moof");
+        buf.extend_from_slice(&moof);
+        let track = Mp4TrackInfo { timescale: 1000, is_video: true, ..Mp4TrackInfo::default() };
+        let samples = parse_fragment(&buf, &track);
+        assert!(samples.is_empty());
     }
 }

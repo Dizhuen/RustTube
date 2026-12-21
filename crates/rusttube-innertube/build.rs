@@ -33,7 +33,10 @@ fn main() {
             .arg(&src_path)
             .arg("-o")
             .arg(&obj_path)
-            .arg("-O2")
+            .arg("-Os")
+            .arg("-std=gnu11")
+            .arg("-fno-strict-aliasing")
+            .arg("-fwrapv")
             .arg("-fPIC")
             .arg("-D_GNU_SOURCE")
             .arg("-DCONFIG_VERSION=\"2026-11-01\"")
@@ -47,6 +50,11 @@ fn main() {
             .arg("-Wno-format-truncation");
         if target.starts_with("armv7") {
             cmd.arg("-march=armv7-a");
+        }
+        if let Ok(extra) = env::var("CFLAGS") {
+            for flag in extra.split_whitespace() {
+                cmd.arg(flag);
+            }
         }
         let status = cmd
             .status()
@@ -80,6 +88,9 @@ fn main() {
         println!("cargo:rustc-link-lib=pthread");
         println!("cargo:rustc-link-lib=rt");
     }
+    if target.starts_with("armv7") && probe_libatomic(&cc, &out_dir) {
+        println!("cargo:rustc-link-lib=atomic");
+    }
 }
 
 fn resolve_c_compiler(target: &str) -> String {
@@ -100,6 +111,9 @@ fn resolve_c_compiler(target: &str) -> String {
     if target == "armv7-unknown-linux-gnueabi" {
         return "arm-linux-gnueabi-gcc".to_string();
     }
+    if target == "armv7-unknown-linux-gnueabihf" {
+        return "arm-linux-gnueabihf-gcc".to_string();
+    }
     "cc".to_string()
 }
 
@@ -117,10 +131,30 @@ fn resolve_archiver(cc: &str, target: &str) -> String {
     if let Some(fname) = cc_path.file_name().and_then(|s| s.to_str()) {
         if let Some(prefix) = fname.strip_suffix("gcc") {
             let candidate = cc_path.with_file_name(format!("{}ar", prefix));
-            if candidate.exists() || !prefix.is_empty() {
+            if !prefix.is_empty() && candidate.exists() {
                 return candidate.to_string_lossy().into_owned();
             }
         }
     }
     "ar".to_string()
+}
+
+
+fn probe_libatomic(cc: &str, out_dir: &Path) -> bool {
+    let probe_c = out_dir.join("rt_atomic_probe.c");
+    let probe_bin = out_dir.join("rt_atomic_probe");
+    if std::fs::write(&probe_c, "int main(void) { return 0; }\n").is_err() {
+        return false;
+    }
+    let ok = Command::new(cc)
+        .arg(&probe_c)
+        .arg("-latomic")
+        .arg("-o")
+        .arg(&probe_bin)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&probe_c);
+    let _ = std::fs::remove_file(&probe_bin);
+    ok
 }

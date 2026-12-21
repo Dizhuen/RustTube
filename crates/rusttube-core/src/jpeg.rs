@@ -3,6 +3,36 @@
 
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int, c_ulong};
+use std::sync::{Mutex, Once};
+
+const MAX_JPEG_DIM: usize = 2560;
+const MAX_PNG_WEBP_DIM: usize = 2048;
+const MAX_IMAGE_PIXELS: usize = 4_194_304; // 16 MiB RGBA ceiling
+
+#[cfg(unix)]
+struct CachedZlib {
+    _handle: *mut c_void,
+    uncompress: unsafe extern "C" fn(*mut u8, *mut c_ulong, *const u8, c_ulong) -> c_int,
+}
+#[cfg(unix)]
+unsafe impl Send for CachedZlib {}
+#[cfg(unix)]
+static ZLIB_INIT: Once = Once::new();
+#[cfg(unix)]
+static ZLIB_LIB: Mutex<Option<CachedZlib>> = Mutex::new(None);
+
+#[cfg(unix)]
+struct CachedWebp {
+    _handle: *mut c_void,
+    decode: unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> *mut u8,
+    free: unsafe extern "C" fn(*mut c_void),
+}
+#[cfg(unix)]
+unsafe impl Send for CachedWebp {}
+#[cfg(unix)]
+static WEBP_INIT: Once = Once::new();
+#[cfg(unix)]
+static WEBP_LIB: Mutex<Option<CachedWebp>> = Mutex::new(None);
 
 #[cfg(unix)]
 extern "C" {
@@ -373,16 +403,33 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                 height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
                 let ncomp = seg[5] as usize;
-                if width == 0 || height == 0 || width > 8192 || height > 8192 || seg.len() < 6 + ncomp * 3 {
+                let pixels = match width.checked_mul(height) {
+                    Some(p) if p > 0 && p <= MAX_IMAGE_PIXELS => p,
+                    _ => return None,
+                };
+                let _ = pixels;
+                if width == 0
+                    || height == 0
+                    || width > MAX_JPEG_DIM
+                    || height > MAX_JPEG_DIM
+                    || ncomp == 0
+                    || ncomp > 4
+                    || seg.len() < 6 + ncomp * 3
+                {
                     return None;
                 }
                 comps.clear();
                 for i in 0..ncomp {
                     let o = 6 + i * 3;
+                    let h_samp = (seg[o + 1] >> 4) as usize;
+                    let v_samp = (seg[o + 1] & 0x0F) as usize;
+                    if h_samp == 0 || h_samp > 4 || v_samp == 0 || v_samp > 4 {
+                        return None;
+                    }
                     comps.push(Component {
                         id: seg[o],
-                        h_samp: ((seg[o + 1] >> 4) as usize).max(1),
-                        v_samp: ((seg[o + 1] & 0x0F) as usize).max(1),
+                        h_samp,
+                        v_samp,
                         q_id: (seg[o + 2] as usize).min(3),
                         ..Component::default()
                     });
@@ -398,11 +445,15 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     prog_blocks_w.clear();
                     prog_blocks_h.clear();
                     for c in &comps {
-                        let bw = mcu_cols * c.h_samp;
-                        let bh = mcu_rows * c.v_samp;
+                        let bw = mcu_cols.checked_mul(c.h_samp)?;
+                        let bh = mcu_rows.checked_mul(c.v_samp)?;
+                        let blocks = bw.checked_mul(bh)?;
+                        if blocks > 131_072 {
+                            return None;
+                        }
                         prog_blocks_w.push(bw);
                         prog_blocks_h.push(bh);
-                        prog_coeffs.push(vec![[0i32; 64]; bw * bh]);
+                        prog_coeffs.push(vec![[0i32; 64]; blocks]);
                     }
                 }
             }
@@ -437,7 +488,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     // Baseline / Extended Sequential single-scan decode
                     let mcu_w = max_h * 8;
                     let mcu_h = max_v * 8;
-                    let mut rgba = vec![255u8; width * height * 4];
+                    let rgba_len = width.checked_mul(height).and_then(|p| p.checked_mul(4))?;
+                    let mut rgba = vec![255u8; rgba_len];
                     let mut mcu_count = 0usize;
 
                     for mr in 0..mcu_rows {
@@ -727,7 +779,8 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
         // Dequantize + IDCT all progressive blocks into final RGBA image
         let mcu_w = max_h * 8;
         let mcu_h = max_v * 8;
-        let mut rgba = vec![255u8; width * height * 4];
+        let rgba_len = width.checked_mul(height).and_then(|p| p.checked_mul(4))?;
+        let mut rgba = vec![255u8; rgba_len];
         for mr in 0..mcu_rows {
             for mc in 0..mcu_cols {
                 let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
@@ -803,12 +856,13 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
     let mut idat = Vec::new();
 
     let mut pos = 8usize;
-    while pos + 12 <= data.len() {
+    while pos.checked_add(12).map(|e| e <= data.len()).unwrap_or(false) {
         let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let kind = &data[pos + 4..pos + 8];
-        if pos + 12 + len > data.len() {
-            break;
-        }
+        let next_pos = match pos.checked_add(12).and_then(|p| p.checked_add(len)) {
+            Some(np) if np <= data.len() => np,
+            _ => break,
+        };
         let body = &data[pos + 8..pos + 8 + len];
         match kind {
             b"IHDR" if body.len() >= 13 => {
@@ -816,7 +870,15 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
                 height = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as usize;
                 let bit_depth = body[8];
                 color_type = body[9];
-                if body[12] != 0 || bit_depth != 8 || width == 0 || height == 0 || width > 4096 || height > 4096 {
+                let pixels = width.checked_mul(height).unwrap_or(usize::MAX);
+                if body[12] != 0
+                    || bit_depth != 8
+                    || width == 0
+                    || height == 0
+                    || width > MAX_PNG_WEBP_DIM
+                    || height > MAX_PNG_WEBP_DIM
+                    || pixels > MAX_IMAGE_PIXELS
+                {
                     return None;
                 }
             }
@@ -830,7 +892,7 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
             b"IEND" => break,
             _ => {}
         }
-        pos += 12 + len;
+        pos = next_pos;
     }
     if width == 0 || height == 0 || idat.is_empty() {
         return None;
@@ -843,14 +905,16 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
         6 => 4,
         _ => return None,
     };
-    let stride = width * bpp;
-    let expected = height * (1 + stride);
+    let stride = width.checked_mul(bpp)?;
+    let row_raw = stride.checked_add(1)?;
+    let expected = height.checked_mul(row_raw)?;
     let raw = zlib_decompress(&idat, expected)?;
     if raw.len() < expected {
         return None;
     }
 
-    let mut recon = vec![0u8; height * stride];
+    let recon_len = height.checked_mul(stride)?;
+    let mut recon = vec![0u8; recon_len];
     for y in 0..height {
         let ftype = raw[y * (1 + stride)];
         let src = &raw[y * (1 + stride) + 1..y * (1 + stride) + 1 + stride];
@@ -871,7 +935,8 @@ pub fn decode_png_rgba(data: &[u8]) -> Option<RgbaImage> {
         }
     }
 
-    let mut rgba = vec![255u8; width * height * 4];
+    let rgba_len = width.checked_mul(height).and_then(|p| p.checked_mul(4))?;
+    let mut rgba = vec![255u8; rgba_len];
     for y in 0..height {
         for x in 0..width {
             let si = y * stride + x * bpp;
@@ -916,34 +981,45 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
 
 #[cfg(unix)]
 fn zlib_decompress(input: &[u8], expected_len: usize) -> Option<Vec<u8>> {
-    unsafe {
+    ZLIB_INIT.call_once(|| unsafe {
         let mut h = std::ptr::null_mut();
         for name in ["libz.so.1", "libz.so"] {
-            let cs = CString::new(name).ok()?;
-            h = dlopen(cs.as_ptr(), 1);
-            if !h.is_null() {
-                break;
+            if let Ok(cs) = CString::new(name) {
+                h = dlopen(cs.as_ptr(), 1);
+                if !h.is_null() {
+                    break;
+                }
             }
         }
-        if h.is_null() {
-            return None;
+        if !h.is_null() {
+            if let Ok(sym) = CString::new("uncompress") {
+                let p = dlsym(h, sym.as_ptr());
+                if !p.is_null() {
+                    if let Ok(mut g) = ZLIB_LIB.lock() {
+                        *g = Some(CachedZlib {
+                            _handle: h,
+                            uncompress: std::mem::transmute(p),
+                        });
+                    }
+                }
+            }
         }
-        let sym = CString::new("uncompress").ok()?;
-        let p = dlsym(h, sym.as_ptr());
-        if p.is_null() {
-            return None;
-        }
-        let uncompress_fn: unsafe extern "C" fn(*mut u8, *mut c_ulong, *const u8, c_ulong) -> c_int =
-            std::mem::transmute(p);
-        let mut out = vec![0u8; expected_len + 64];
-        let mut dest_len = out.len() as c_ulong;
-        let rc = uncompress_fn(out.as_mut_ptr(), &mut dest_len, input.as_ptr(), input.len() as c_ulong);
-        if rc == 0 {
-            out.truncate(dest_len as usize);
-            Some(out)
-        } else {
-            None
-        }
+    });
+    let uncompress_fn = {
+        let g = ZLIB_LIB.lock().ok()?;
+        g.as_ref()?.uncompress
+    };
+    let alloc_len = expected_len.checked_add(64)?;
+    let mut out = vec![0u8; alloc_len];
+    let mut dest_len = out.len() as c_ulong;
+    let rc = unsafe {
+        uncompress_fn(out.as_mut_ptr(), &mut dest_len, input.as_ptr(), input.len() as c_ulong)
+    };
+    if rc == 0 {
+        out.truncate(dest_len as usize);
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -953,35 +1029,64 @@ pub fn decode_webp_rgba(data: &[u8]) -> Option<RgbaImage> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return None;
     }
-    unsafe {
+    WEBP_INIT.call_once(|| unsafe {
         let mut h = std::ptr::null_mut();
         for name in ["libwebp.so.7", "libwebp.so.6", "libwebp.so"] {
-            let cs = CString::new(name).ok()?;
-            h = dlopen(cs.as_ptr(), 1);
-            if !h.is_null() {
-                break;
+            if let Ok(cs) = CString::new(name) {
+                h = dlopen(cs.as_ptr(), 1);
+                if !h.is_null() {
+                    break;
+                }
             }
         }
-        if h.is_null() {
-            return None;
+        if !h.is_null() {
+            if let (Ok(dec_sym), Ok(free_sym)) = (CString::new("WebPDecodeRGBA"), CString::new("WebPFree")) {
+                let dec_p = dlsym(h, dec_sym.as_ptr());
+                let free_p = dlsym(h, free_sym.as_ptr());
+                if !dec_p.is_null() && !free_p.is_null() {
+                    if let Ok(mut g) = WEBP_LIB.lock() {
+                        *g = Some(CachedWebp {
+                            _handle: h,
+                            decode: std::mem::transmute(dec_p),
+                            free: std::mem::transmute(free_p),
+                        });
+                    }
+                }
+            }
         }
-        let dec_sym = CString::new("WebPDecodeRGBA").ok()?;
-        let free_sym = CString::new("WebPFree").ok()?;
-        let dec_p = dlsym(h, dec_sym.as_ptr());
-        let free_p = dlsym(h, free_sym.as_ptr());
-        if dec_p.is_null() || free_p.is_null() {
-            return None;
-        }
-        let decode_fn: unsafe extern "C" fn(*const u8, usize, *mut c_int, *mut c_int) -> *mut u8 =
-            std::mem::transmute(dec_p);
-        let free_fn: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(free_p);
+    });
+    let (decode_fn, free_fn) = {
+        let g = WEBP_LIB.lock().ok()?;
+        let lib = g.as_ref()?;
+        (lib.decode, lib.free)
+    };
+    unsafe {
         let mut w: c_int = 0;
         let mut hh: c_int = 0;
         let ptr = decode_fn(data.as_ptr(), data.len(), &mut w, &mut hh);
-        if ptr.is_null() || w <= 0 || hh <= 0 {
+        if ptr.is_null() {
             return None;
         }
-        let len = (w as usize) * (hh as usize) * 4;
+        let valid_len = if w > 0 && hh > 0 {
+            let wu = w as usize;
+            let hu = hh as usize;
+            if wu <= MAX_PNG_WEBP_DIM && hu <= MAX_PNG_WEBP_DIM {
+                wu.checked_mul(hu)
+                    .filter(|&p| p <= MAX_IMAGE_PIXELS)
+                    .and_then(|p| p.checked_mul(4))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let len = match valid_len {
+            Some(l) => l,
+            None => {
+                free_fn(ptr as *mut c_void);
+                return None;
+            }
+        };
         let out = std::slice::from_raw_parts(ptr, len).to_vec();
         free_fn(ptr as *mut c_void);
         Some(RgbaImage { width: w as u32, height: hh as u32, data: out })

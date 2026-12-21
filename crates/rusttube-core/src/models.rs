@@ -237,7 +237,7 @@ pub struct DeviceCodePrompt {
     pub interval_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuthTokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -245,6 +245,19 @@ pub struct AuthTokens {
     pub account_name: Option<String>,
     pub account_handle: Option<String>,
     pub account_avatar_url: Option<String>,
+}
+
+impl std::fmt::Debug for AuthTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthTokens")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("account_name", &self.account_name)
+            .field("account_handle", &self.account_handle)
+            .field("account_avatar_url", &self.account_avatar_url)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -453,7 +466,13 @@ impl StoryboardSpec {
 
     /// Computes the exact sprite sheet URL and tile `(col, row)` for `time_secs`.
     pub fn frame_at(&self, time_secs: f64, duration_secs: f64) -> Option<StoryboardFrame> {
+        if !time_secs.is_finite() || !duration_secs.is_finite() {
+            return None;
+        }
         let level = self.select_level()?;
+        if level.cols == 0 || level.rows == 0 {
+            return None;
+        }
         let mut t = time_secs.max(0.0);
         if duration_secs > 0.0 {
             t = t.min(duration_secs);
@@ -492,6 +511,9 @@ impl StoryboardSpec {
     /// Returns the URL of an adjacent sheet (`sheet_idx + delta`) for background prefetching.
     pub fn adjacent_sheet_url(&self, current_sheet_idx: u32, delta: i32) -> Option<String> {
         let level = self.select_level()?;
+        if level.cols == 0 || level.rows == 0 {
+            return None;
+        }
         let target = (current_sheet_idx as i64) + (delta as i64);
         if target < 0 {
             return None;

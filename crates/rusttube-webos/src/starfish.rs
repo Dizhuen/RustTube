@@ -3,6 +3,7 @@
 //! Hardware decoding and playback ONLY — zero software video decoding.
 
 use rusttube_core::error::{Error, Result};
+use rusttube_core::json::JsonValue;
 use rusttube_core::http::{HttpClient, HttpRequest};
 use rusttube_core::models::{AudioStream, PlaybackInfo, VideoStream};
 use rusttube_player::hls::{
@@ -18,7 +19,7 @@ use rusttube_player::{MediaBackend, PlaybackState};
 use std::collections::VecDeque;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int, c_long};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -295,6 +296,7 @@ struct DecoderStatus {
     resetting: AtomicI32,
     frame_ns: AtomicI64,
     dropped: AtomicU64,
+    active: AtomicBool,
 }
 
 impl DecoderStatus {
@@ -308,12 +310,38 @@ impl DecoderStatus {
             resetting: AtomicI32::new(0),
             frame_ns: AtomicI64::new(-1),
             dropped: AtomicU64::new(0),
+            active: AtomicBool::new(true),
         }
     }
 }
 
 static ACB_DISPLAY_READY: AtomicI32 = AtomicI32::new(0);
-static LEGACY_STATUS_PTR: AtomicU64 = AtomicU64::new(0);
+static SF_NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
+static SF_CALLBACK_SLOTS: Mutex<Vec<(usize, Arc<DecoderStatus>)>> = Mutex::new(Vec::new());
+static LEGACY_STATUS_SLOT: Mutex<Option<Arc<DecoderStatus>>> = Mutex::new(None);
+
+fn register_status_slot(status: &Arc<DecoderStatus>) -> usize {
+    let mut token = SF_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    if token == 0 {
+        token = SF_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Ok(mut slots) = SF_CALLBACK_SLOTS.lock() {
+        slots.push((token, Arc::clone(status)));
+    }
+    token
+}
+
+fn unregister_status_slot(token: usize, status: &Arc<DecoderStatus>) {
+    status.active.store(false, Ordering::Release);
+    if let Ok(mut slots) = SF_CALLBACK_SLOTS.lock() {
+        slots.retain(|(t, _)| *t != token);
+    }
+    if let Ok(mut legacy) = LEGACY_STATUS_SLOT.lock() {
+        if legacy.as_ref().map(|a| Arc::ptr_eq(a, status)).unwrap_or(false) {
+            *legacy = None;
+        }
+    }
+}
 
 unsafe extern "C" fn acb_display_callback(
     _id: c_long,
@@ -356,16 +384,27 @@ unsafe extern "C" fn starfish_cb_with_data(
     _text: *const c_char,
     user: *mut c_void,
 ) {
-    if !user.is_null() {
-        let status = &*(user as *const DecoderStatus);
-        handle_sf_event(status, kind, value);
+    let token = user as usize;
+    if token == 0 {
+        return;
+    }
+    let status = SF_CALLBACK_SLOTS
+        .lock()
+        .ok()
+        .and_then(|slots| slots.iter().find(|(t, _)| *t == token).map(|(_, s)| Arc::clone(s)));
+    if let Some(st) = status {
+        if st.active.load(Ordering::Acquire) || kind == SF_EVENT_UNLOADED {
+            handle_sf_event(&st, kind, value);
+        }
     }
 }
 
 unsafe extern "C" fn starfish_cb_legacy(kind: c_int, value: i64, _text: *const c_char) {
-    let ptr = LEGACY_STATUS_PTR.load(Ordering::Acquire) as *const DecoderStatus;
-    if !ptr.is_null() {
-        handle_sf_event(&*ptr, kind, value);
+    let status = LEGACY_STATUS_SLOT.lock().ok().and_then(|g| g.clone());
+    if let Some(st) = status {
+        if st.active.load(Ordering::Acquire) || kind == SF_EVENT_UNLOADED {
+            handle_sf_event(&st, kind, value);
+        }
     }
 }
 
@@ -383,19 +422,111 @@ pub fn build_starfish_load_json(
     let h = height.max(360);
     let fps_val = fps.clamp(24, 60);
     let pts_ns = (target_secs.max(0.0) * 1e9) as i64;
-    let freq_khz = (audio_rate_hz.max(8000) as f64) / 1000.0;
+    let freq_khz = ((audio_rate_hz.max(8000) as f64) / 1000.0 * 1000.0).round() / 1000.0;
     let ch = audio_channels.clamp(1, 6);
-    format!(
-        r#"{{"args":[{{"mediaTransportType":"BUFFERSTREAM","option":{{"appId":"{}","queryPosition":false,"seekMode":"keep-rate","transmission":{{"trickType":"client-side"}},"externalStreamingInfo":{{"contents":{{"format":"RAW","provider":"Chrome","codec":{{"video":"{}","audio":"AAC"}},"esInfo":{{"pauseAtDecodeTime":false,"seperatedPTS":true,"ptsToDecode":{},"videoWidth":{},"videoHeight":{},"videoFpsValue":{},"videoFpsScale":1}},"aacInfo":{{"channels":{},"format":"adts","frequency":{:.3},"profile":2}}}},"restartStreaming":false,"totalStreamSize":256,"bufferingCtrInfo":{{"preBufferByte":0,"bufferMinLevel":0,"bufferMaxLevel":0,"qBufferLevelAudio":0,"qBufferLevelVideo":0,"srcBufferLevelAudio":{{"minimum":1024,"maximum":1048576}},"srcBufferLevelVideo":{{"minimum":1024,"maximum":8388608}}}}}},"adaptiveStreaming":{{"audioOnly":false,"maxWidth":{},"maxHeight":{},"maxFrameRate":{:.6}}}}}}}]}}"#,
-        app_id, video_codec, pts_ns, w, h, fps_val, ch, freq_khz, w, h, fps_val as f64
-    )
+
+    let payload = JsonValue::object(vec![(
+        "args",
+        JsonValue::Array(vec![JsonValue::object(vec![
+            ("mediaTransportType", JsonValue::String("BUFFERSTREAM".into())),
+            (
+                "option",
+                JsonValue::object(vec![
+                    ("appId", JsonValue::String(app_id.into())),
+                    ("queryPosition", JsonValue::Bool(false)),
+                    ("seekMode", JsonValue::String("keep-rate".into())),
+                    (
+                        "transmission",
+                        JsonValue::object(vec![("trickType", JsonValue::String("client-side".into()))]),
+                    ),
+                    (
+                        "externalStreamingInfo",
+                        JsonValue::object(vec![
+                            (
+                                "contents",
+                                JsonValue::object(vec![
+                                    ("format", JsonValue::String("RAW".into())),
+                                    ("provider", JsonValue::String("Chrome".into())),
+                                    (
+                                        "codec",
+                                        JsonValue::object(vec![
+                                            ("video", JsonValue::String(video_codec.into())),
+                                            ("audio", JsonValue::String("AAC".into())),
+                                        ]),
+                                    ),
+                                    (
+                                        "esInfo",
+                                        JsonValue::object(vec![
+                                            ("pauseAtDecodeTime", JsonValue::Bool(false)),
+                                            ("seperatedPTS", JsonValue::Bool(true)),
+                                            ("ptsToDecode", JsonValue::Number(pts_ns as f64)),
+                                            ("videoWidth", JsonValue::Number(w as f64)),
+                                            ("videoHeight", JsonValue::Number(h as f64)),
+                                            ("videoFpsValue", JsonValue::Number(fps_val as f64)),
+                                            ("videoFpsScale", JsonValue::Number(1.0)),
+                                        ]),
+                                    ),
+                                    (
+                                        "aacInfo",
+                                        JsonValue::object(vec![
+                                            ("channels", JsonValue::Number(ch as f64)),
+                                            ("format", JsonValue::String("adts".into())),
+                                            ("frequency", JsonValue::Number(freq_khz)),
+                                            ("profile", JsonValue::Number(2.0)),
+                                        ]),
+                                    ),
+                                ]),
+                            ),
+                            ("restartStreaming", JsonValue::Bool(false)),
+                            ("totalStreamSize", JsonValue::Number(256.0)),
+                            (
+                                "bufferingCtrInfo",
+                                JsonValue::object(vec![
+                                    ("preBufferByte", JsonValue::Number(0.0)),
+                                    ("bufferMinLevel", JsonValue::Number(0.0)),
+                                    ("bufferMaxLevel", JsonValue::Number(0.0)),
+                                    ("qBufferLevelAudio", JsonValue::Number(0.0)),
+                                    ("qBufferLevelVideo", JsonValue::Number(0.0)),
+                                    (
+                                        "srcBufferLevelAudio",
+                                        JsonValue::object(vec![
+                                            ("minimum", JsonValue::Number(1024.0)),
+                                            ("maximum", JsonValue::Number(1048576.0)),
+                                        ]),
+                                    ),
+                                    (
+                                        "srcBufferLevelVideo",
+                                        JsonValue::object(vec![
+                                            ("minimum", JsonValue::Number(1024.0)),
+                                            ("maximum", JsonValue::Number(8388608.0)),
+                                        ]),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "adaptiveStreaming",
+                        JsonValue::object(vec![
+                            ("audioOnly", JsonValue::Bool(false)),
+                            ("maxWidth", JsonValue::Number(w as f64)),
+                            ("maxHeight", JsonValue::Number(h as f64)),
+                            ("maxFrameRate", JsonValue::Number(fps_val as f64)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])]),
+    )]);
+    payload.to_json_string()
 }
 
 struct StarfishSession {
     sf: Arc<StarfishFfi>,
     acb: Option<Arc<AcbFfi>>,
     storage: Box<StarfishStorage>,
-    status: Box<DecoderStatus>,
+    status: Arc<DecoderStatus>,
+    cb_token: usize,
     acb_id: c_long,
     display_bound: bool,
     display_playing: bool,
@@ -418,7 +549,8 @@ impl StarfishSession {
         area: (i32, i32, i32, i32),
     ) -> Result<Self> {
         let mut storage = Box::new(StarfishStorage { _data: [0u8; 4096] });
-        let status = Box::new(DecoderStatus::new());
+        let status = Arc::new(DecoderStatus::new());
+        let cb_token = register_status_slot(&status);
         let obj = storage.as_mut() as *mut StarfishStorage as *mut c_void;
         unsafe {
             if let Some(ctor) = sf.ctor_uid {
@@ -432,10 +564,21 @@ impl StarfishSession {
             if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
         };
 
-        let meta_str = format!(
-            r#"{{"context":"{}","content":"movie","video":{{"width":{},"height":{},"frameRate":{:.6},"scanType":"VIDEO_PROGRESSIVE","path":"network"}}}}"#,
-            media_id, width.max(640), height.max(360), fps.clamp(24, 60) as f64
-        );
+        let meta_str = JsonValue::object(vec![
+            ("context", JsonValue::String(media_id.clone())),
+            ("content", JsonValue::String("movie".into())),
+            (
+                "video",
+                JsonValue::object(vec![
+                    ("width", JsonValue::Number(width.max(640) as f64)),
+                    ("height", JsonValue::Number(height.max(360) as f64)),
+                    ("frameRate", JsonValue::Number(fps.clamp(24, 60) as f64)),
+                    ("scanType", JsonValue::String("VIDEO_PROGRESSIVE".into())),
+                    ("path", JsonValue::String("network".into())),
+                ]),
+            ),
+        ])
+        .to_json_string();
         let pending_video_meta = CString::new(meta_str).ok();
 
         ACB_DISPLAY_READY.store(0, Ordering::Release);
@@ -469,20 +612,21 @@ impl StarfishSession {
             app_id, video_codec, width, height, fps, target_secs, audio_rate_hz, audio_channels,
         );
         let c_load = CString::new(load_json).map_err(|_| Error::Media("Invalid load JSON".into()))?;
-        let status_ptr = (&*status as *const DecoderStatus) as *mut c_void;
         let loaded_ok = unsafe {
             let _ = (sf.notify_foreground)(obj);
             if let Some(load_fn) = sf.load_with_data {
-                load_fn(obj, c_load.as_ptr(), starfish_cb_with_data, status_ptr)
+                load_fn(obj, c_load.as_ptr(), starfish_cb_with_data, cb_token as *mut c_void)
             } else if let Some(load_fn) = sf.load_legacy {
-                LEGACY_STATUS_PTR.store(status_ptr as u64, Ordering::Release);
+                if let Ok(mut g) = LEGACY_STATUS_SLOT.lock() {
+                    *g = Some(Arc::clone(&status));
+                }
                 load_fn(obj, c_load.as_ptr(), starfish_cb_legacy)
             } else {
                 false
             }
         };
         if !loaded_ok {
-            LEGACY_STATUS_PTR.store(0, Ordering::Release);
+            unregister_status_slot(cb_token, &status);
             if let Some(ref a) = acb {
                 if acb_id >= 0 {
                     unsafe { let _ = (a.finalize)(acb_id); (a.destroy)(acb_id); }
@@ -493,7 +637,7 @@ impl StarfishSession {
         }
 
         Ok(Self {
-            sf, acb, storage, status, acb_id,
+            sf, acb, storage, status, cb_token, acb_id,
             display_bound: false, display_playing: false,
             pending_video_meta, eos_sent: false,
         })
@@ -617,7 +761,7 @@ impl Drop for StarfishSession {
                 self.acb_id = -1;
             }
         }
-        LEGACY_STATUS_PTR.store(0, Ordering::Release);
+        unregister_status_slot(self.cb_token, &self.status);
         if let Some(dtor) = self.sf.dtor { unsafe { dtor(obj); } }
     }
 }
@@ -884,13 +1028,16 @@ fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str, ua: &str) -> Result<(Mp
     Ok((init, bytes))
 }
 
-fn build_video_packets(samples: &[Mp4Sample], buf: &[u8], buf_base_off: u64, avc: &AvcConfig, out: &mut VecDeque<EsPacket>) {
+fn build_video_packets(samples: &[Mp4Sample], buf: &[u8], buf_base_off: u64, avc: Option<&AvcConfig>, out: &mut VecDeque<EsPacket>) {
     for s in samples {
         let rel = s.offset.saturating_sub(buf_base_off) as usize;
         let end = rel.saturating_add(s.size as usize);
         if end > buf.len() { continue; }
-        let annexb = avcc_to_annexb(avc, &buf[rel..end], s.is_keyframe);
-        if !annexb.is_empty() { out.push_back(EsPacket { data: annexb, pts_secs: s.pts_secs }); }
+        let payload = match avc {
+            Some(cfg) => avcc_to_annexb(cfg, &buf[rel..end], s.is_keyframe),
+            None => buf[rel..end].to_vec(),
+        };
+        if !payload.is_empty() { out.push_back(EsPacket { data: payload, pts_secs: s.pts_secs }); }
     }
 }
 
@@ -942,13 +1089,18 @@ fn run_mp4_loop(
             return;
         }
     };
+    let v_codec = if vstream.codec.starts_with("vp09") || vstream.codec.starts_with("vp9") { "VP9" } else { "H264" };
     let v_track = match v_init.video.as_ref() {
         Some(t) => t.clone(),
-        None => { shared.set_error("Не найдена H.264 видеодорожка".into()); return; }
+        None => { shared.set_error("Не найдена видеодорожка в MP4".into()); return; }
     };
-    let avc = match v_track.avc.clone() {
-        Some(a) => a,
-        None => { shared.set_error("Отсутствует avcC конфигурация H.264".into()); return; }
+    let avc: Option<AvcConfig> = if v_codec == "VP9" {
+        None
+    } else {
+        match v_track.avc.clone() {
+            Some(a) => Some(a),
+            None => { shared.set_error("Отсутствует avcC конфигурация H.264".into()); return; }
+        }
     };
 
     let (a_init_opt, _a_head) = if let Some(as_ref) = astream {
@@ -973,9 +1125,8 @@ fn run_mp4_loop(
         object_type: 2, sample_rate_index: 3, sample_rate: 48000, channels: 2,
     });
 
-    let v_codec = if vstream.codec.starts_with("vp09") || vstream.codec.starts_with("vp9") { "VP9" } else { "H264" };
-    let width = if avc.width > 0 { avc.width } else { vstream.width.max(1280) };
-    let height = if avc.height > 0 { avc.height } else { vstream.height.max(720) };
+    let width = avc.as_ref().map(|a| a.width).filter(|&w| w > 0).unwrap_or_else(|| vstream.width.max(1280));
+    let height = avc.as_ref().map(|a| a.height).filter(|&h| h > 0).unwrap_or_else(|| vstream.height.max(720));
     let fps = vstream.fps.clamp(24, 60);
     let initial_seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
     let start_secs = if initial_seek_ms > 0 { initial_seek_ms as f64 / 1000.0 } else { 0.0 };
@@ -1059,7 +1210,7 @@ fn run_mp4_loop(
                         forbidden_retries = 0;
                         let samples = parse_fragment(&seg_bytes, &track_v);
                         let mut pkts = VecDeque::with_capacity(samples.len());
-                        build_video_packets(&samples, &seg_bytes, 0, &avc_v, &mut pkts);
+                        build_video_packets(&samples, &seg_bytes, 0, avc_v.as_ref(), &mut pkts);
                         let eof = idx >= segs_v.len();
                         if tx.send((cur_gen, pkts.into(), eof)).is_err() {
                             break;
@@ -1114,7 +1265,7 @@ fn run_mp4_loop(
             } else {
                 0
             };
-            build_video_packets(&v_track.samples[v_start..], &full, 0, &avc, &mut v_queue);
+            build_video_packets(&v_track.samples[v_start..], &full, 0, avc.as_ref(), &mut v_queue);
             if let Some(ref at) = a_track {
                 let a_start = if start_secs > 0.0 {
                     at.samples.iter().rposition(|s| s.pts_secs <= start_secs).unwrap_or(0)
@@ -1512,7 +1663,7 @@ mod tests {
         assert!(j.contains(r#""seperatedPTS":true"#));
         assert!(j.contains(r#""ptsToDecode":12500000000"#));
         assert!(j.contains(r#""format":"adts""#));
-        assert!(j.contains(r#""frequency":48.000"#));
+        assert!(j.contains(r#""frequency":48"#));
         assert!(j.contains(r#""seekMode":"keep-rate""#));
         assert!(j.contains(r#""trickType":"client-side""#));
     }
@@ -1523,5 +1674,61 @@ mod tests {
         assert_eq!(is_fatal_403_error(&Error::HttpStatus { status: 410, body: String::new() }), Some(410));
         assert_eq!(is_fatal_403_error(&Error::HttpStatus { status: 503, body: String::new() }), None);
         assert_eq!(is_fatal_403_error(&Error::Network("timeout".into())), None);
+    }
+}
+
+
+#[cfg(test)]
+mod p0_starfish_tests {
+    use super::*;
+
+    #[test]
+    fn tz001_late_callback_after_unregister_is_safe() {
+        for _ in 0..100 {
+            let st = Arc::new(DecoderStatus::new());
+            let tok = register_status_slot(&st);
+            unsafe {
+                starfish_cb_with_data(SF_EVENT_LOADED, 1, std::ptr::null(), tok as *mut c_void);
+            }
+            assert_eq!(st.loaded.load(Ordering::Acquire), 1);
+            unregister_status_slot(tok, &st);
+            // Simulate late native callback after Drop
+            unsafe {
+                starfish_cb_with_data(SF_EVENT_FRAME_READY, 12345, std::ptr::null(), tok as *mut c_void);
+            }
+            assert_eq!(st.frame_ns.load(Ordering::Acquire), -1);
+        }
+    }
+
+    #[test]
+    fn tz002_build_video_packets_vp9_raw_passthrough() {
+        let raw_vp9 = vec![0x82, 0x49, 0x83, 0x42, 0x00, 0x11, 0x22];
+        let samples = vec![Mp4Sample {
+            offset: 0,
+            size: raw_vp9.len() as u32,
+            pts_secs: 1.5,
+            dts_secs: 1.5,
+            duration_secs: 0.033,
+            is_keyframe: true,
+            is_video: true,
+        }];
+        let mut out = VecDeque::new();
+        build_video_packets(&samples, &raw_vp9, 0, None, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data, raw_vp9);
+    }
+
+    #[test]
+    fn tz032_starfish_load_json_escapes_special_chars() {
+        let j = build_starfish_load_json("com.app\"evil", "VP9", 1920, 1080, 60, 0.0, 48000, 2);
+        let parsed = JsonValue::parse(&j).expect("build_starfish_load_json must produce valid JSON");
+        let app_id = parsed
+            .get("args")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.first())
+            .and_then(|o| o.get("option"))
+            .and_then(|o| o.get("appId"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(app_id, Some("com.app\"evil"));
     }
 }

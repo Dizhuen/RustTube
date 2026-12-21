@@ -15,6 +15,8 @@ static CURL_GLOBAL_INIT_ONCE: Once = Once::new();
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod { Get, Post }
 
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: HttpMethod,
@@ -22,11 +24,19 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout_ms: u64,
+    pub max_response_bytes: usize,
 }
 
 impl HttpRequest {
     pub fn get(url: impl Into<String>) -> Self {
-        Self { method: HttpMethod::Get, url: url.into(), headers: Vec::new(), body: None, timeout_ms: 15_000 }
+        Self {
+            method: HttpMethod::Get,
+            url: url.into(),
+            headers: Vec::new(),
+            body: None,
+            timeout_ms: 15_000,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        }
     }
     pub fn get_range(url: impl Into<String>, start: u64, end: u64) -> Self {
         Self::get(url).with_header("Range", format!("bytes={}-{}", start, end))
@@ -38,6 +48,7 @@ impl HttpRequest {
             headers: vec![("Content-Type".into(), "application/x-www-form-urlencoded".into())],
             body: Some(body.into_bytes()),
             timeout_ms: 15_000,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
     pub fn post_json(url: impl Into<String>, body: String) -> Self {
@@ -47,6 +58,7 @@ impl HttpRequest {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: Some(body.into_bytes()),
             timeout_ms: 15_000,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
     pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -63,6 +75,31 @@ impl HttpRequest {
         self.timeout_ms = timeout_ms;
         self
     }
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+}
+
+pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+pub fn validate_http_header(name: &str, value: &str) -> Result<CString> {
+    if name.is_empty()
+        || name.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0 | b':'))
+        || value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+    {
+        return Err(Error::Network("Invalid control characters in HTTP header".into()));
+    }
+    CString::new(format!("{}: {}", name, value))
+        .map_err(|_| Error::Network("NUL byte in HTTP header".into()))
 }
 
 #[derive(Debug, Clone)]
@@ -137,10 +174,9 @@ pub struct CurlHttpClient {
     easy_init: unsafe extern "C" fn() -> *mut c_void,
     easy_reset: Option<unsafe extern "C" fn(*mut c_void)>,
     easy_cleanup: unsafe extern "C" fn(*mut c_void),
-    easy_setopt_ptr: unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int,
-    easy_setopt_long: unsafe extern "C" fn(*mut c_void, c_int, c_long) -> c_int,
+    easy_setopt: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int,
     easy_perform: unsafe extern "C" fn(*mut c_void) -> c_int,
-    easy_getinfo_long: unsafe extern "C" fn(*mut c_void, c_int, *mut c_long) -> c_int,
+    easy_getinfo: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int,
     slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     slist_free_all: unsafe extern "C" fn(*mut c_void),
     pool: Mutex<Vec<PooledHandle>>,
@@ -157,11 +193,29 @@ extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
+struct WriteState {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
 unsafe extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
-    let total = size.saturating_mul(nmemb);
-    if ptr.is_null() || userdata.is_null() { return 0; }
-    let buf = &mut *(userdata as *mut Vec<u8>);
-    buf.extend_from_slice(std::slice::from_raw_parts(ptr, total));
+    let total = match size.checked_mul(nmemb) {
+        Some(n) => n,
+        None => return 0,
+    };
+    if total == 0 {
+        return 0;
+    }
+    if ptr.is_null() || userdata.is_null() {
+        return 0;
+    }
+    let state = &mut *(userdata as *mut WriteState);
+    if state.buf.len().saturating_add(total) > state.max_bytes {
+        state.overflowed = true;
+        return 0;
+    }
+    state.buf.extend_from_slice(std::slice::from_raw_parts(ptr, total));
     total
 }
 
@@ -192,13 +246,14 @@ fn find_ca_bundle() -> Option<CString> {
     None
 }
 
-fn sanitize_url_for_log(url: &str) -> String {
+pub fn sanitize_url_for_log(url: &str) -> String {
     let base = match url.find('?') {
         Some(q) => &url[..q],
         None => url,
     };
     if base.len() > 110 {
-        format!("{}...", &base[..107])
+        let end = floor_char_boundary(base, 107);
+        format!("{}...", &base[..end])
     } else {
         base.to_string()
     }
@@ -239,10 +294,9 @@ impl CurlHttpClient {
                 easy_init: load_sym!("curl_easy_init", unsafe extern "C" fn() -> *mut c_void),
                 easy_reset,
                 easy_cleanup: load_sym!("curl_easy_cleanup", unsafe extern "C" fn(*mut c_void)),
-                easy_setopt_ptr: load_sym!("curl_easy_setopt", unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int),
-                easy_setopt_long: load_sym!("curl_easy_setopt", unsafe extern "C" fn(*mut c_void, c_int, c_long) -> c_int),
+                easy_setopt: load_sym!("curl_easy_setopt", unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int),
                 easy_perform: load_sym!("curl_easy_perform", unsafe extern "C" fn(*mut c_void) -> c_int),
-                easy_getinfo_long: load_sym!("curl_easy_getinfo", unsafe extern "C" fn(*mut c_void, c_int, *mut c_long) -> c_int),
+                easy_getinfo: load_sym!("curl_easy_getinfo", unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int),
                 slist_append: load_sym!("curl_slist_append", unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
                 slist_free_all: load_sym!("curl_slist_free_all", unsafe extern "C" fn(*mut c_void)),
                 pool: Mutex::new(Vec::new()),
@@ -309,66 +363,92 @@ impl HttpClient for CurlHttpClient {
                 Err(_) => { self.release_handle(curl, pool_gen); return Err(Error::Network("NUL in URL".into())); }
             };
             let mut err_buf = [0u8; 256];
-            (self.easy_setopt_ptr)(curl, 10010, err_buf.as_mut_ptr() as *const c_void); // CURLOPT_ERRORBUFFER
+            (self.easy_setopt)(curl, 10010, err_buf.as_mut_ptr() as *const c_void); // CURLOPT_ERRORBUFFER
             let has_custom_ua = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("User-Agent"));
             let c_ua = CString::new("Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Cobalt/24.lts.13").unwrap();
-            (self.easy_setopt_ptr)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
+            (self.easy_setopt)(curl, 10002, c_url.as_ptr() as *const c_void); // CURLOPT_URL
             if !has_custom_ua {
-                (self.easy_setopt_ptr)(curl, 10018, c_ua.as_ptr() as *const c_void); // CURLOPT_USERAGENT
+                (self.easy_setopt)(curl, 10018, c_ua.as_ptr() as *const c_void); // CURLOPT_USERAGENT
             }
-            (self.easy_setopt_long)(curl, 52, 1);                                 // CURLOPT_FOLLOWLOCATION
-            (self.easy_setopt_long)(curl, 68, 10);                                // CURLOPT_MAXREDIRS
+            (self.easy_setopt)(curl, 52, 1 as c_long);                             // CURLOPT_FOLLOWLOCATION
+            (self.easy_setopt)(curl, 68, 10 as c_long);                            // CURLOPT_MAXREDIRS
             let c_enc = CString::new("").unwrap();
-            (self.easy_setopt_ptr)(curl, 10102, c_enc.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
-            (self.easy_setopt_long)(curl, 99, 1);                                 // CURLOPT_NOSIGNAL
-            (self.easy_setopt_long)(curl, 213, 1);                                // CURLOPT_TCP_KEEPALIVE
+            (self.easy_setopt)(curl, 10102, c_enc.as_ptr() as *const c_void); // CURLOPT_ACCEPT_ENCODING
+            (self.easy_setopt)(curl, 99, 1 as c_long);                             // CURLOPT_NOSIGNAL
+            (self.easy_setopt)(curl, 213, 1 as c_long);                            // CURLOPT_TCP_KEEPALIVE
             // Only apply low-speed abort on longer transfers; tiny probes (<= 5s) rely on CURLOPT_TIMEOUT_MS.
             if req.timeout_ms >= 8_000 {
-                (self.easy_setopt_long)(curl, 19, 1_024);                         // CURLOPT_LOW_SPEED_LIMIT (1 KB/s)
-                (self.easy_setopt_long)(curl, 20, 8);                             // CURLOPT_LOW_SPEED_TIME (8 s)
+                (self.easy_setopt)(curl, 19, 1_024 as c_long);                     // CURLOPT_LOW_SPEED_LIMIT (1 KB/s)
+                (self.easy_setopt)(curl, 20, 8 as c_long);                         // CURLOPT_LOW_SPEED_TIME (8 s)
             }
             if let Some(ref ca) = self.ca_bundle {
-                (self.easy_setopt_ptr)(curl, 10065, ca.as_ptr() as *const c_void); // CURLOPT_CAINFO
-                (self.easy_setopt_long)(curl, 64, 1);                              // CURLOPT_SSL_VERIFYPEER
-                (self.easy_setopt_long)(curl, 81, 2);                              // CURLOPT_SSL_VERIFYHOST
+                (self.easy_setopt)(curl, 10065, ca.as_ptr() as *const c_void); // CURLOPT_CAINFO
+                (self.easy_setopt)(curl, 64, 1 as c_long);                         // CURLOPT_SSL_VERIFYPEER
+                (self.easy_setopt)(curl, 81, 2 as c_long);                         // CURLOPT_SSL_VERIFYHOST
             } else {
-                (self.easy_setopt_long)(curl, 64, 1);
-                (self.easy_setopt_long)(curl, 81, 2);
+                (self.easy_setopt)(curl, 64, 1 as c_long);
+                (self.easy_setopt)(curl, 81, 2 as c_long);
             }
-            (self.easy_setopt_long)(curl, 155, req.timeout_ms as c_long);         // CURLOPT_TIMEOUT_MS
-            let connect_ms = req.timeout_ms.min(8_000) as c_long;
-            (self.easy_setopt_long)(curl, 156, connect_ms);                       // CURLOPT_CONNECTTIMEOUT_MS
+            let max_long = c_long::MAX as u64;
+            let timeout_clamped = req.timeout_ms.min(max_long) as c_long;
+            (self.easy_setopt)(curl, 155, timeout_clamped);                        // CURLOPT_TIMEOUT_MS
+            let connect_ms = req.timeout_ms.min(8_000).min(max_long) as c_long;
+            (self.easy_setopt)(curl, 156, connect_ms);                             // CURLOPT_CONNECTTIMEOUT_MS
             let mut slist: *mut c_void = std::ptr::null_mut();
             let mut has_expect = false;
             for (k, v) in &req.headers {
                 if k.eq_ignore_ascii_case("Expect") {
                     has_expect = true;
                 }
-                if let Ok(line) = CString::new(format!("{}: {}", k, v)) {
-                    slist = (self.slist_append)(slist, line.as_ptr());
+                let line = match validate_http_header(k, v) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        if !slist.is_null() { (self.slist_free_all)(slist); }
+                        self.release_handle(curl, pool_gen);
+                        return Err(e);
+                    }
+                };
+                let next = (self.slist_append)(slist, line.as_ptr());
+                if next.is_null() {
+                    if !slist.is_null() { (self.slist_free_all)(slist); }
+                    self.release_handle(curl, pool_gen);
+                    return Err(Error::Network("curl_slist_append returned NULL".into()));
                 }
+                slist = next;
             }
             if req.method == HttpMethod::Post && !has_expect {
                 let c_no_expect = CString::new("Expect:").unwrap();
-                slist = (self.slist_append)(slist, c_no_expect.as_ptr());
+                let next = (self.slist_append)(slist, c_no_expect.as_ptr());
+                if next.is_null() {
+                    if !slist.is_null() { (self.slist_free_all)(slist); }
+                    self.release_handle(curl, pool_gen);
+                    return Err(Error::Network("curl_slist_append returned NULL".into()));
+                }
+                slist = next;
             }
-            if !slist.is_null() { (self.easy_setopt_ptr)(curl, 10023, slist); }
+            if !slist.is_null() { (self.easy_setopt)(curl, 10023, slist as *const c_void); }
             if req.method == HttpMethod::Post {
-                (self.easy_setopt_long)(curl, 47, 1);
+                (self.easy_setopt)(curl, 47, 1 as c_long);
                 if let Some(body) = &req.body {
-                    (self.easy_setopt_ptr)(curl, 10015, body.as_ptr() as *const c_void);
-                    (self.easy_setopt_long)(curl, 60, body.len() as c_long);
+                    let body_len = (body.len() as u64).min(max_long) as c_long;
+                    (self.easy_setopt)(curl, 10015, body.as_ptr() as *const c_void);
+                    (self.easy_setopt)(curl, 60, body_len);
                 }
             }
-            let mut response_body: Vec<u8> = Vec::new();
-            (self.easy_setopt_ptr)(curl, 20011, curl_write_cb as *const c_void);
-            (self.easy_setopt_ptr)(curl, 10001, (&mut response_body as *mut Vec<u8>) as *const c_void);
+            let mut write_state = WriteState {
+                buf: Vec::new(),
+                max_bytes: req.max_response_bytes,
+                overflowed: false,
+            };
+            (self.easy_setopt)(curl, 20011, curl_write_cb as *const c_void);
+            (self.easy_setopt)(curl, 10001, (&mut write_state as *mut WriteState) as *const c_void);
             let code = (self.easy_perform)(curl);
             let mut status: c_long = 0;
-            let _ = (self.easy_getinfo_long)(curl, 0x200002, &mut status);
+            let _ = (self.easy_getinfo)(curl, 0x200002, &mut status as *mut c_long);
             if !slist.is_null() { (self.slist_free_all)(slist); }
             let elapsed_ms = t0.elapsed().as_millis();
             if code == 0 {
+                let response_body = write_state.buf;
                 let status_u16 = status as u16;
                 if should_recycle_handle_for_status(status_u16) {
                     self.release_handle(curl, pool_gen);
@@ -378,6 +458,10 @@ impl HttpClient for CurlHttpClient {
                     crate::rt_warn!("http", "{} {} -> HTTP {} ({}B, {}ms) [handle evicted]", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
                 }
                 Ok(HttpResponse { status: status_u16, body: response_body })
+            } else if write_state.overflowed {
+                (self.easy_cleanup)(curl);
+                crate::rt_warn!("http", "{} {} -> aborted: response exceeded {}B limit ({}ms)", method_s, url_log, req.max_response_bytes, elapsed_ms);
+                Err(Error::Network(format!("Response too large (limit {} bytes)", req.max_response_bytes)))
             } else {
                 (self.easy_cleanup)(curl);
                 let detail = err_buf

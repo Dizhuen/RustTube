@@ -99,15 +99,12 @@ char *rt_js_eval_str(void *handle, const char *code, size_t code_len, unsigned i
     JS_UpdateStackTop(h->rt);
     h->deadline_ms = timeout_ms > 0 ? (now_monotonic_ms() + (uint64_t)timeout_ms) : 0;
 
-    char *nul_code = (char *)malloc(code_len + 1);
-    if (!nul_code) {
+    if (code_len >= (size_t)-1 || code_len > 16u * 1024u * 1024u) {
         h->deadline_ms = 0;
-        return dup_cstr("out of memory");
+        return dup_cstr("js code exceeds size limit");
     }
-    memcpy(nul_code, code, code_len);
-    nul_code[code_len] = '\0';
-    JSValue val = JS_Eval(h->ctx, nul_code, code_len, "<ejs>", JS_EVAL_TYPE_GLOBAL);
-    free(nul_code);
+    /* Rust caller passes a NUL-terminated CString; avoid duplicating multi-MB base.js buffers. */
+    JSValue val = JS_Eval(h->ctx, code, code_len, "<ejs>", JS_EVAL_TYPE_GLOBAL);
     h->deadline_ms = 0;
 
     if (JS_IsException(val)) {

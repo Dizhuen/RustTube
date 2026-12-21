@@ -131,18 +131,8 @@ impl UserStore {
         root_fields.push(("hidden_video_ids", hidden_json));
         let out = JsonValue::object(root_fields).to_json_string();
         let final_path = self.dir.join("user_data.json");
-        let tmp_path = self.dir.join("user_data.json.tmp");
-        let wrote = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp_path)?;
-            f.write_all(out.as_bytes())?;
-            f.flush()?;
-            fs::rename(&tmp_path, &final_path)?;
-            Ok(())
-        })();
-        if wrote.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-            let _ = fs::write(&final_path, out);
+        if let Err(e) = atomic_write_private(&final_path, out.as_bytes()) {
+            crate::rt_warn!("storage", "atomic_write_private(user_data.json) failed: {}", e);
         }
     }
 
@@ -377,4 +367,46 @@ fn parse_video_json(e: &JsonValue) -> Option<VideoItem> {
         badges: Vec::new(),
         feedback_token: None,
     })
+}
+
+
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically writes `data` to `path` with mode `0600` on Unix and `sync_all()` before rename.
+pub fn atomic_write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("data");
+    let tmp_path = path.with_file_name(format!(".{}.tmp.{}.{}", file_name, pid, seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }

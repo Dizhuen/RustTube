@@ -560,7 +560,10 @@ pub(crate) fn handle_keyboard_select(
         2 => rows_num,
         _ => if nav.search_cyrillic { rows_ru } else { rows_en },
     };
-    let key = rows[row][col];
+    let key = match rows.get(row).and_then(|r| r.get(col)) {
+        Some(&k) => k,
+        None => return,
+    };
     match key {
         "BS" => { query.pop(); }
         "RU" => { nav.search_cyrillic = true; nav.search_layout = 0; }

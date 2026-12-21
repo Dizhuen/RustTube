@@ -341,22 +341,31 @@ impl AppConfig {
                     cfg.subtitles.preferred_language = l.to_string();
                 }
                 if let Some(sc) = v.get("subtitles_font_scale").and_then(JsonValue::as_f64) {
-                    cfg.subtitles.font_scale = (sc as f32).clamp(0.75, 1.75);
+                    cfg.subtitles.font_scale = finite_clamp(sc as f32, 1.0, 0.75, 1.75);
                 }
                 if let Some(op) = v.get("subtitles_bg_opacity").and_then(JsonValue::as_f64) {
-                    cfg.subtitles.bg_opacity = (op as f32).clamp(0.0, 1.0);
+                    cfg.subtitles.bg_opacity = finite_clamp(op as f32, 0.75, 0.0, 1.0);
                 }
                 if let Some(tc) = v.get("subtitles_text_color").and_then(JsonValue::as_u64) {
-                    cfg.subtitles.text_color = (tc as u8) % 4;
+                    cfg.subtitles.text_color = match tc {
+                        0..=3 => tc as u8,
+                        _ => 0,
+                    };
                 }
                 if let Some(to) = v.get("subtitles_text_opacity").and_then(JsonValue::as_f64) {
-                    cfg.subtitles.text_opacity = (to as f32).clamp(0.25, 1.0);
+                    cfg.subtitles.text_opacity = finite_clamp(to as f32, 1.0, 0.25, 1.0);
                 }
                 if let Some(bc) = v.get("subtitles_bg_color").and_then(JsonValue::as_u64) {
-                    cfg.subtitles.bg_color = (bc as u8) % 3;
+                    cfg.subtitles.bg_color = match bc {
+                        0..=2 => bc as u8,
+                        _ => 0,
+                    };
                 }
                 if let Some(es) = v.get("subtitles_edge_style").and_then(JsonValue::as_u64) {
-                    cfg.subtitles.edge_style = (es as u8) % 3;
+                    cfg.subtitles.edge_style = match es {
+                        0..=2 => es as u8,
+                        _ => 1,
+                    };
                 }
                 if let Some(b) = v.get("anim_ui").and_then(JsonValue::as_bool) {
                     cfg.anim_ui = b;
@@ -400,7 +409,7 @@ impl AppConfig {
                     cfg.max_video_fps = if fps <= 30 { 30 } else { 60 };
                 }
                 if let Some(sp) = v.get("default_playback_speed").and_then(JsonValue::as_f64) {
-                    cfg.default_playback_speed = (sp as f32).clamp(0.25, 2.0);
+                    cfg.default_playback_speed = finite_clamp(sp as f32, 1.0, 0.25, 2.0);
                 }
                 cfg
             }).unwrap_or_default(),
@@ -453,6 +462,15 @@ impl AppConfig {
             ("ryd_enabled", JsonValue::Bool(self.ryd_enabled)),
             ("dearrow_enabled", JsonValue::Bool(self.dearrow_enabled)),
         ]);
-        fs::write(path, root.to_json_string())
+        crate::storage::atomic_write_private(path, root.to_json_string().as_bytes())
+    }
+}
+
+#[inline]
+pub fn finite_clamp(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
     }
 }

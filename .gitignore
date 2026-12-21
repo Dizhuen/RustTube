@@ -1,0 +1,14 @@
+/target/
+/dist/
+/build/
+/artifacts_check/
+/verify_out/
+*.ipk
+*.log
+*.tmp
+user_data.json
+config.json
+.DS_Store
+Cargo.lock
+crates/rusttube-ui/src/font_atlas.rs
+crates/rusttube-ui/src/icon_atlas.rs

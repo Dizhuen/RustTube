@@ -411,6 +411,24 @@ pub(crate) fn run_self_test(cfg: &AppConfig) {
 
 #[cfg(all(target_os = "linux", target_arch = "arm"))]
 #[no_mangle]
-pub unsafe extern "C" fn getauxval(_type: std::os::raw::c_ulong) -> std::os::raw::c_ulong {
-    0
+pub unsafe extern "C" fn getauxval(t: std::os::raw::c_ulong) -> std::os::raw::c_ulong {
+    use std::ffi::c_void;
+    use std::os::raw::{c_char, c_ulong};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    static REAL_GETAUXVAL: AtomicUsize = AtomicUsize::new(0);
+    let mut cached = REAL_GETAUXVAL.load(Ordering::Acquire);
+    if cached == 0 {
+        let rtld_next = (-1isize) as *mut c_void;
+        let p = dlsym(rtld_next, b"getauxval\0".as_ptr() as *const c_char);
+        cached = if p.is_null() { 1 } else { p as usize };
+        REAL_GETAUXVAL.store(cached, Ordering::Release);
+    }
+    if cached <= 1 {
+        return 0;
+    }
+    let f: unsafe extern "C" fn(c_ulong) -> c_ulong = std::mem::transmute(cached);
+    f(t)
 }

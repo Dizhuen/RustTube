@@ -103,16 +103,42 @@ pub fn normalize_devmode_url(raw: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    if s.starts_with(concat!("https", "://")) || s.starts_with(concat!("http", "://")) {
-        if let Some(pos) = s.find("sessionToken=") {
-            let after = &s[pos + "sessionToken=".len()..];
-            let token_part = after.split('&').next().unwrap_or("");
-            if !token_part.is_empty()
-                && s.contains(concat!("developer.lge.com", "/secure/ResetDevModeSession.dev"))
-            {
-                return Some(s.to_string());
+    if let Some(rest) = s.strip_prefix(concat!("https", "://")) {
+        let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+        if authority.contains('@') {
+            return None;
+        }
+        let host = authority.split(':').next().unwrap_or("");
+        if !host.eq_ignore_ascii_case("developer.lge.com") {
+            return None;
+        }
+        let after_host = &rest[authority.len()..];
+        let (path_part, query_part) = match after_host.find('?') {
+            Some(q) => (&after_host[..q], &after_host[q + 1..]),
+            None => return None,
+        };
+        if path_part != "/secure/ResetDevModeSession.dev" {
+            return None;
+        }
+        for pair in query_part.split('&') {
+            if let Some(token_part) = pair.strip_prefix("sessionToken=") {
+                let tok = token_part.split('#').next().unwrap_or("");
+                if !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                    return Some(format!(
+                        concat!(
+                            "https",
+                            "://",
+                            "developer.lge.com",
+                            "/secure/ResetDevModeSession.dev?sessionToken={}"
+                        ),
+                        tok
+                    ));
+                }
             }
         }
+        return None;
+    }
+    if s.starts_with(concat!("http", "://")) {
         return None;
     }
     if s.len() >= 32 && s.len() <= 128 && s.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -143,8 +169,35 @@ pub fn renew_session(http: &Arc<dyn HttpClient>, url: &str) -> Result<String, St
     }
 }
 
+fn generate_session_pin() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    std::process::id().hash(&mut h);
+    if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        d.as_nanos().hash(&mut h);
+    }
+    let val = h.finish() % 1_000_000;
+    format!("{:06}", val)
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..ab.len() {
+        diff |= ab[i] ^ bb[i];
+    }
+    diff == 0
+}
+
 pub struct LocalPairingServer {
     pub local_url: String,
+    #[allow(dead_code)]
+    pub session_pin: String,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -157,15 +210,19 @@ impl LocalPairingServer {
             .or_else(|_| TcpListener::bind("0.0.0.0:0"))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let local_url = format!("http://{}:{}/", detect_lan_ip(), port);
+        let lan_ip = detect_lan_ip();
+        let session_pin = generate_session_pin();
+        let local_url = format!("http://{}:{}/?token={}", lan_ip, port, session_pin);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let flag_bg = stop_flag.clone();
+        let pin_bg = session_pin.clone();
+        let lan_bg = lan_ip.clone();
 
         std::thread::spawn(move || {
             while !flag_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        handle_client(&mut stream, &on_cmd);
+                        handle_client(&mut stream, &on_cmd, &pin_bg, &lan_bg, port);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(50));
@@ -179,6 +236,7 @@ impl LocalPairingServer {
 
         Ok(Self {
             local_url,
+            session_pin,
             stop_flag,
         })
     }
@@ -205,18 +263,51 @@ fn parse_form_field(body: &str, key: &str) -> String {
     String::new()
 }
 
-fn handle_client<F>(stream: &mut TcpStream, on_cmd: &F)
+fn is_allowed_host(host: &str, lan_ip: &str, port: u16) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let allowed = [
+        format!("{}:{}", lan_ip, port),
+        format!("127.0.0.1:{}", port),
+        format!("localhost:{}", port),
+        lan_ip.to_string(),
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+    ];
+    allowed.iter().any(|a| h.eq_ignore_ascii_case(a))
+}
+
+fn is_allowed_origin(origin: &str, lan_ip: &str, port: u16) -> bool {
+    let o = origin.trim();
+    if o.is_empty() {
+        return true;
+    }
+    let rest = match o.strip_prefix("http://") {
+        Some(r) => r,
+        None => return false,
+    };
+    is_allowed_host(rest.trim_end_matches('/'), lan_ip, port)
+}
+
+fn handle_client<F>(stream: &mut TcpStream, on_cmd: &F, session_pin: &str, lan_ip: &str, port: u16)
 where
     F: Fn(RemoteCommand) + Send + 'static,
 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
 
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let mut header_end: Option<usize> = None;
 
     while buf.len() < 16384 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -240,22 +331,46 @@ where
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("/");
+    let raw_path = parts.next().unwrap_or("/");
+    let (path, query_str) = match raw_path.find('?') {
+        Some(q) => (&raw_path[..q], &raw_path[q + 1..]),
+        None => (raw_path, ""),
+    };
 
     let mut content_length: usize = 0;
+    let mut host_hdr = String::new();
+    let mut origin_hdr = String::new();
+    let mut token_hdr = String::new();
     for line in lines {
         if let Some(colon) = line.find(':') {
             let name = line[..colon].trim();
+            let val = line[colon + 1..].trim();
             if name.eq_ignore_ascii_case("Content-Length") {
-                if let Ok(len) = line[colon + 1..].trim().parse::<usize>() {
+                if let Ok(len) = val.parse::<usize>() {
                     content_length = len.min(8192);
                 }
+            } else if name.eq_ignore_ascii_case("Host") {
+                host_hdr = val.to_string();
+            } else if name.eq_ignore_ascii_case("Origin") {
+                origin_hdr = val.to_string();
+            } else if name.eq_ignore_ascii_case("X-RustTube-Token") {
+                token_hdr = val.to_string();
             }
         }
     }
 
+    if !is_allowed_host(&host_hdr, lan_ip, port) || !is_allowed_origin(&origin_hdr, lan_ip, port) {
+        send_http_response(stream, "403 Forbidden", "<h1>403 Forbidden</h1>");
+        return;
+    }
+
     let body_start = h_end + 4;
     while buf.len() < body_start + content_length {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(deadline.saturating_duration_since(now)));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -271,10 +386,22 @@ where
     let body_end = (body_start + content_length).min(buf.len());
     let body = String::from_utf8_lossy(&buf[body_start..body_end]);
 
-    if method == "GET" && (path == "/" || path.starts_with("/?")) {
-        send_http_response(stream, "200 OK", web_remote_html());
-    } else if method == "GET" && (path == "/logs" || path.starts_with("/logs?")) {
-        let html = logs_viewer_html();
+    let query_tok = parse_form_field(query_str, "token");
+    let body_tok = parse_form_field(&body, "token");
+    let authed = constant_time_eq(&query_tok, session_pin)
+        || constant_time_eq(&token_hdr, session_pin)
+        || constant_time_eq(&body_tok, session_pin);
+
+    if !authed {
+        send_http_response(stream, "401 Unauthorized", unauthorized_html());
+        return;
+    }
+
+    if method == "GET" && path == "/" {
+        let html = web_remote_html(session_pin);
+        send_http_response(stream, "200 OK", &html);
+    } else if method == "GET" && path == "/logs" {
+        let html = logs_viewer_html(session_pin);
         send_http_response(stream, "200 OK", &html);
     } else if method == "GET" && path == "/logs/download" {
         let text = rusttube_core::logger::recent_logs();
@@ -284,7 +411,7 @@ where
         if !q.trim().is_empty() {
             on_cmd(RemoteCommand::Search(q.trim().to_string()));
         }
-        send_redirect_home(stream);
+        send_redirect_home(stream, session_pin);
     } else if method == "POST" && (path == "/remote/play" || path == "/remote/queue") {
         let raw = parse_form_field(&body, "url");
         if let Some(vid) = extract_youtube_video_id(&raw) {
@@ -293,7 +420,7 @@ where
             } else {
                 on_cmd(RemoteCommand::PlayVideo(vid));
             }
-            send_redirect_home(stream);
+            send_redirect_home(stream, session_pin);
         } else {
             send_http_response(stream, "400 Bad Request", remote_video_error_html());
         }
@@ -308,7 +435,7 @@ where
             "back" => on_cmd(RemoteCommand::Back),
             _ => {}
         }
-        send_redirect_home(stream);
+        send_redirect_home(stream, session_pin);
     } else if method == "POST" && path == "/save" {
         let raw_url = parse_form_field(&body, "url");
         if let Some(clean_url) = normalize_devmode_url(&raw_url) {
@@ -336,10 +463,17 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     None
 }
 
-fn send_redirect_home(stream: &mut TcpStream) {
-    let resp = "HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+fn send_redirect_home(stream: &mut TcpStream, token: &str) {
+    let resp = format!(
+        "HTTP/1.1 303 See Other\r\nLocation: /?token={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        token
+    );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+fn unauthorized_html() -> &'static str {
+    r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustTube — Вход</title><style>body{background:#0f0f0f;color:#f1f1f1;font-family:sans-serif;display:flex;justify-content:center;padding:32px}.card{max-width:360px;width:100%;background:#1e1e1e;border-radius:14px;padding:20px}input,button{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;margin-top:8px;font-size:15px}input{background:#121212;color:#fff;border:1px solid #383838}button{background:#ff0033;color:#fff;border:0;font-weight:bold}</style></head><body><div class="card"><h1>Введите 6-значный PIN с экрана ТВ</h1><form method="GET" action="/"><input type="text" name="token" placeholder="6-значный PIN" required><button type="submit">Войти</button></form></div></body></html>"#
 }
 
 fn send_plain_download(stream: &mut TcpStream, body: &str) {
@@ -352,22 +486,28 @@ fn send_plain_download(stream: &mut TcpStream, body: &str) {
     let _ = stream.flush();
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
-fn logs_viewer_html() -> String {
+fn logs_viewer_html(token: &str) -> String {
     let raw = rusttube_core::logger::recent_logs();
     let count = raw.lines().count();
     let path_str = rusttube_core::logger::current_log_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(in-memory)".into());
     let body = html_escape(&raw);
+    let tok = html_escape(token);
     format!(
-        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustTube — Журнал событий</title><style>body{{background:#0f0f0f;color:#f1f1f1;font-family:monospace;margin:0;padding:16px}}.bar{{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-family:sans-serif}}a.btn{{background:#272727;color:#f1f1f1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700}}a.btn.red{{background:#ff0000}}pre{{background:#161616;border:1px solid #2b2b2b;border-radius:10px;padding:12px;overflow:auto;max-height:80vh;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><a class="btn" href="/">← Пульт</a><a class="btn red" href="/logs">Обновить ({})</a><a class="btn" href="/logs/download">Скачать .log</a><span style="color:#aaa;font-size:12px">{}</span></div><pre>{}</pre><div class="card"><h1>Диагностика</h1><a href="/logs" style="display:block;text-align:center;background:#272727;color:#f1f1f1;text-decoration:none;padding:11px;border-radius:10px;font-weight:700">Открыть журнал событий (/logs)</a></div></body></html>"#,
-        count,
-        html_escape(&path_str),
-        body
+        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RustTube — Журнал событий</title><style>body{{background:#0f0f0f;color:#f1f1f1;font-family:monospace;margin:0;padding:16px}}.bar{{display:flex;gap:10px;align-items:center;margin-bottom:12px;flex-wrap:wrap;font-family:sans-serif}}a.btn{{background:#272727;color:#f1f1f1;text-decoration:none;padding:8px 14px;border-radius:8px;font-weight:700}}a.btn.red{{background:#ff0000}}pre{{background:#161616;border:1px solid #2b2b2b;border-radius:10px;padding:12px;overflow:auto;max-height:80vh;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}</style></head><body><div class="bar"><a class="btn" href="/?token={tok}">← Пульт</a><a class="btn red" href="/logs?token={tok}">Обновить ({cnt})</a><a class="btn" href="/logs/download?token={tok}">Скачать .log</a><span style="color:#aaa;font-size:12px">{path}</span></div><pre>{body}</pre></body></html>"#,
+        tok = tok,
+        cnt = count,
+        path = html_escape(&path_str),
+        body = body
     )
 }
 
@@ -382,8 +522,9 @@ fn send_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn web_remote_html() -> &'static str {
-    r#"<!DOCTYPE html>
+fn web_remote_html(token: &str) -> String {
+    let tok = html_escape(token);
+    let tmpl = r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
@@ -404,14 +545,14 @@ button.sec{background:#2d2d2d;color:#f1f1f1}
 <body>
 <div class="card">
 <h1>Поиск на телевизоре</h1>
-<form method="POST" action="/remote/search">
+<form method="POST" action="/remote/search"><input type="hidden" name="token" value="__TOKEN__">
 <input type="text" name="query" placeholder="Введите поисковый запрос..." required>
 <button type="submit">Искать на ТВ</button>
 </form>
 </div>
 <div class="card">
 <h1>Открыть видео YouTube</h1>
-<form method="POST" action="/remote/play">
+<form method="POST" action="/remote/play"><input type="hidden" name="token" value="__TOKEN__">
 <input type="text" name="url" placeholder="Ссылка youtube.com / youtu.be или ID видео" required>
 <div class="row2">
 <button type="submit">Воспроизвести</button>
@@ -422,24 +563,26 @@ button.sec{background:#2d2d2d;color:#f1f1f1}
 <div class="card">
 <h1>Пульт плеера</h1>
 <div class="grid">
-<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="back_10"><button class="sec" type="submit">-10 сек</button></form>
-<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="play_pause"><button type="submit">Пауза / Плей</button></form>
-<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="fwd_10"><button class="sec" type="submit">+10 сек</button></form>
-<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="prev"><button class="sec" type="submit">Пред.</button></form>
-<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="back"><button class="sec" type="submit">Назад</button></form>
-<form method="POST" action="/remote/cmd"><input type="hidden" name="action" value="next"><button class="sec" type="submit">След.</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="token" value="__TOKEN__"><input type="hidden" name="action" value="back_10"><button class="sec" type="submit">-10 сек</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="token" value="__TOKEN__"><input type="hidden" name="action" value="play_pause"><button type="submit">Пауза / Плей</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="token" value="__TOKEN__"><input type="hidden" name="action" value="fwd_10"><button class="sec" type="submit">+10 сек</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="token" value="__TOKEN__"><input type="hidden" name="action" value="prev"><button class="sec" type="submit">Пред.</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="token" value="__TOKEN__"><input type="hidden" name="action" value="back"><button class="sec" type="submit">Назад</button></form>
+<form method="POST" action="/remote/cmd"><input type="hidden" name="token" value="__TOKEN__"><input type="hidden" name="action" value="next"><button class="sec" type="submit">След.</button></form>
 </div>
 </div>
 <div class="card">
 <h1>Продление LG DevMode</h1>
 <p>Вставьте ссылку <code>ResetDevModeSession</code> из письма LG или <code>sessionToken</code>.</p>
-<form method="POST" action="/save">
+<form method="POST" action="/save"><input type="hidden" name="token" value="__TOKEN__">
 <input type="text" name="url" placeholder="Вставьте ссылку ResetDevModeSession или sessionToken" required>
 <button type="submit" class="sec">Сохранить и продлить</button>
 </form>
 </div>
+<div class="card"><h1>Диагностика</h1><a href="/logs?token=__TOKEN__" style="display:block;text-align:center;background:#272727;color:#f1f1f1;text-decoration:none;padding:11px;border-radius:10px;font-weight:700">Открыть журнал событий (/logs)</a></div>
 </body>
-</html>"#
+</html>"#;
+    tmpl.replace("__TOKEN__", &tok)
 }
 
 fn remote_video_error_html() -> &'static str {
@@ -575,8 +718,38 @@ mod tests {
             ),
             token
         );
-        assert_eq!(normalize_devmode_url(&http_url).as_deref(), Some(http_url.as_str()));
+        assert_eq!(normalize_devmode_url(&http_url), None);
         assert_eq!(normalize_devmode_url("shorttoken"), None);
         assert_eq!(normalize_devmode_url(concat!("https", "://", "example.com/")), None);
+    }
+}
+
+
+#[cfg(test)]
+mod p0_devmode_tests {
+    use super::*;
+
+    #[test]
+    fn tz014_normalize_devmode_url_strict_https_and_host() {
+        assert!(normalize_devmode_url("http://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=abc").is_none());
+        assert!(normalize_devmode_url("https://evil.com/?developer.lge.com/secure/ResetDevModeSession.dev&sessionToken=abc").is_none());
+        assert!(normalize_devmode_url("https://developer.lge.com@evil.com/secure/ResetDevModeSession.dev?sessionToken=abc").is_none());
+        assert_eq!(
+            normalize_devmode_url("https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=abc123").as_deref(),
+            Some("https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=abc123")
+        );
+    }
+
+    #[test]
+    fn tz014_html_escape_escapes_quotes() {
+        assert_eq!(html_escape(r#"<a href="x" title='y'>&"#), "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;");
+    }
+
+    #[test]
+    fn tz014_host_and_origin_validation() {
+        assert!(is_allowed_host("192.168.1.50:8765", "192.168.1.50", 8765));
+        assert!(!is_allowed_host("evil.example:8765", "192.168.1.50", 8765));
+        assert!(is_allowed_origin("http://192.168.1.50:8765", "192.168.1.50", 8765));
+        assert!(!is_allowed_origin("https://evil.example", "192.168.1.50", 8765));
     }
 }

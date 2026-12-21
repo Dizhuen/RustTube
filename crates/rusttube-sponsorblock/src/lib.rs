@@ -103,36 +103,61 @@ pub struct SponsorBlockEngine {
     segments: Vec<SponsorSegment>,
     skipped_uuids: HashSet<String>,
     last_undo: Option<(String, f64)>,
+    muted_segment_uuid: Option<String>,
 }
 
 impl SponsorBlockEngine {
     pub fn load_segments(&mut self, segments: Vec<SponsorSegment>) {
-        self.segments = segments; self.skipped_uuids.clear(); self.last_undo = None;
+        self.segments = segments;
+        self.skipped_uuids.clear();
+        self.last_undo = None;
+        self.muted_segment_uuid = None;
     }
     pub fn segments(&self) -> &[SponsorSegment] { &self.segments }
+    pub fn is_muted_by_segment(&self) -> bool { self.muted_segment_uuid.is_some() }
     pub fn evaluate(&mut self, position_secs: f64, cfg: &SponsorBlockConfig) -> SkipDirective {
-        if !cfg.enabled { return SkipDirective::None; }
-        let mut should_mute = false;
+        if !cfg.enabled {
+            if self.muted_segment_uuid.take().is_some() {
+                return SkipDirective::MuteAudio(false);
+            }
+            return SkipDirective::None;
+        }
+        let mut active_mute_uuid: Option<String> = None;
         for seg in &self.segments {
             if position_secs >= seg.start_secs && position_secs < seg.end_secs - 0.25 {
                 let action = cfg.categories.get(&seg.category).copied().unwrap_or(SponsorAction::Off);
                 match action {
                     SponsorAction::AutoSkip => {
                         if !self.skipped_uuids.contains(&seg.uuid) {
+                            self.muted_segment_uuid = None;
                             self.skipped_uuids.insert(seg.uuid.clone());
                             self.last_undo = Some((seg.uuid.clone(), position_secs));
                             return SkipDirective::AutoSkip { target_secs: seg.end_secs, undo_secs: position_secs, segment: seg.clone() };
                         }
                     }
                     SponsorAction::ManualPrompt => {
-                        if !self.skipped_uuids.contains(&seg.uuid) { return SkipDirective::PromptSkip(seg.clone()); }
+                        if !self.skipped_uuids.contains(&seg.uuid) {
+                            if self.muted_segment_uuid.take().is_some() {
+                                return SkipDirective::MuteAudio(false);
+                            }
+                            return SkipDirective::PromptSkip(seg.clone());
+                        }
                     }
-                    SponsorAction::Mute => { should_mute = true; }
+                    SponsorAction::Mute => {
+                        active_mute_uuid = Some(seg.uuid.clone());
+                    }
                     SponsorAction::Off => {}
                 }
             }
         }
-        if should_mute { SkipDirective::MuteAudio(true) } else { SkipDirective::None }
+        if let Some(uuid) = active_mute_uuid {
+            self.muted_segment_uuid = Some(uuid);
+            SkipDirective::MuteAudio(true)
+        } else if self.muted_segment_uuid.take().is_some() {
+            SkipDirective::MuteAudio(false)
+        } else {
+            SkipDirective::None
+        }
     }
     pub fn undo_last_skip(&mut self) -> Option<f64> { self.last_undo.take().map(|(_, pos)| pos) }
 }
@@ -158,5 +183,30 @@ mod tests {
         }
         assert_eq!(engine.undo_last_skip(), Some(12.0));
         assert_eq!(engine.evaluate(12.5, &cfg), SkipDirective::None);
+    }
+}
+
+
+#[cfg(test)]
+mod p0_sb_tests {
+    use super::*;
+
+    #[test]
+    fn tz020_mute_audio_unmutes_on_exit() {
+        let mut cfg = SponsorBlockConfig::default();
+        cfg.enabled = true;
+        cfg.categories.insert("sponsor".into(), SponsorAction::Mute);
+        let mut eng = SponsorBlockEngine::default();
+        eng.load_segments(vec![SponsorSegment {
+            uuid: "mute-1".into(),
+            category: "sponsor".into(),
+            start_secs: 10.0,
+            end_secs: 20.0,
+            action_type: "mute".into(),
+        }]);
+        assert!(matches!(eng.evaluate(5.0, &cfg), SkipDirective::None));
+        assert!(matches!(eng.evaluate(15.0, &cfg), SkipDirective::MuteAudio(true)));
+        assert!(matches!(eng.evaluate(25.0, &cfg), SkipDirective::MuteAudio(false)));
+        assert!(matches!(eng.evaluate(26.0, &cfg), SkipDirective::None));
     }
 }

@@ -1,5 +1,7 @@
 //! InnerTube JSON response parsers for feeds, shelves, videos, players, chapters, comments, and live chat.
 
+const MAX_WALK_DEPTH: usize = 48;
+
 use crate::ad_filter;
 use rusttube_core::error::Result;
 use rusttube_core::i18n::Language;
@@ -57,6 +59,12 @@ pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
 }
 
 fn collect_chips(node: &JsonValue, out: &mut Vec<CategoryChip>) {
+    collect_chips_depth(node, out, 0)
+}
+
+fn collect_chips_depth(node: &JsonValue, out: &mut Vec<CategoryChip>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH { return; }
+
     match node {
         JsonValue::Object(map) => {
             if let Some(chip) = map.get("chipCloudChipRenderer") {
@@ -70,14 +78,20 @@ fn collect_chips(node: &JsonValue, out: &mut Vec<CategoryChip>) {
                     }
                 }
             }
-            for v in map.values() { collect_chips(v, out); }
+            for v in map.values() { collect_chips_depth(v, out, depth + 1); }
         }
-        JsonValue::Array(arr) => for i in arr { collect_chips(i, out); },
+        JsonValue::Array(arr) => for i in arr { collect_chips_depth(i, out, depth + 1); },
         _ => {}
     }
 }
 
 fn collect_shelves(node: &JsonValue, out: &mut Vec<Shelf>) {
+    collect_shelves_depth(node, out, 0)
+}
+
+fn collect_shelves_depth(node: &JsonValue, out: &mut Vec<Shelf>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH { return; }
+
     match node {
         JsonValue::Object(map) => {
             if ad_filter::is_ad_node(node) { return; }
@@ -120,14 +134,20 @@ fn collect_shelves(node: &JsonValue, out: &mut Vec<Shelf>) {
                     return;
                 }
             }
-            for v in map.values() { collect_shelves(v, out); }
+            for v in map.values() { collect_shelves_depth(v, out, depth + 1); }
         }
-        JsonValue::Array(arr) => for i in arr { collect_shelves(i, out); },
+        JsonValue::Array(arr) => for i in arr { collect_shelves_depth(i, out, depth + 1); },
         _ => {}
     }
 }
 
 pub(crate) fn collect_videos(node: &JsonValue, out: &mut Vec<VideoItem>) {
+    collect_videos_depth(node, out, 0)
+}
+
+fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH { return; }
+
     match node {
         JsonValue::Object(map) => {
             if ad_filter::is_ad_node(node) { return; }
@@ -294,9 +314,9 @@ let channel_id = tile
                 }
                 return;
             }
-            for v in map.values() { collect_videos(v, out); }
+            for v in map.values() { collect_videos_depth(v, out, depth + 1); }
         }
-        JsonValue::Array(arr) => for i in arr { collect_videos(i, out); },
+        JsonValue::Array(arr) => for i in arr { collect_videos_depth(i, out, depth + 1); },
         _ => {}
     }
 }
@@ -480,6 +500,12 @@ fn parse_timestamp_secs(s: &str) -> Option<f64> {
 }
 
 pub(crate) fn collect_chapters(node: &JsonValue, out: &mut Vec<Chapter>) {
+    collect_chapters_depth(node, out, 0)
+}
+
+fn collect_chapters_depth(node: &JsonValue, out: &mut Vec<Chapter>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH { return; }
+
     match node {
         JsonValue::Object(map) => {
             if let Some(cm) = map.get("chapterRenderer").or_else(|| map.get("macroMarkersListItemRenderer")) {
@@ -491,14 +517,20 @@ pub(crate) fn collect_chapters(node: &JsonValue, out: &mut Vec<Chapter>) {
                 }
                 return;
             }
-            for v in map.values() { collect_chapters(v, out); }
+            for v in map.values() { collect_chapters_depth(v, out, depth + 1); }
         }
-        JsonValue::Array(arr) => for i in arr { collect_chapters(i, out); },
+        JsonValue::Array(arr) => for i in arr { collect_chapters_depth(i, out, depth + 1); },
         _ => {}
     }
 }
 
 pub(crate) fn find_continuation_token(node: &JsonValue) -> Option<String> {
+    find_continuation_token_depth(node, 0)
+}
+
+fn find_continuation_token_depth(node: &JsonValue, depth: usize) -> Option<String> {
+    if depth >= MAX_WALK_DEPTH { return None; }
+
     match node {
         JsonValue::Object(map) => {
             if let Some(ci) = map.get("continuationItemRenderer") {
@@ -513,13 +545,13 @@ pub(crate) fn find_continuation_token(node: &JsonValue) -> Option<String> {
                 return Some(tok.to_string());
             }
             for v in map.values() {
-                if let Some(t) = find_continuation_token(v) { return Some(t); }
+                if let Some(t) = find_continuation_token_depth(v, depth + 1) { return Some(t); }
             }
             None
         }
         JsonValue::Array(arr) => {
             for i in arr {
-                if let Some(t) = find_continuation_token(i) { return Some(t); }
+                if let Some(t) = find_continuation_token_depth(i, depth + 1) { return Some(t); }
             }
             None
         }
@@ -528,6 +560,12 @@ pub(crate) fn find_continuation_token(node: &JsonValue) -> Option<String> {
 }
 
 fn find_section_continuation(node: &JsonValue) -> Option<String> {
+    find_section_continuation_depth(node, 0)
+}
+
+fn find_section_continuation_depth(node: &JsonValue, depth: usize) -> Option<String> {
+    if depth >= MAX_WALK_DEPTH { return None; }
+
     match node {
         JsonValue::Object(map) => {
             for sec_key in ["sectionListRenderer", "sectionListContinuation", "richGridRenderer", "tvSurfaceContentRenderer"] {
@@ -549,13 +587,13 @@ fn find_section_continuation(node: &JsonValue) -> Option<String> {
                 }
             }
             for v in map.values() {
-                if let Some(t) = find_section_continuation(v) { return Some(t); }
+                if let Some(t) = find_section_continuation_depth(v, depth + 1) { return Some(t); }
             }
             None
         }
         JsonValue::Array(arr) => {
             for i in arr {
-                if let Some(t) = find_section_continuation(i) { return Some(t); }
+                if let Some(t) = find_section_continuation_depth(i, depth + 1) { return Some(t); }
             }
             None
         }
@@ -564,6 +602,12 @@ fn find_section_continuation(node: &JsonValue) -> Option<String> {
 }
 
 pub(crate) fn find_continuation_for(node: &JsonValue, hint: &str) -> Option<String> {
+    find_continuation_for_depth(node, hint, 0)
+}
+
+fn find_continuation_for_depth(node: &JsonValue, hint: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_WALK_DEPTH { return None; }
+
     match node {
         JsonValue::Object(map) => {
             if hint == "comment" {
@@ -574,19 +618,19 @@ pub(crate) fn find_continuation_for(node: &JsonValue, hint: &str) -> Option<Stri
                     return None;
                 }
                 if let Some(ep) = map.get("engagementPanels") {
-                    return find_continuation_for(ep, hint);
+                    return find_continuation_for_depth(ep, hint, depth + 1);
                 }
             } else if let Some(tok) = node.path(&["continuationCommand", "token"]).and_then(JsonValue::as_str) {
                 return Some(tok.to_string());
             }
             for v in map.values() {
-                if let Some(t) = find_continuation_for(v, hint) { return Some(t); }
+                if let Some(t) = find_continuation_for_depth(v, hint, depth + 1) { return Some(t); }
             }
             None
         }
         JsonValue::Array(arr) => {
             for i in arr {
-                if let Some(t) = find_continuation_for(i, hint) { return Some(t); }
+                if let Some(t) = find_continuation_for_depth(i, hint, depth + 1) { return Some(t); }
             }
             None
         }
@@ -595,6 +639,12 @@ pub(crate) fn find_continuation_for(node: &JsonValue, hint: &str) -> Option<Stri
 }
 
 pub(crate) fn find_live_chat_token(node: &JsonValue) -> Option<String> {
+    find_live_chat_token_depth(node, 0)
+}
+
+fn find_live_chat_token_depth(node: &JsonValue, depth: usize) -> Option<String> {
+    if depth >= MAX_WALK_DEPTH { return None; }
+
     match node {
         JsonValue::Object(map) => {
             for k in ["invalidationContinuationData", "timedContinuationData", "reloadContinuationData"] {
@@ -603,13 +653,13 @@ pub(crate) fn find_live_chat_token(node: &JsonValue) -> Option<String> {
                 }
             }
             for v in map.values() {
-                if let Some(t) = find_live_chat_token(v) { return Some(t); }
+                if let Some(t) = find_live_chat_token_depth(v, depth + 1) { return Some(t); }
             }
             None
         }
         JsonValue::Array(arr) => {
             for i in arr {
-                if let Some(t) = find_live_chat_token(i) { return Some(t); }
+                if let Some(t) = find_live_chat_token_depth(i, depth + 1) { return Some(t); }
             }
             None
         }
@@ -618,6 +668,12 @@ pub(crate) fn find_live_chat_token(node: &JsonValue) -> Option<String> {
 }
 
 pub(crate) fn collect_comments(node: &JsonValue, out: &mut Vec<CommentItem>) {
+    collect_comments_depth(node, out, 0)
+}
+
+fn collect_comments_depth(node: &JsonValue, out: &mut Vec<CommentItem>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH { return; }
+
     match node {
         JsonValue::Object(map) => {
             if let Some(cp) = map.get("commentEntityPayload") {
@@ -640,14 +696,20 @@ pub(crate) fn collect_comments(node: &JsonValue, out: &mut Vec<CommentItem>) {
                 }
                 return;
             }
-            for v in map.values() { collect_comments(v, out); }
+            for v in map.values() { collect_comments_depth(v, out, depth + 1); }
         }
-        JsonValue::Array(arr) => for i in arr { collect_comments(i, out); },
+        JsonValue::Array(arr) => for i in arr { collect_comments_depth(i, out, depth + 1); },
         _ => {}
     }
 }
 
 pub(crate) fn collect_live_chat(node: &JsonValue, out: &mut Vec<LiveChatMessage>) {
+    collect_live_chat_depth(node, out, 0)
+}
+
+fn collect_live_chat_depth(node: &JsonValue, out: &mut Vec<LiveChatMessage>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH { return; }
+
     match node {
         JsonValue::Object(map) => {
             if let Some(msg) = map.get("liveChatTextMessageRenderer") {
@@ -659,9 +721,9 @@ pub(crate) fn collect_live_chat(node: &JsonValue, out: &mut Vec<LiveChatMessage>
                 }
                 return;
             }
-            for v in map.values() { collect_live_chat(v, out); }
+            for v in map.values() { collect_live_chat_depth(v, out, depth + 1); }
         }
-        JsonValue::Array(arr) => for i in arr { collect_live_chat(i, out); },
+        JsonValue::Array(arr) => for i in arr { collect_live_chat_depth(i, out, depth + 1); },
         _ => {}
     }
 }

@@ -23,7 +23,28 @@ pub mod keymap {
     pub const WEBOS_KEY_EXIT: i32 = 1001;
     pub fn is_exit_keycode(sym: i32, webos_runtime: bool) -> bool { sym == WEBOS_KEY_EXIT || sym == 0x4000_010F || sym == 0x4000_010D || (webos_runtime && sym == 27) }
     pub fn is_exit_scancode(scancode: i32, webos_runtime: bool) -> bool { scancode == WEBOS_KEY_EXIT || (webos_runtime && scancode == 41) }
-    pub fn decode_sdl_keydown_event(raw: &[u8; 64], webos_abi: bool) -> Option<crate::PlatformEvent> { let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]); let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]); let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]); let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]); let looks_like_webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0; let is_webos = webos_abi || looks_like_webos_abi; if is_webos { if is_exit_keycode(sym_webos, is_webos) || is_exit_scancode(sc_webos, is_webos) { return Some(crate::PlatformEvent::Quit); } if let Some(k) = map_sdl_keycode(sym_webos).or_else(|| map_sdl_scancode(sc_webos)) { return Some(crate::PlatformEvent::Key(k)); } } if is_exit_keycode(sym_std, is_webos) || is_exit_scancode(sc_std, is_webos) { return Some(crate::PlatformEvent::Quit); } map_sdl_keycode(sym_std).or_else(|| map_sdl_scancode(sc_std)).map(crate::PlatformEvent::Key) }
+    pub fn decode_sdl_keydown_event(raw: &[u8; 64], webos_abi: bool) -> Option<crate::PlatformEvent> {
+        let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let looks_like_webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0;
+        let is_webos = webos_abi || looks_like_webos_abi;
+        if is_webos {
+            if is_exit_keycode(sym_webos, is_webos) || is_exit_scancode(sc_webos, is_webos) {
+                return Some(crate::PlatformEvent::Quit);
+            }
+            if let Some(k) = map_sdl_keycode(sym_webos).or_else(|| map_sdl_scancode(sc_webos)) {
+                return Some(if raw[17] != 0 { crate::PlatformEvent::KeyRepeat(k) } else { crate::PlatformEvent::Key(k) });
+            }
+        }
+        if is_exit_keycode(sym_std, is_webos) || is_exit_scancode(sc_std, is_webos) {
+            return Some(crate::PlatformEvent::Quit);
+        }
+        map_sdl_keycode(sym_std)
+            .or_else(|| map_sdl_scancode(sc_std))
+            .map(|k| if raw[13] != 0 { crate::PlatformEvent::KeyRepeat(k) } else { crate::PlatformEvent::Key(k) })
+    }
     
     pub fn map_sdl_keycode(sym: i32) -> Option<RemoteKey> {
         match sym {
@@ -284,6 +305,10 @@ impl Gles2Renderer {
             let gl_attach = sym!("glAttachShader", unsafe extern "C" fn(c_uint, c_uint));
             let gl_bind_attr = sym!("glBindAttribLocation", unsafe extern "C" fn(c_uint, c_uint, *const c_char));
             let gl_link = sym!("glLinkProgram", unsafe extern "C" fn(c_uint));
+            let gl_get_shader_iv = opt_sym!("glGetShaderiv", unsafe extern "C" fn(c_uint, c_uint, *mut c_int));
+            let gl_get_shader_log = opt_sym!("glGetShaderInfoLog", unsafe extern "C" fn(c_uint, c_int, *mut c_int, *mut c_char));
+            let gl_get_prog_iv = opt_sym!("glGetProgramiv", unsafe extern "C" fn(c_uint, c_uint, *mut c_int));
+            let gl_get_prog_log = opt_sym!("glGetProgramInfoLog", unsafe extern "C" fn(c_uint, c_int, *mut c_int, *mut c_char));
             let gl_get_uni = sym!("glGetUniformLocation", unsafe extern "C" fn(c_uint, *const c_char) -> c_int);
             let gl_use_program = sym!("glUseProgram", unsafe extern "C" fn(c_uint));
             let gl_uniform1i = sym!("glUniform1i", unsafe extern "C" fn(c_int, c_int));
@@ -292,17 +317,45 @@ impl Gles2Renderer {
             let c_auv = CString::new("a_uv").unwrap();
             let c_acol = CString::new("a_col").unwrap();
 
-            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool| -> c_uint {
+            let compile_prog = |vs_s: &str, fs_s: &str, has_col: bool| -> Result<c_uint> {
                 let vs_c = CString::new(vs_s).unwrap();
                 let fs_c = CString::new(fs_s).unwrap();
                 let vs = gl_create_shader(0x8B31);
                 let vp = vs_c.as_ptr();
                 gl_shader_src(vs, 1, &vp, std::ptr::null());
                 gl_compile(vs);
+                if let Some(get_iv) = gl_get_shader_iv {
+                    let mut ok: c_int = 0;
+                    get_iv(vs, 0x8B81, &mut ok);
+                    if ok == 0 {
+                        let mut buf = [0u8; 512];
+                        let mut len: c_int = 0;
+                        if let Some(get_log) = gl_get_shader_log {
+                            get_log(vs, buf.len() as c_int, &mut len, buf.as_mut_ptr() as *mut c_char);
+                        }
+                        if let Some(del) = gl_delete_shader { del(vs); }
+                        let msg = String::from_utf8_lossy(&buf[..(len.max(0) as usize).min(buf.len())]).into_owned();
+                        return Err(Error::Platform(format!("GLES2 VS compile failed: {}", msg)));
+                    }
+                }
                 let fs = gl_create_shader(0x8B30);
                 let fp = fs_c.as_ptr();
                 gl_shader_src(fs, 1, &fp, std::ptr::null());
                 gl_compile(fs);
+                if let Some(get_iv) = gl_get_shader_iv {
+                    let mut ok: c_int = 0;
+                    get_iv(fs, 0x8B81, &mut ok);
+                    if ok == 0 {
+                        let mut buf = [0u8; 512];
+                        let mut len: c_int = 0;
+                        if let Some(get_log) = gl_get_shader_log {
+                            get_log(fs, buf.len() as c_int, &mut len, buf.as_mut_ptr() as *mut c_char);
+                        }
+                        if let Some(del) = gl_delete_shader { del(vs); del(fs); }
+                        let msg = String::from_utf8_lossy(&buf[..(len.max(0) as usize).min(buf.len())]).into_owned();
+                        return Err(Error::Platform(format!("GLES2 FS compile failed: {}", msg)));
+                    }
+                }
                 let p = gl_create_prog();
                 gl_attach(p, vs);
                 gl_attach(p, fs);
@@ -314,7 +367,21 @@ impl Gles2Renderer {
                     del(vs);
                     del(fs);
                 }
-                p
+                if let Some(get_iv) = gl_get_prog_iv {
+                    let mut ok: c_int = 0;
+                    get_iv(p, 0x8B82, &mut ok);
+                    if ok == 0 {
+                        let mut buf = [0u8; 512];
+                        let mut len: c_int = 0;
+                        if let Some(get_log) = gl_get_prog_log {
+                            get_log(p, buf.len() as c_int, &mut len, buf.as_mut_ptr() as *mut c_char);
+                        }
+                        if let Some(del_p) = gl_delete_program { del_p(p); }
+                        let msg = String::from_utf8_lossy(&buf[..(len.max(0) as usize).min(buf.len())]).into_owned();
+                        return Err(Error::Platform(format!("GLES2 program link failed: {}", msg)));
+                    }
+                }
+                Ok(p)
             };
 
             let tex_batch_vs = "
@@ -413,11 +480,11 @@ precision mediump float;
             ";
 
             let solid_fs = "precision lowp float; varying vec4 v_col; void main(){ gl_FragColor = v_col; }";
-            let solid_prog = compile_prog(tex_batch_vs, solid_fs, true);
-            let alpha_prog = compile_prog(tex_batch_vs, alpha_tex_fs, true);
-            let rgba_prog = compile_prog(tex_batch_vs, rgba_tex_fs, true);
-            let rect_prog = compile_prog(rect_vs, rect_fs, false);
-            let tex_prog = compile_prog(rect_vs, tex_fs, false);
+            let solid_prog = compile_prog(tex_batch_vs, solid_fs, true)?;
+            let alpha_prog = compile_prog(tex_batch_vs, alpha_tex_fs, true)?;
+            let rgba_prog = compile_prog(tex_batch_vs, rgba_tex_fs, true)?;
+            let rect_prog = compile_prog(rect_vs, rect_fs, false)?;
+            let tex_prog = compile_prog(rect_vs, tex_fs, false)?;
 
             macro_rules! uni { ($p:expr, $n:expr) => { gl_get_uni($p, CString::new($n).unwrap().as_ptr()) }; }
 
@@ -579,10 +646,26 @@ precision mediump float;
     }
 
     fn upload_image_inner(&mut self, key: &str, img: &RgbaImage, with_fade: bool) -> Vec<String> {
-        let size_bytes = (img.width as usize).saturating_mul(img.height as usize).saturating_mul(4);
+        if img.width == 0 || img.height == 0 {
+            return Vec::new();
+        }
+        let size_bytes = match (img.width as usize)
+            .checked_mul(img.height as usize)
+            .and_then(|p| p.checked_mul(4))
+        {
+            Some(sz) if img.data.len() >= sz => sz,
+            _ => {
+                rusttube_core::rt_warn!("gles2", "upload_image_inner: truncated RGBA buffer for key={} ({}x{}, len={})", key, img.width, img.height, img.data.len());
+                return Vec::new();
+            }
+        };
         unsafe {
             let mut tex: c_uint = 0;
             (self.gl_gen_textures)(1, &mut tex);
+            if tex == 0 {
+                rusttube_core::rt_warn!("gles2", "upload_image_inner: glGenTextures returned 0 for key={}", key);
+                return Vec::new();
+            }
             (self.gl_bind_texture)(0x0DE1, tex);
             self.active_tex = tex;
             (self.gl_pixel_store_i)(0x0CF5, 1);
@@ -1079,9 +1162,7 @@ impl WebOsWindow {
                 0x100 => Some(PlatformEvent::Quit),
                 0x103 => Some(PlatformEvent::Background),
                 0x106 => Some(PlatformEvent::Foreground), 0x200 => if ev.raw[12] == 14 { Some(PlatformEvent::Quit) } else { None },
-                0x300 => keymap::decode_sdl_key_with_repeat(&ev.raw, is_webos_runtime()).map(|(k, rep)| {
-                    if rep { PlatformEvent::KeyRepeat(k) } else { PlatformEvent::Key(k) }
-                }),
+                0x300 => keymap::decode_sdl_keydown_event(&ev.raw, is_webos_runtime()),
                 0x301 => keymap::decode_sdl_keydown(&ev.raw, is_webos_runtime()).map(PlatformEvent::KeyUp),
                 0x401 => {
                     let off = if is_webos_runtime() { 24 } else { 20 };
@@ -1183,4 +1264,22 @@ mod tests {
         raw_std[20..24].copy_from_slice(&0x4000_004Fi32.to_ne_bytes());
         assert_eq!(decode_sdl_keydown(&raw_std, false), Some(RemoteKey::Right));
     } #[test] fn test_webos_exit_key_maps_to_quit() { let mut ev = [0u8; 64]; ev[16] = 1; ev[24..28].copy_from_slice(&WEBOS_KEY_EXIT.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&0x4000_010Fi32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&27i32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&WEBOS_KEY_BACK.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Key(RemoteKey::Back))); let mut ev_std = [0u8; 64]; ev_std[20..24].copy_from_slice(&27i32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev_std, false), Some(super::PlatformEvent::Key(RemoteKey::Back))); }
+}
+
+
+#[cfg(test)]
+mod p0_webos_tests {
+    use super::*;
+
+    #[test]
+    fn tz003_exit_keycode_returns_quit() {
+        let mut raw = [0u8; 64];
+        // Standard SDL layout: sym at offset 20..24
+        raw[20..24].copy_from_slice(&keymap::WEBOS_KEY_EXIT.to_ne_bytes());
+        assert_eq!(keymap::decode_sdl_keydown_event(&raw, false), Some(PlatformEvent::Quit));
+
+        let mut raw2 = [0u8; 64];
+        raw2[20..24].copy_from_slice(&0x4000_010Fi32.to_ne_bytes());
+        assert_eq!(keymap::decode_sdl_keydown_event(&raw2, false), Some(PlatformEvent::Quit));
+    }
 }

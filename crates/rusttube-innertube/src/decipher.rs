@@ -28,8 +28,18 @@ const EJS_SOLVER_CORE: &str = include_str!("../vendor/ejs/yt.solver.core.js");
 
 const PLAYER_TTL_SECS: u64 = 6 * 3600;
 const FAILURE_COOLDOWN_SECS: u64 = 5;
+const MAX_BASE_JS_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(target_arch = "arm")]
+const FAST_MEM_LIMIT: usize = 40 * 1024 * 1024;
+#[cfg(not(target_arch = "arm"))]
 const FAST_MEM_LIMIT: usize = 96 * 1024 * 1024;
+#[cfg(target_arch = "arm")]
+const FALLBACK_MEM_LIMIT: usize = 96 * 1024 * 1024;
+#[cfg(not(target_arch = "arm"))]
 const FALLBACK_MEM_LIMIT: usize = 256 * 1024 * 1024;
+#[cfg(target_arch = "arm")]
+const JS_STACK_LIMIT: usize = 512 * 1024;
+#[cfg(not(target_arch = "arm"))]
 const JS_STACK_LIMIT: usize = 4 * 1024 * 1024;
 
 const BROWSER_PRELUDE: &str = r#"
@@ -126,12 +136,14 @@ impl QuickJsRuntime {
     }
 
     fn eval(&self, code: &str, timeout_ms: u32) -> Result<String> {
+        let c_code = CString::new(code)
+            .map_err(|_| Error::Api("NUL byte in JS source".into()))?;
         let mut is_err: c_int = 1;
         let ptr = unsafe {
             rt_js_eval_str(
                 self.handle,
-                code.as_ptr() as *const c_char,
-                code.len(),
+                c_code.as_ptr(),
+                c_code.as_bytes().len(),
                 timeout_ms as c_uint,
                 &mut is_err,
             )
@@ -289,11 +301,16 @@ impl PlayerDecipherer {
             )
             .with_timeout_ms(20_000);
         let resp = http.execute(&req)?;
-        if resp.status < 200 || resp.status >= 300 || resp.body.len() < 10_000 {
+        if resp.status < 200
+            || resp.status >= 300
+            || resp.body.len() < 10_000
+            || resp.body.len() > MAX_BASE_JS_BYTES
+        {
             return Err(Error::Api(format!(
-                "failed to download base.js (HTTP {}, {}B)",
+                "failed to download base.js (HTTP {}, {}B, limit {}B)",
                 resp.status,
-                resp.body.len()
+                resp.body.len(),
+                MAX_BASE_JS_BYTES
             )));
         }
         let base_js = resp.text()?;
@@ -451,6 +468,13 @@ impl PlayerDecipherer {
 }
 
 fn build_solver_from_source(player_url: &str, base_js: &str) -> Result<LoadedSolver> {
+    if base_js.len() > MAX_BASE_JS_BYTES {
+        return Err(Error::Api(format!(
+            "base.js exceeds size limit ({}B > {}B)",
+            base_js.len(),
+            MAX_BASE_JS_BYTES
+        )));
+    }
     let sts = extract_signature_timestamp(base_js);
     let t0 = Instant::now();
 
@@ -704,8 +728,8 @@ pub fn extract_alr_factory_name(base_js: &str) -> Option<String> {
             let pos = search_start + rel;
             search_start = pos + needle.len();
 
-            let win_start = pos.saturating_sub(220);
-            let win_end = (pos + 280).min(bytes.len());
+            let win_start = floor_char_boundary_str(base_js, pos.saturating_sub(220));
+            let win_end = ceil_char_boundary_str(base_js, (pos + 280).min(bytes.len()));
             let before = &base_js[win_start..pos];
             let after = &base_js[pos..win_end];
 
@@ -1100,4 +1124,25 @@ mod tests {
             h.join().expect("worker thread join");
         }
     }
+}
+
+
+fn floor_char_boundary_str(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_str(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }

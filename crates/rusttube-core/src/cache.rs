@@ -103,6 +103,9 @@ impl<K: Eq + Hash + Clone, V> ByteBoundedLru<K, V> {
     }
 
     pub fn insert_with_keys(&mut self, key: K, value: V, size_bytes: usize) -> Vec<(K, V)> {
+        if size_bytes > self.max_bytes {
+            return vec![(key, value)];
+        }
         let mut evicted = Vec::new();
         if let Some((old_val, old_sz)) = self.entries.remove(&key) {
             self.current_bytes = self.current_bytes.saturating_sub(old_sz);
@@ -111,7 +114,7 @@ impl<K: Eq + Hash + Clone, V> ByteBoundedLru<K, V> {
             }
             evicted.push((key.clone(), old_val));
         }
-        while self.current_bytes + size_bytes > self.max_bytes {
+        while self.current_bytes.saturating_add(size_bytes) > self.max_bytes {
             if let Some(oldest) = self.order.pop_front() {
                 if let Some((val, sz)) = self.entries.remove(&oldest) {
                     self.current_bytes = self.current_bytes.saturating_sub(sz);
@@ -121,7 +124,7 @@ impl<K: Eq + Hash + Clone, V> ByteBoundedLru<K, V> {
                 break;
             }
         }
-        self.current_bytes += size_bytes;
+        self.current_bytes = self.current_bytes.saturating_add(size_bytes);
         self.order.push_back(key.clone());
         self.entries.insert(key, (value, size_bytes));
         evicted

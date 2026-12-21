@@ -19,7 +19,7 @@ on:
           - major
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
@@ -50,6 +50,8 @@ jobs:
   build-webos-ipk:
     needs: test
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,8 +81,11 @@ jobs:
           python3 scripts/gen_icon_atlas.py
           npm install -g @webos-tools/cli@3.2.6
           mkdir -p "$HOME/webos-sdk"
-          curl -sSL "https://github.com/webosbrew/native-toolchain/releases/download/webos-d7ed7ee.6/arm-webos-linux-gnueabi_sdk-buildroot_linux-aarch64.tar.bz2" \
-            | tar -xjf - -C "$HOME/webos-sdk" --strip-components=1
+          SDK_TAR="$HOME/webos-sdk.tar.bz2"
+          curl -sSL -o "$SDK_TAR" "https://github.com/webosbrew/native-toolchain/releases/download/webos-d7ed7ee.6/arm-webos-linux-gnueabi_sdk-buildroot_linux-aarch64.tar.bz2"
+          echo "45a2d12ff557457d92cde4fddaa77a6f1090fca03adc43bb74397e5e0c379501  $SDK_TAR" | sha256sum -c -
+          tar -xjf "$SDK_TAR" -C "$HOME/webos-sdk" --strip-components=1
+          rm -f "$SDK_TAR"
           "$HOME/webos-sdk/relocate-sdk.sh"
       - name: Cross-compile and package LG webOS 3.5 IPK via ares-package
         env:

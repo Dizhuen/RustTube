@@ -199,6 +199,9 @@ pub fn select_best_variant(variants: &[HlsVariant], max_height: u32) -> Option<&
         .or_else(|| variants.first())
 }
 
+const MAX_HLS_SEGMENTS: usize = 4096;
+const MAX_PES_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn parse_media_playlist_full(base_url: &str, m3u8: &str) -> HlsMediaPlaylist {
     let mut target_duration = 2.0f64;
     let mut media_sequence = 0u64;
@@ -212,7 +215,11 @@ pub fn parse_media_playlist_full(base_url: &str, m3u8: &str) -> HlsMediaPlaylist
     for line in m3u8.lines() {
         let l = line.trim();
         if let Some(rest) = l.strip_prefix("#EXT-X-TARGETDURATION:") {
-            target_duration = rest.trim().parse().unwrap_or(2.0);
+            if let Ok(d) = rest.trim().parse::<f64>() {
+                if d.is_finite() && d > 0.0 {
+                    target_duration = d;
+                }
+            }
         } else if let Some(rest) = l.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
             media_sequence = rest.trim().parse().unwrap_or(0);
         } else if let Some(attrs) = l.strip_prefix("#EXT-X-MAP:") {
@@ -229,11 +236,17 @@ pub fn parse_media_playlist_full(base_url: &str, m3u8: &str) -> HlsMediaPlaylist
         } else if l == "#EXT-X-ENDLIST" {
             is_endlist = true;
         } else if let Some(rest) = l.strip_prefix("#EXTINF:") {
-            next_dur = rest.split(',').next().unwrap_or("2.0").trim().parse().unwrap_or(2.0);
+            if let Ok(d) = rest.split(',').next().unwrap_or("2.0").trim().parse::<f64>() {
+                next_dur = if d.is_finite() && d > 0.0 { d } else { 2.0 };
+            }
         } else if !l.is_empty() && !l.starts_with('#') {
+            if segments.len() >= MAX_HLS_SEGMENTS {
+                break;
+            }
+            let safe_dur = if next_dur.is_finite() && next_dur > 0.0 { next_dur } else { 2.0 };
             segments.push(HlsSegment {
                 sequence: media_sequence.saturating_add(seq_idx),
-                duration_secs: next_dur,
+                duration_secs: safe_dur,
                 discontinuity: next_disc,
                 url: resolve_url(base_url, l),
             });
@@ -338,7 +351,11 @@ pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
                     cur_video.extend_from_slice(&payload[hdr_len..]);
                 }
             } else if !cur_video.is_empty() {
-                cur_video.extend_from_slice(payload);
+                if cur_video.len().saturating_add(payload.len()) > MAX_PES_FRAME_BYTES {
+                    cur_video.clear();
+                } else {
+                    cur_video.extend_from_slice(payload);
+                }
             }
         } else if Some(pid) == audio_pid {
             if pusi {
@@ -357,7 +374,11 @@ pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
                     cur_audio.extend_from_slice(&payload[hdr_len..]);
                 }
             } else if !cur_audio.is_empty() {
-                cur_audio.extend_from_slice(payload);
+                if cur_audio.len().saturating_add(payload.len()) > MAX_PES_FRAME_BYTES {
+                    cur_audio.clear();
+                } else {
+                    cur_audio.extend_from_slice(payload);
+                }
             }
         }
     }
@@ -426,5 +447,24 @@ mod tests {
         assert_eq!(pl.segments[0].sequence, 100);
         assert_eq!(pl.segments[1].sequence, 101);
         assert!(pl.segments[1].discontinuity);
+    }
+}
+
+
+#[cfg(test)]
+mod p0_hls_tests {
+    use super::*;
+
+    #[test]
+    fn tz031_hls_segment_cap_and_nan_duration() {
+        let mut m3u8 = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:NaN\n");
+        for i in 0..4200 {
+            m3u8.push_str("#EXTINF:-5.0,\n");
+            m3u8.push_str(&format!("seg_{}.ts\n", i));
+        }
+        let pl = parse_media_playlist_full("https://example.com/live.m3u8", &m3u8);
+        assert_eq!(pl.segments.len(), 4096);
+        assert!(pl.target_duration.is_finite() && pl.target_duration > 0.0);
+        assert!(pl.segments[0].duration_secs.is_finite() && pl.segments[0].duration_secs > 0.0);
     }
 }
