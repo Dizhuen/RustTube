@@ -12,15 +12,47 @@ def find_font(name):
 REG_PATH = find_font("Roboto-Regular.ttf")
 BOLD_PATH = "assets/fonts/youtube_sans_bold.ttf" if os.path.exists("assets/fonts/youtube_sans_bold.ttf") else find_font("Roboto-Bold.ttf")
 
-CHARS = (
+def find_optional_font(name):
+    try:
+        return find_font(name)
+    except FileNotFoundError:
+        return None
+
+FB_REG_PATH = find_optional_font("DejaVuSans.ttf")
+FB_BOLD_PATH = find_optional_font("DejaVuSans-Bold.ttf") or FB_REG_PATH
+
+def load_cmap(path):
+    if not path:
+        return set()
+    try:
+        from fontTools.ttLib import TTFont
+        return set(TTFont(path).getBestCmap().keys())
+    except Exception:
+        return set()
+
+def pick_font(ch, primary_font, primary_cmap, fb_font, fb_cmap):
+    cp = ord(ch)
+    if cp in primary_cmap:
+        return primary_font
+    if fb_font is not None and cp in fb_cmap:
+        return fb_font
+    return primary_font
+
+CHARS = list(dict.fromkeys(
     [chr(c) for c in range(32, 127)]
+    + [chr(c) for c in range(0x00C0, 0x0100)]
+    + [
+        "İ", "ı", "Ş", "ş", "Ğ", "ğ",
+        "Ą", "Ć", "Ę", "Ł", "Ń", "Ś", "Ź", "Ż",
+        "Č", "Ř", "Š", "Ž",
+    ]
     + [chr(c) for c in range(0x0410, 0x0450)]
     + [
         "Ё", "ё", "І", "і", "Ї", "ї", "Є", "є", "Ґ", "ґ", "Ў", "ў",
         "•", "—", "–", "−", "…", "«", "»", "‹", "›", "“", "”", "„", "‘", "’",
-        "←", "→", "◄", "►", "№", "✓", "×", "·", "₽", "€", "°",
+        "←", "→", "◀", "▶", "▲", "▼", "◄", "►", "№", "✓", "×", "·", "₽", "€", "°",
     ]
-)
+))
 
 FONT_SIZE = 54
 ATLAS_W = 1024
@@ -29,10 +61,20 @@ PAD = 3
 def build_atlas():
     font_reg = ImageFont.truetype(REG_PATH, FONT_SIZE)
     font_bold = ImageFont.truetype(BOLD_PATH, FONT_SIZE)
+    cmap_reg = load_cmap(REG_PATH)
+    cmap_bold = load_cmap(BOLD_PATH)
+    fb_reg = ImageFont.truetype(FB_REG_PATH, FONT_SIZE) if FB_REG_PATH else None
+    fb_bold = ImageFont.truetype(FB_BOLD_PATH, FONT_SIZE) if FB_BOLD_PATH else None
+    fb_cmap_reg = load_cmap(FB_REG_PATH)
+    fb_cmap_bold = load_cmap(FB_BOLD_PATH)
     glyphs, items = [], []
     x, y, row_h = PAD, PAD, 0
-    for bold, font in [(0, font_reg), (1, font_bold)]:
+    for bold, primary_font, primary_cmap, fb_font, fb_cmap in [
+        (0, font_reg, cmap_reg, fb_reg, fb_cmap_reg),
+        (1, font_bold, cmap_bold, fb_bold, fb_cmap_bold),
+    ]:
         for ch in CHARS:
+            font = pick_font(ch, primary_font, primary_cmap, fb_font, fb_cmap)
             bbox = font.getbbox(ch)
             adv = font.getlength(ch)
             if bbox is None or bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:

@@ -30,7 +30,7 @@ jobs:
       - name: Generate Roboto font atlas & official YouTube SVG icon atlas
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-roboto python3-pil python3-cairo
+          sudo apt-get install -y --no-install-recommends fonts-roboto fonts-dejavu-core python3-pil python3-cairo python3-fonttools
           mkdir -p assets/icons artifacts_check
           python3 scripts/gen_font_atlas.py
           python3 scripts/gen_icon_atlas.py
@@ -75,7 +75,7 @@ jobs:
       - name: Install webosbrew toolchain, Roboto/SVG asset tools, and ares-package
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bzip2 fonts-roboto python3-pil python3-cairo
+          sudo apt-get install -y --no-install-recommends bzip2 fonts-roboto fonts-dejavu-core python3-pil python3-cairo python3-fonttools
           mkdir -p assets/icons artifacts_check
           python3 scripts/gen_font_atlas.py
           python3 scripts/gen_icon_atlas.py

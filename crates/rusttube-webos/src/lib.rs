@@ -642,7 +642,7 @@ precision mediump float;
     }
 
     pub fn has_fading_textures(&self) -> bool {
-        !self.thumb_uploaded_at.is_empty()
+        self.thumb_uploaded_at.values().any(|t| t.elapsed().as_secs_f32() < 0.25)
     }
 
     fn upload_image_inner(&mut self, key: &str, img: &RgbaImage, with_fade: bool) -> Vec<String> {
@@ -846,7 +846,7 @@ if sc[3] > 0 {
                 DrawCmd::Image { key, x, y, w, h, radius } => {
                     if is_offscreen(*x, *y, *w, *h) { continue; }
                     if let Some(tex) = self.thumb_textures.get(key).copied() {
-                        let gpu_r = if key.starts_with("acc:") || key == "__storyboard_preview" { *radius } else { 0.0 };
+                        let gpu_r = *radius;
                         let mut fade_done = false;
                         let alpha_f = match self.thumb_uploaded_at.get(key) {
                             Some(t) => {

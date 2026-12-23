@@ -136,16 +136,19 @@ pub(crate) fn apply_watched_progress(store: &UserStore, feed: &mut FeedPage) {
     }
 }
 
-pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, comments_len: usize) -> usize {
+pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, comments_len: usize, live_chat_len: usize) -> usize {
     match panel {
         PlayerPanel::Quality => QUALITIES.len(),
         PlayerPanel::Speed => SPEEDS.len(),
         PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(6)).unwrap_or(0) + 6,
         PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(10).max(1)).unwrap_or(1),
         PlayerPanel::Chapters => info.map(|i| i.chapters.len().max(1)).unwrap_or(1),
-        PlayerPanel::Comments => comments_len.min(12).max(1),
+        PlayerPanel::Comments => comments_len.max(1),
+        PlayerPanel::LiveChat => live_chat_len.saturating_sub(10).max(1),
         PlayerPanel::SponsorBlock => 3 + SB_CATS.len(),
-        PlayerPanel::Description => 60,
+        PlayerPanel::Description => info
+            .map(|i| rusttube_ui::panels::description_scroll_rows(&i.description))
+            .unwrap_or(1),
         PlayerPanel::Settings => 11,
         PlayerPanel::SleepTimer => rusttube_core::models::SleepTimerPreset::ALL.len(),
         PlayerPanel::AudioQuality => 3,
@@ -377,6 +380,8 @@ pub(crate) fn start_video_watch(
         description: String::new(),
         length_secs: item.duration_secs.unwrap_or(0) as f64,
         view_count: None,
+        like_count_text: None,
+        publish_date: None,
         is_live: item.is_live,
         live_info: None,
         video_streams: vec![],

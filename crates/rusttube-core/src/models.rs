@@ -211,6 +211,8 @@ pub struct PlaybackInfo {
     pub description: String,
     pub length_secs: f64,
     pub view_count: Option<u64>,
+    pub like_count_text: Option<String>,
+    pub publish_date: Option<String>,
     pub is_live: bool,
     pub live_info: Option<LiveBroadcastInfo>,
     pub video_streams: Vec<VideoStream>,

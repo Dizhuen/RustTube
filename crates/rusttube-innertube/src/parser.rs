@@ -433,6 +433,15 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         .and_then(|d| d.get("lengthSeconds"))
         .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok())))
         .unwrap_or(0.0);
+    let mf = root.path(&["microformat", "playerMicroformatRenderer"]);
+    let view_count = details
+        .and_then(|d| d.get("viewCount"))
+        .or_else(|| mf.and_then(|m| m.get("viewCount")))
+        .and_then(|v| v.as_str().and_then(parse_u64_digits).or_else(|| v.as_f64().map(|f| f as u64)));
+    let publish_date = mf
+        .and_then(|m| m.get("publishDate").or_else(|| m.get("uploadDate")))
+        .and_then(JsonValue::as_str)
+        .map(|s| s.chars().take(10).collect::<String>());
     let playback_url = root.get("playbackTracking").and_then(|p| p.get("videostatsPlaybackUrl")).and_then(|u| u.get("baseUrl")).and_then(JsonValue::as_str).map(String::from);
     let watchtime_url = root.get("playbackTracking").and_then(|p| p.get("videostatsWatchtimeUrl")).and_then(|u| u.get("baseUrl")).and_then(JsonValue::as_str).map(String::from);
     Ok(PlaybackInfo {
@@ -442,7 +451,10 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         channel_id: details.and_then(|d| d.get("channelId")).and_then(JsonValue::as_str).map(str::to_string),
         description: details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("").into(),
         length_secs,
-        view_count: None, is_live,
+        view_count,
+        like_count_text: None,
+        publish_date,
+        is_live,
         live_info: hls.map(|h| LiveBroadcastInfo { is_live_now: is_live, concurrent_viewers: None, hls_manifest_url: Some(h), dash_manifest_url: None, live_chat_continuation: None, is_low_latency: false }),
         video_streams, audio_streams, captions,
         chapters: { let mut ch = Vec::new(); collect_chapters(root, &mut ch); if ch.is_empty() { ch = parse_chapters_from_description(details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("")); } ch },
@@ -470,6 +482,82 @@ pub struct NextDetails {
     pub chapters: Vec<Chapter>,
     pub comments_token: Option<String>,
     pub live_chat_token: Option<String>,
+    pub view_count: Option<u64>,
+    pub like_count_text: Option<String>,
+    pub publish_date: Option<String>,
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse::<u64>().ok() }
+}
+
+pub(crate) fn collect_primary_info(
+    node: &JsonValue,
+) -> (Option<u64>, Option<String>, Option<String>) {
+    let mut out = (None, None, None);
+    collect_primary_info_depth(node, &mut out, 0);
+    out
+}
+
+fn collect_primary_info_depth(
+    node: &JsonValue,
+    out: &mut (Option<u64>, Option<String>, Option<String>),
+    depth: usize,
+) {
+    if depth >= MAX_WALK_DEPTH { return; }
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(p) = map.get("videoPrimaryInfoRenderer") {
+                if out.0.is_none() {
+                    out.0 = p.path(&["viewCount", "videoViewCountRenderer", "viewCount"])
+                        .and_then(JsonValue::yt_text)
+                        .and_then(|s| parse_u64_digits(&s));
+                }
+                if out.2.is_none() {
+                    out.2 = p.get("dateText").and_then(JsonValue::yt_text);
+                }
+                if out.1.is_none() {
+                    if let Some(btns) = p.path(&["videoActions", "menuRenderer", "topLevelButtons"]).and_then(JsonValue::as_array) {
+                        for b in btns {
+                            let modern = b.path(&[
+                                "segmentedLikeDislikeButtonViewModel",
+                                "likeButtonViewModel",
+                                "likeButtonViewModel",
+                                "toggleButtonViewModel",
+                                "toggleButtonViewModel",
+                                "defaultButtonViewModel",
+                                "buttonViewModel",
+                                "title",
+                            ]).and_then(JsonValue::as_str).map(String::from);
+                            let legacy = b.path(&[
+                                "segmentedLikeDislikeButtonRenderer",
+                                "likeButton",
+                                "toggleButtonRenderer",
+                                "defaultText",
+                            ]).and_then(JsonValue::yt_text);
+                            if let Some(t) = modern.or(legacy).filter(|s| !s.is_empty()) {
+                                out.1 = Some(t);
+                                break;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            for v in map.values() {
+                collect_primary_info_depth(v, out, depth + 1);
+                if out.0.is_some() && out.1.is_some() && out.2.is_some() { return; }
+            }
+        }
+        JsonValue::Array(arr) => {
+            for i in arr {
+                collect_primary_info_depth(i, out, depth + 1);
+                if out.0.is_some() && out.1.is_some() && out.2.is_some() { return; }
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn parse_chapters_from_description(desc: &str) -> Vec<Chapter> {

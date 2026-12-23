@@ -1,6 +1,6 @@
 //! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings, and account info.
 
-use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, parse_feed_page};
+use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, collect_primary_info, parse_feed_page};
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -230,6 +230,9 @@ impl InnerTubeClient {
                 info.chapters = next.chapters;
             }
             info.comments_continuation = next.comments_token;
+            if info.view_count.is_none() { info.view_count = next.view_count; }
+            if info.like_count_text.is_none() { info.like_count_text = next.like_count_text; }
+            if info.publish_date.is_none() { info.publish_date = next.publish_date; }
             if let (Some(tok), Some(li)) = (next.live_chat_token, info.live_info.as_mut()) {
                 li.live_chat_continuation = Some(tok);
             }
@@ -709,7 +712,8 @@ impl InnerTubeClient {
         collect_chapters(&root, &mut chapters);
         let comments_token = find_continuation_for(&root, "comment");
         let live_chat_token = find_live_chat_token(&root);
-        Ok(NextDetails { related, chapters, comments_token, live_chat_token })
+        let (view_count, like_count_text, publish_date) = collect_primary_info(&root);
+        Ok(NextDetails { related, chapters, comments_token, live_chat_token, view_count, like_count_text, publish_date })
     }
 
     pub fn fetch_search_suggestions(&self, query: &str) -> Vec<String> {

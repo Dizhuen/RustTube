@@ -305,6 +305,7 @@ pub mod navigation {
         AccountPickerAvatar { index: usize },
         AccountPickerGear { index: usize },
         AccountPickerGuest,
+        ShortsRail { index: usize },
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -805,7 +806,8 @@ pub mod navigation {
                 },
                 FocusZone::AccountPickerAvatar { .. }
                 | FocusZone::AccountPickerGear { .. }
-                | FocusZone::AccountPickerGuest => {}
+                | FocusZone::AccountPickerGuest
+                | FocusZone::ShortsRail { .. } => {}
             }
         }
     }
@@ -1157,7 +1159,18 @@ pub mod screens {
             ActiveScreen::Watch => draw_watch(dl, nav, cfg, watch, extra),
             ActiveScreen::ShortsPlayer => {
                 if let Some(item) = extra.shorts_items.get(extra.shorts_idx) {
-                    crate::panels::draw_shorts_overlay(dl, item, extra.shorts_idx, extra.shorts_items.len(), extra.shorts_liked);
+                    let focused_rail = match nav.focus {
+                        FocusZone::ShortsRail { index } => Some(index),
+                        _ => None,
+                    };
+                    crate::panels::draw_shorts_overlay(
+                        dl,
+                        item,
+                        extra.shorts_idx,
+                        extra.shorts_items.len(),
+                        extra.shorts_liked,
+                        focused_rail,
+                    );
                 }
             }
             ActiveScreen::Channel => {
@@ -1995,10 +2008,19 @@ pub mod screens {
             dl.rounded_rect(gx, bar_top, gw, bar_h, bar_h * 0.5, mul_a([0xFF, 0xFF, 0xFF, 0x55], osd_t), None);
         }
         // 4. SponsorBlock colored segment overlays directly on the progress bar
-        for seg in w.sponsor_segments {
-            let sx = bar_x + ((seg.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
-            let sw = (((seg.end_secs - seg.start_secs) / dur).clamp(0.0, 1.0) as f32 * bar_w).max(4.0);
-            dl.rounded_rect(sx, bar_top, sw, bar_h, 0.0, mul_a(seg.marker_rgba(), osd_t), None);
+        if dur > 1.5 {
+            for seg in w.sponsor_segments {
+                let s_frac = (seg.start_secs / dur).clamp(0.0, 1.0) as f32;
+                let e_frac = (seg.end_secs / dur).clamp(0.0, 1.0) as f32;
+                if e_frac <= s_frac {
+                    continue;
+                }
+                let sx = bar_x + s_frac * bar_w;
+                let sw = ((e_frac - s_frac) * bar_w).max(4.0).min(bar_x + bar_w - sx);
+                if sw > 0.0 {
+                    dl.rounded_rect(sx, bar_top, sw, bar_h, 0.0, mul_a(seg.marker_rgba(), osd_t), None);
+                }
+            }
         }
         // 5. Active chapter highlight when seekbar focused or scrubbing
         if !w.info.chapters.is_empty() && (matches!(nav.focus, FocusZone::PlayerSeekbar) || is_scrubbing) {
@@ -2061,6 +2083,7 @@ pub mod screens {
 
         let pd = extra.panel_data.as_ref();
         let is_liked = pd.map(|p| p.is_liked).unwrap_or(false);
+        let is_disliked = pd.map(|p| p.is_disliked).unwrap_or(false);
         let is_wl = pd.map(|p| p.is_watch_later).unwrap_or(false);
         let is_subbed = extra.is_channel_subscribed;
         let ctrl_alpha = (osd_t * (1.0 - up_t * 0.92)).clamp(0.0, 1.0);
@@ -2122,12 +2145,14 @@ pub mod screens {
 
             let chat_lbl = if w.info.is_live { "Чат эфира" } else { "Комментарии" };
             let dislike_lbl = match extra.ryd_dislikes_text {
+                Some(c) if !c.is_empty() && is_disliked => format!("Не нравится ✓ ({})", c),
                 Some(c) if !c.is_empty() => format!("Не нравится ({})", c),
+                _ if is_disliked => "Не нравится ✓".to_string(),
                 _ => "Не нравится".to_string(),
             };
             let right_btns: [(usize, IconKind, &str, Option<Rgba>); 6] = [
                 (5, IconKind::ThumbUp, if is_liked { "Нравится ✓" } else { "Нравится" }, if is_liked { Some(YT_RED) } else { None }),
-                (6, IconKind::ThumbDown, &dislike_lbl, None),
+                (6, IconKind::ThumbDown, &dislike_lbl, if is_disliked { Some(YT_RED) } else { None }),
                 (7, IconKind::Subscriptions, chat_lbl, None),
                 (8, IconKind::Subtitles, "Субтитры", if w.subtitles_enabled { Some(YT_RED) } else { None }),
                 (9, IconKind::Playlist, if is_wl { "В списке ✓" } else { "Сохранить" }, if is_wl { Some(YT_RED) } else { None }),
@@ -2219,7 +2244,11 @@ pub mod screens {
         }
         dl.text(left + 686.0, 124.0, 18.0, TEXT_MUTED, false, "◄ ► переключение вкладок");
 
-        let qual_desc = format!("Макс. разрешение: {}p (Hardware Starfish H.264/VP9)", cfg.max_video_height);
+        let qual_desc = if cfg.max_video_height == 0 {
+            "Макс. разрешение: Авто (Hardware Starfish H.264/VP9)".to_string()
+        } else {
+            format!("Макс. разрешение: {}p (Hardware Starfish H.264/VP9)", cfg.max_video_height)
+        };
         let sub_desc = format!(
             "{} • {}% • {} / фон {} ({}%)",
             if cfg.subtitles.enabled_by_default { "Включены" } else { "Выключены" },
@@ -2231,7 +2260,7 @@ pub mod screens {
         let lang_desc = format!("{} ({})", if is_ru { "Русский" } else { "English" }, cfg.region_code);
         let about_desc = format!(
             "RustTube v{} • {} • Кэш {} МБ",
-            option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.9.0"),
+            option_env!("RUSTTUBE_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
             if extra.backend_name.is_empty() { "Starfish Media APIs (Hardware)" } else { extra.backend_name },
             cfg.texture_cache_mb
         );
@@ -2279,7 +2308,7 @@ pub mod screens {
                 (IconKind::Search, "Язык и регион", &lang_desc, if is_ru { "RU" } else { "EN" }),
                 (IconKind::Next, "Автовоспроизведение", autoplay_desc, if cfg.autoplay_next { "Вкл" } else { "Выкл" }),
                 (IconKind::Library, "История и кэш", "Нажмите OK для очистки локальной истории просмотра на этом ТВ", "Очистить"),
-                (IconKind::YoutubeBadge, "О приложении / Выход", &about_desc, option_env!("RUSTTUBE_APP_VERSION").unwrap_or("0.9.0")),
+                (IconKind::YoutubeBadge, "О приложении / Выход", &about_desc, option_env!("RUSTTUBE_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
                 (IconKind::Settings, "Продление DevMode", if cfg.devmode_renew_url.is_empty() { "Автоматическое продление сессии LG Developer Mode (нажмите OK для QR)" } else { "Активно — автопродление сессии LG DevMode настроено" }, if cfg.devmode_renew_url.is_empty() { "Настроить" } else { "Активно" }),
                 (IconKind::Play, "Связь по ТВ-коду", if cfg.lounge_screen_id.is_empty() { "Нажмите OK для привязки телефона (YouTube Cast)" } else { "Готово (нажмите OK, чтобы показать ТВ-код)" }, if cfg.lounge_screen_id.is_empty() { "ТВ-код" } else { "Готово" }),
                 (IconKind::Search, "Веб-пульт и логи", if cfg.web_remote_enabled { "Веб-пульт на порту 8765 + просмотр и скачивание логов (/logs)" } else { "Выключен (нажмите OK для запуска веб-пульта)" }, if cfg.web_remote_enabled { "Порт 8765" } else { "Выкл" }),

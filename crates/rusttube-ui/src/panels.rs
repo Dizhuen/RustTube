@@ -66,6 +66,7 @@ pub struct PanelData<'a> {
     pub backend_name: &'a str,
     pub buffered_secs: f64, pub position_secs: f64,
     pub is_liked: bool,
+    pub is_disliked: bool,
     pub is_watch_later: bool,
     pub is_subscribed: bool,
     pub subtitles_enabled: bool,
@@ -168,7 +169,13 @@ pub fn draw_player_panel(
     dl.rounded_rect(px, 0.0, pw, LOGICAL_HEIGHT, 0.0, [0x16, 0x16, 0x16, 0xF7], None);
     dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, mul_a_col(DIVIDER, t), None);
     let header_title = if pd.panel == PlayerPanel::Chapters && !info.chapters.is_empty() { format!("Эпизоды ({})", info.chapters.len()) } else { pd.panel.title_ru().to_string() }; dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, header_title);
-    dl.text(px + 36.0, 92.0, 18.0, TEXT_SECONDARY, false, "Вверх/Вниз выбор • OK применить • Назад закрыть");
+    let hint = match pd.panel {
+        PlayerPanel::Description | PlayerPanel::Comments | PlayerPanel::LiveChat => {
+            "Вверх/Вниз прокрутка • Назад закрыть"
+        }
+        _ => "Вверх/Вниз выбор • OK применить • Назад закрыть",
+    };
+    dl.text(px + 36.0, 92.0, 18.0, TEXT_SECONDARY, false, hint);
 
     let start_y = 148.0;
     let row_h = 68.0;
@@ -243,10 +250,13 @@ pub fn draw_player_panel(
                 let scroll = pd.selected_idx.min(pd.comments.len().saturating_sub(1));
                 for (row, c) in pd.comments.iter().skip(scroll).take(6).enumerate() {
                     let y = start_y + row as f32 * 142.0;
-                    dl.rounded_rect(px + 28.0, y, pw - 56.0, 128.0, 12.0, BG_SURFACE, None);
+                    let focused = scroll + row == pd.selected_idx;
+                    let bg = if focused { BG_SURFACE_ELEVATED } else { BG_SURFACE };
+                    let stroke = if focused { Some((2.0, FOCUS_RING)) } else { None };
+                    dl.rounded_rect(px + 28.0, y, pw - 56.0, 128.0, 12.0, bg, stroke);
                     let meta = format!("{} • {} • {}", truncate_str(&c.author, 24), c.published_text, c.likes_text);
                     dl.text(px + 44.0, y + 16.0, 18.0, TEXT_SECONDARY, true, meta);
-                    let lines = wrap_lines(&c.text, 44, 3);
+                    let lines = wrap_lines_ellipsis(&c.text, 44, 3);
                     for (li, line) in lines.iter().enumerate() {
                         dl.text(px + 44.0, y + 44.0 + li as f32 * 24.0, 19.0, TEXT_PRIMARY, false, line);
                     }
@@ -257,8 +267,10 @@ pub fn draw_player_panel(
             if pd.live_chat.is_empty() {
                 dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Ожидание сообщений чата трансляции...");
             } else {
-                let start = pd.live_chat.len().saturating_sub(11);
-                for (row, m) in pd.live_chat[start..].iter().enumerate() {
+                let visible = 11usize;
+                let max_scroll = pd.live_chat.len().saturating_sub(visible);
+                let start = pd.selected_idx.min(max_scroll);
+                for (row, m) in pd.live_chat.iter().skip(start).take(visible).enumerate() {
                     let y = start_y + row as f32 * 78.0;
                     dl.text(px + 36.0, y, 18.0, [0x70, 0xC1, 0xFF, 0xFF], true, format!("{}  {}", m.author, m.timestamp_text));
                     dl.text(px + 36.0, y + 24.0, 19.0, TEXT_PRIMARY, false, truncate_str(&m.message, 46));
@@ -285,12 +297,16 @@ pub fn draw_player_panel(
             dl.circle(card_x + 26.0, cy + 25.0, 16.0, YT_RED);
             let ch_init = info.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
             dl.text(card_x + 19.0, cy + 14.0, 18.0, TEXT_PRIMARY, true, ch_init);
+            if let Some(ref cid) = info.channel_id {
+                dl.image(format!("av:{}", cid), card_x + 10.0, cy + 9.0, 32.0, 32.0, 16.0);
+            }
             dl.text(card_x + 54.0, cy + 14.0, 20.0, TEXT_PRIMARY, true, truncate_str(&info.channel_name, 34));
             cy += 64.0;
 
             // 3-column YouTube TV metric strip
             let col_gap = 10.0;
             let col_w = (card_w - col_gap * 2.0) / 3.0;
+            let likes_val = info.like_count_text.as_deref().unwrap_or("—");
             let views_val = info
                 .view_count
                 .map(|v| {
@@ -303,20 +319,11 @@ pub fn draw_player_panel(
                     }
                 })
                 .unwrap_or_else(|| "—".into());
-            let dur_val = if info.is_live {
-                "ЭФИР".into()
-            } else {
-                fmt_time(info.length_secs)
-            };
-            let third_lbl = if pd.ryd_dislikes_text.is_some() { "Дизлайки" } else { "Эпизоды" };
-            let third_val = pd
-                .ryd_dislikes_text
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("{}", info.chapters.len()));
+            let date_val = info.publish_date.as_deref().unwrap_or("—");
             let metrics = [
+                (likes_val, "Лайки"),
                 (views_val.as_str(), "Просмотры"),
-                (dur_val.as_str(), "Длительность"),
-                (third_val.as_str(), third_lbl),
+                (date_val, "Дата публикации"),
             ];
             for (mi, &(val, lbl)) in metrics.iter().enumerate() {
                 let mx = card_x + mi as f32 * (col_w + col_gap);
@@ -959,15 +966,44 @@ pub fn draw_playlist_screen(dl: &mut DrawList, pl: &Playlist, selected_idx: usiz
     }
 }
 
-pub fn draw_shorts_overlay(dl: &mut DrawList, item: &VideoItem, idx: usize, total: usize, is_liked: bool) {
+pub fn draw_shorts_overlay(
+    dl: &mut DrawList,
+    item: &VideoItem,
+    idx: usize,
+    total: usize,
+    is_liked: bool,
+    focused_rail: Option<usize>,
+) {
     dl.gradient_rect(0.0, 780.0, LOGICAL_WIDTH, 300.0, 0.0, [0, 0, 0, 0], [0, 0, 0, 225]);
     dl.rounded_rect(96.0, 846.0, 118.0, 34.0, 8.0, YT_RED, None);
     dl.text(114.0, 853.0, 19.0, TEXT_PRIMARY, true, "SHORTS");
-    dl.text(230.0, 853.0, 20.0, TEXT_SECONDARY, false, format!("{} / {}  •  Вверх/Вниз переключить", idx + 1, total.max(1)));
+    let hint = if focused_rail.is_some() {
+        "Влево — назад к видео  •  OK — выбрать"
+    } else {
+        "Вверх/Вниз — переключить  •  Вправо — меню"
+    };
+    dl.text(230.0, 853.0, 20.0, TEXT_SECONDARY, false, format!("{} / {}  •  {}", idx + 1, total.max(1), hint));
     dl.text(96.0, 898.0, 30.0, TEXT_PRIMARY, true, truncate_str(&item.title, 62));
     dl.text(96.0, 946.0, 22.0, TEXT_SECONDARY, false, &item.channel_name);
     let ax = 1796.0;
-  let neutral_bg = [0x21, 0x21, 0x21, 200]; let actions = [(IconKind::ThumbUp, is_liked), (IconKind::ThumbDown, false), (IconKind::Subtitles, false), (IconKind::User, false)]; for (i, (icon, focused)) in actions.iter().enumerate() { let ay = 492.0 + (i as f32) * 96.0; let bg = if *focused { BG_CHIP_ACTIVE } else { neutral_bg }; let fg = if *focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; dl.circle(ax, ay, 36.0, bg); dl.icon(*icon, ax, ay, 30.0, fg); }
+    let neutral_bg = [0x21, 0x21, 0x21, 200];
+    let actions = [
+        (IconKind::ThumbUp, is_liked),
+        (IconKind::ThumbDown, false),
+        (IconKind::Subtitles, false),
+        (IconKind::User, false),
+    ];
+    for (i, (icon, active)) in actions.iter().enumerate() {
+        let ay = 492.0 + (i as f32) * 96.0;
+        let focused = focused_rail == Some(i);
+        if focused {
+            dl.rounded_rect(ax - 42.0, ay - 42.0, 84.0, 84.0, 42.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
+        }
+        let bg = if focused { FOCUS_RING } else if *active { BG_CHIP_ACTIVE } else { neutral_bg };
+        let fg = if focused || *active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+        dl.circle(ax, ay, 36.0, bg);
+        dl.icon(*icon, ax, ay, 30.0, fg);
+    }
 }
 
 fn fmt_time(secs: f64) -> String {
@@ -977,6 +1013,31 @@ fn fmt_time(secs: f64) -> String {
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars { s.to_string() } else { format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>()) }
+}
+
+pub fn description_scroll_rows(desc: &str) -> usize {
+    let text = if desc.trim().is_empty() {
+        "Автор не добавил описание к этому видео."
+    } else {
+        desc
+    };
+    let line_count = wrap_lines(text, 42, 80).len();
+    line_count.saturating_sub(11).saturating_add(1)
+}
+
+fn wrap_lines_ellipsis(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut out = wrap_lines(text, max_chars, max_lines);
+    let total_words = text.split_whitespace().count();
+    let shown_words: usize = out.iter().map(|l| l.split_whitespace().count()).sum();
+    if out.len() == max_lines && shown_words < total_words {
+        if let Some(last) = out.last_mut() {
+            if !last.ends_with("...") && !last.ends_with('…') {
+                let kept: String = last.chars().take(max_chars.saturating_sub(3)).collect();
+                *last = format!("{}...", kept.trim_end());
+            }
+        }
+    }
+    out
 }
 
 fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
