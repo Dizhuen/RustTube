@@ -120,6 +120,22 @@ impl SubtitleTrackData {
         }
         out
     }
+
+    pub fn ms_until_next_change(&self, position_ms: u64) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        for c in &self.cues {
+            if c.start_ms > position_ms {
+                let d = c.start_ms - position_ms;
+                best = Some(best.map_or(d, |b| b.min(d)));
+                break;
+            }
+            if position_ms <= c.end_ms {
+                let d = c.end_ms.saturating_add(1).saturating_sub(position_ms);
+                best = Some(best.map_or(d, |b| b.min(d)));
+            }
+        }
+        best
+    }
 }
 
 pub fn timedtext_json3_url(track: &CaptionTrack, translate_to: Option<&str>) -> String {
@@ -176,5 +192,15 @@ mod tests {
         assert_eq!(parsed.active_lines(3200), vec!["Новая фраза"]);
         let vtt = "WEBVTT\n\n00:00:05.000 --> 00:00:08.500\n<c>Тест субтитров</c>\n";
         assert_eq!(SubtitleTrackData::parse_vtt("ru", vtt).active_lines(6000), vec!["Тест субтитров"]);
+    }
+
+    #[test]
+    fn test_ms_until_next_change() {
+        let json3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2000,"segs":[{"utf8":"Первая"}]},{"tStartMs":4000,"dDurationMs":1500,"segs":[{"utf8":"Вторая"}]}]}"#;
+        let parsed = SubtitleTrackData::parse_json3("ru", json3).unwrap();
+        assert_eq!(parsed.ms_until_next_change(500), Some(500));
+        assert_eq!(parsed.ms_until_next_change(1000), Some(2001));
+        assert_eq!(parsed.ms_until_next_change(3500), Some(500));
+        assert_eq!(parsed.ms_until_next_change(5501), None);
     }
 }

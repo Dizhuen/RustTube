@@ -3310,10 +3310,19 @@ fn main() {
             }
         }
 
+        const SUBTITLE_LEAD_MS: u64 = 80;
+        let sub_pos_ms = {
+            let raw_ms = (pos_secs.max(0.0) * 1000.0) as u64;
+            if pstate == PlaybackState::Playing {
+                raw_ms.saturating_add(SUBTITLE_LEAD_MS)
+            } else {
+                raw_ms
+            }
+        };
         let active_sub_lines: Vec<&str> = if subtitles_enabled {
             subtitles_data
                 .as_ref()
-                .map(|d| d.active_lines((pos_secs * 1000.0) as u64))
+                .map(|d| d.active_lines(sub_pos_ms))
                 .unwrap_or_default()
         } else {
             Vec::new()
@@ -3400,7 +3409,11 @@ fn main() {
             let wait_ms = if has_active_work {
                 16
             } else if is_playing && subtitles_enabled {
-                25
+                subtitles_data
+                    .as_ref()
+                    .and_then(|d| d.ms_until_next_change(sub_pos_ms))
+                    .map(|d| d.clamp(4, 25))
+                    .unwrap_or(25)
             } else if on_video_screen {
                 100
             } else {

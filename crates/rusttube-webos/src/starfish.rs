@@ -1373,6 +1373,7 @@ fn run_mp4_loop(
 
     let mut cur_seek_gen = 0u64;
     let mut clock_secs = start_secs;
+    let mut last_hw_sync: Option<Instant> = None;
     let mut last_tick = Instant::now();
     let mut last_play_try = Instant::now() - Duration::from_secs(1);
     let mut applied_speed_x100 = 0u32;
@@ -1406,6 +1407,7 @@ fn run_mp4_loop(
             }
             if let Some(ref mut s) = session { let _ = s.seek_ms(seek_ms); }
             clock_secs = target_s;
+            last_hw_sync = None;
             shared.position_ms.store(seek_ms as u64, Ordering::Relaxed);
         }
 
@@ -1500,7 +1502,19 @@ fn run_mp4_loop(
                 let hw_secs = frame_ns as f64 / 1e9;
                 if hw_secs > clock_secs {
                     clock_secs = hw_secs;
+                    last_hw_sync = Some(Instant::now());
                     shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
+                } else if paused {
+                    last_hw_sync = Some(Instant::now());
+                } else if let Some(synced_at) = last_hw_sync {
+                    // Interpolate smoothly between Starfish frame callbacks (capped to avoid runaway during stalls).
+                    let rate = (speed_x100.max(25) as f64) / 100.0;
+                    let interp_secs = clock_secs + synced_at.elapsed().as_secs_f64().min(0.25) * rate;
+                    let prev_ms = shared.position_ms.load(Ordering::Relaxed);
+                    let next_ms = (interp_secs * 1000.0) as u64;
+                    if next_ms > prev_ms {
+                        shared.position_ms.store(next_ms, Ordering::Relaxed);
+                    }
                 }
                 shared.set_state(if paused { PlaybackState::Paused } else { PlaybackState::Playing });
             }
@@ -1691,6 +1705,10 @@ fn run_hls_loop(
                                     if let Some(ref mut s) = session {
                                         s.poll_display();
                                         let _ = s.feed_packet(&p.data, pts, p.is_video);
+                                        let frame_ns = s.status.frame_ns.load(Ordering::Acquire);
+                                        if frame_ns >= 0 {
+                                            shared.position_ms.store((frame_ns as f64 / 1e6) as u64, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                                 clock_secs += seg.duration_secs.max(1.0);

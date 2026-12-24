@@ -931,7 +931,7 @@ pub mod animation {
             if hash != self.last_sub_hash {
                 self.last_sub_hash = hash;
                 if hash != 0 {
-                    self.sub_slide_y = 14.0;
+                    self.sub_slide_y = 8.0;
                 }
             }
         }
@@ -996,7 +996,7 @@ pub mod animation {
             let target_sb = if self.has_sb_prompt { 1.0 } else { 0.0 };
             self.sb_prompt_alpha = exp_damp(self.sb_prompt_alpha, target_sb, 16.0, dt);
             if (self.sb_prompt_alpha - target_sb).abs() < 0.02 { self.sb_prompt_alpha = target_sb; }
-            self.sub_slide_y = exp_damp(self.sub_slide_y, 0.0, 22.0, dt);
+            self.sub_slide_y = exp_damp(self.sub_slide_y, 0.0, 34.0, dt);
             if self.sub_slide_y.abs() < 0.5 { self.sub_slide_y = 0.0; }
             let target_osd = if watch_show_osd { 1.0 } else { 0.0 };
             if !(cfg.anim_ui && cfg.anim_player_osd) {
