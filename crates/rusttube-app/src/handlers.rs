@@ -525,7 +525,7 @@ pub(crate) fn handle_keyboard_select(
     innertube: &Arc<InnerTubeClient>,
     tx: &mpsc::Sender<AsyncMsg>,
 ) {
-    if row == 4 {
+    if row == rusttube_ui::navigation::SEARCH_KB_ACTION_ROW {
         match col {
             0 => query.push(' '),
             1 => query.clear(),
@@ -542,29 +542,7 @@ pub(crate) fn handle_keyboard_select(
         }
         return;
     }
-    let rows_en: [&[&str]; 4] = [
-        &["A", "B", "C", "D", "E", "F", "G", "BS"],
-        &["H", "I", "J", "K", "L", "M", "N", "123"],
-        &["O", "P", "Q", "R", "S", "T", "U", "RU"],
-        &["V", "W", "X", "Y", "Z", "-", "'", "OK"],
-    ];
-    let rows_ru: [&[&str]; 4] = [
-        &["А", "Б", "В", "Г", "Д", "Е", "Ё", "BS"],
-        &["Ж", "З", "И", "Й", "К", "Л", "М", "123"],
-        &["Н", "О", "П", "Р", "С", "Т", "У", "EN"],
-        &["Ф", "Х", "Ц", "Ч", "Ш", "Щ", "Ь", "OK"],
-    ];
-    let rows_num: [&[&str]; 4] = [
-        &["1", "2", "3", "4", "5", "6", "7", "BS"],
-        &["8", "9", "0", "Ъ", "Ы", "Э", "Ю", "Я"],
-        &["-", "_", ".", ",", "?", "!", ":", "RU"],
-        &["#", "@", "&", "+", "/", "(", ")", "OK"],
-    ];
-    let rows = match nav.search_layout {
-        1 => rows_en,
-        2 => rows_num,
-        _ => if nav.search_cyrillic { rows_ru } else { rows_en },
-    };
+    let rows = rusttube_ui::navigation::search_key_rows(nav.search_layout, nav.search_cyrillic);
     let key = match rows.get(row).and_then(|r| r.get(col)) {
         Some(&k) => k,
         None => return,

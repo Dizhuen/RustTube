@@ -422,7 +422,7 @@ where
             }
             send_redirect_home(stream, session_pin);
         } else {
-            send_http_response(stream, "400 Bad Request", remote_video_error_html());
+            send_http_response(stream, "400 Bad Request", &remote_video_error_html(session_pin));
         }
     } else if method == "POST" && path == "/remote/cmd" {
         let act = parse_form_field(&body, "action");
@@ -440,9 +440,9 @@ where
         let raw_url = parse_form_field(&body, "url");
         if let Some(clean_url) = normalize_devmode_url(&raw_url) {
             on_cmd(RemoteCommand::DevModeUrl(clean_url));
-            send_http_response(stream, "200 OK", pairing_success_html());
+            send_http_response(stream, "200 OK", &pairing_success_html(session_pin));
         } else {
-            send_http_response(stream, "400 Bad Request", pairing_error_html());
+            send_http_response(stream, "400 Bad Request", &pairing_error_html(session_pin));
         }
     } else {
         send_http_response(stream, "404 Not Found", "<h1>404</h1>");
@@ -585,7 +585,8 @@ button.sec{background:#2d2d2d;color:#f1f1f1}
     tmpl.replace("__TOKEN__", &tok)
 }
 
-fn remote_video_error_html() -> &'static str {
+fn remote_video_error_html(token: &str) -> String {
+    let tok = html_escape(token);
     r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -604,13 +605,14 @@ a{color:#3ea6ff}
 <div class="card">
 <h1>Видео не распознано</h1>
 <p>Укажите корректную ссылку YouTube (<code>youtube.com/watch?v=...</code>, <code>youtu.be/...</code>) или 11-символьный ID видео.</p>
-<p><a href="/">Вернуться к пульту</a></p>
+<p><a href="/?token=__TOKEN__">Вернуться к пульту</a></p>
 </div>
 </body>
-</html>"#
+</html>"#.replace("__TOKEN__", &tok)
 }
 
-fn pairing_success_html() -> &'static str {
+fn pairing_success_html(token: &str) -> String {
+    let tok = html_escape(token);
     r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -629,13 +631,14 @@ a{color:#3ea6ff}
 <div class="card">
 <h1>Ссылка сохранена!</h1>
 <p>RustTube на ТВ уже продлевает сессию LG DevMode.</p>
-<p><a href="/">Вернуться к веб-пульту</a></p>
+<p><a href="/?token=__TOKEN__">Вернуться к веб-пульту</a></p>
 </div>
 </body>
-</html>"#
+</html>"#.replace("__TOKEN__", &tok)
 }
 
-fn pairing_error_html() -> &'static str {
+fn pairing_error_html(token: &str) -> String {
+    let tok = html_escape(token);
     r#"<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -654,10 +657,10 @@ a{color:#3ea6ff}
 <div class="card">
 <h1>Некорректная ссылка</h1>
 <p>Ожидается ссылка <code>ResetDevModeSession.dev?sessionToken=...</code> или hex-токен (32–128 символов).</p>
-<p><a href="/">Попробовать снова</a></p>
+<p><a href="/?token=__TOKEN__">Попробовать снова</a></p>
 </div>
 </body>
-</html>"#
+</html>"#.replace("__TOKEN__", &tok)
 }
 
 #[cfg(test)]

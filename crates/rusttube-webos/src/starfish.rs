@@ -7,7 +7,7 @@ use rusttube_core::json::JsonValue;
 use rusttube_core::http::{HttpClient, HttpRequest};
 use rusttube_core::models::{AudioStream, PlaybackInfo, VideoStream};
 use rusttube_player::hls::{
-    demux_mpegts, select_best_variant, parse_master_playlist, parse_media_playlist,
+    demux_mpegts, select_best_variant, parse_master_playlist, parse_media_playlist_full,
 };
 use rusttube_player::mp4::{
     avcc_to_annexb, parse_fragment, parse_init, wrap_adts, AacConfig, AvcConfig, Mp4Init,
@@ -708,7 +708,7 @@ impl StarfishSession {
 
     fn set_play_rate(&mut self, rate: f32) -> bool {
         if let Some(rate_fn) = self.sf.set_play_rate {
-            let body = format!(r#"{{"playRate":{:.6},"audioOutput":true}}"#, rate.clamp(0.5, 2.0));
+            let body = format!(r#"{{"playRate":{:.6},"audioOutput":true}}"#, rate.clamp(0.25, 2.0));
             if let Ok(c) = CString::new(body) {
                 let obj = self.obj_ptr();
                 return unsafe { rate_fn(obj, c.as_ptr()) };
@@ -1575,13 +1575,34 @@ fn run_hls_loop(
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut clock_secs = 0.0f64;
     let mut consecutive_errs: u32 = 0;
+    let mut was_paused = false;
+    let mut applied_speed_x100: u32 = 100;
     shared.set_state(PlaybackState::Playing);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
-        if shared.paused.load(Ordering::Relaxed) {
+        if shared.area_dirty.swap(false, Ordering::Relaxed) {
+            if let Some(ref mut s) = session { s.set_window(shared.get_area()); }
+        }
+        let paused = shared.paused.load(Ordering::Relaxed);
+        if paused != was_paused {
+            if let Some(ref mut s) = session {
+                if paused { let _ = s.pause(); } else { let _ = s.play(); }
+            }
+            was_paused = paused;
+        }
+        if paused {
             shared.set_state(PlaybackState::Paused);
             sleep_interruptible(&shared.stop_flag, 100);
             continue;
+        }
+        let speed_x100 = shared.speed_x100.load(Ordering::Relaxed);
+        if speed_x100 != applied_speed_x100 {
+            if let Some(ref mut s) = session {
+                if s.display_bound {
+                    let _ = s.set_play_rate(speed_x100 as f32 / 100.0);
+                    applied_speed_x100 = speed_x100;
+                }
+            }
         }
         shared.set_state(PlaybackState::Playing);
         match http.execute(
@@ -1595,20 +1616,61 @@ fn run_hls_loop(
             Ok(resp) if resp.status >= 200 && resp.status < 300 => {
                 consecutive_errs = 0;
                 if let Ok(txt) = resp.text() {
-                    let segs = parse_media_playlist(&media_url, &txt);
-                    let is_vod_endlist = txt.contains("#EXT-X-ENDLIST");
-                    for seg in segs {
+                    let pl = parse_media_playlist_full(&media_url, &txt);
+                    let segs = pl.segments;
+                    let is_vod_endlist = pl.is_endlist;
+                    let mut seg_idx: usize = 0;
+                    let mut restarted_for_seek = false;
+
+                    while seg_idx < segs.len() {
                         if shared.stop_flag.load(Ordering::Relaxed) { return; }
-                        if !seen.insert(seg.url.clone()) { continue; }
+                        let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
+                        if seek_ms >= 0 && is_vod_endlist {
+                            let target_s = seek_ms as f64 / 1000.0;
+                            let mut acc = 0.0f64;
+                            let mut target_idx = 0usize;
+                            for (i, sg) in segs.iter().enumerate() {
+                                if acc + sg.duration_secs.max(1.0) > target_s {
+                                    target_idx = i;
+                                    break;
+                                }
+                                acc += sg.duration_secs.max(1.0);
+                                target_idx = i;
+                            }
+                            seen.clear();
+                            if let Some(ref mut s) = session {
+                                let _ = s.seek_ms(seek_ms);
+                            }
+                            clock_secs = acc;
+                            shared.position_ms.store(seek_ms as u64, Ordering::Relaxed);
+                            seg_idx = target_idx;
+                            restarted_for_seek = true;
+                            continue;
+                        }
+                        let seg = &segs[seg_idx];
+                        seg_idx += 1;
+                        if !restarted_for_seek && !seen.insert(seg.url.clone()) { continue; }
+                        if restarted_for_seek {
+                            seen.insert(seg.url.clone());
+                            restarted_for_seek = false;
+                        }
                         if seen.len() > 256 {
                             seen.clear();
                             seen.insert(seg.url.clone());
                         }
                         while shared.paused.load(Ordering::Relaxed) && !shared.stop_flag.load(Ordering::Relaxed) {
+                            if !was_paused {
+                                if let Some(ref mut s) = session { let _ = s.pause(); }
+                                was_paused = true;
+                            }
                             shared.set_state(PlaybackState::Paused);
                             sleep_interruptible(&shared.stop_flag, 100);
                         }
                         if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                        if was_paused {
+                            if let Some(ref mut s) = session { let _ = s.play(); }
+                            was_paused = false;
+                        }
                         shared.set_state(PlaybackState::Playing);
                         match http.execute(
                             &apply_stream_headers(HttpRequest::get(&seg.url), ua).with_timeout_ms(8000),
@@ -1622,6 +1684,9 @@ fn run_hls_loop(
                                 let pkts = demux_mpegts(&ts.body);
                                 for p in pkts {
                                     if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                                    if shared.seek_target_ms.load(Ordering::Relaxed) >= 0 && is_vod_endlist {
+                                        break;
+                                    }
                                     let pts = if p.pts_secs > 0.0 { p.pts_secs } else { clock_secs };
                                     if let Some(ref mut s) = session {
                                         s.poll_display();
@@ -1636,6 +1701,16 @@ fn run_hls_loop(
                         }
                     }
                     if is_vod_endlist {
+                        if let Some(ref mut s) = session {
+                            s.push_eos();
+                            let eos_deadline = Instant::now() + Duration::from_secs(2);
+                            while !shared.stop_flag.load(Ordering::Relaxed)
+                                && s.status.ended.load(Ordering::Acquire) == 0
+                                && Instant::now() < eos_deadline
+                            {
+                                sleep_interruptible(&shared.stop_flag, 25);
+                            }
+                        }
                         shared.set_state(PlaybackState::Ended);
                         return;
                     }

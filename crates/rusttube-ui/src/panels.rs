@@ -41,7 +41,7 @@ impl PlayerPanel {
             PlayerPanel::Comments => "Комментарии",
             PlayerPanel::LiveChat => "Чат трансляции",
             PlayerPanel::Description => "Описание и статистика",
-            PlayerPanel::SponsorBlock => "SponsorBlock — категории",
+            PlayerPanel::SponsorBlock => "← SponsorBlock — категории",
             PlayerPanel::Settings => "Настройки",
             PlayerPanel::AudioQuality => "← Аудио",
             PlayerPanel::Loop => "← Повтор",
@@ -170,7 +170,8 @@ pub fn draw_player_panel(
     dl.rounded_rect(px, 0.0, 2.0, LOGICAL_HEIGHT, 0.0, mul_a_col(DIVIDER, t), None);
     let header_title = if pd.panel == PlayerPanel::Chapters && !info.chapters.is_empty() { format!("Эпизоды ({})", info.chapters.len()) } else { pd.panel.title_ru().to_string() }; dl.text(px + 36.0, 52.0, 30.0, TEXT_PRIMARY, true, header_title);
     let hint = match pd.panel {
-        PlayerPanel::Description | PlayerPanel::Comments | PlayerPanel::LiveChat => {
+        PlayerPanel::Description => "Вверх/Вниз выбор • OK канал/таймкод • Назад закрыть",
+        PlayerPanel::Comments | PlayerPanel::LiveChat => {
             "Вверх/Вниз прокрутка • Назад закрыть"
         }
         _ => "Вверх/Вниз выбор • OK применить • Назад закрыть",
@@ -234,12 +235,47 @@ pub fn draw_player_panel(
             if info.chapters.is_empty() {
                 dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Эпизоды (главы) не указаны автором видео.");
             } else {
-                let playing_idx = info.chapters.iter().rposition(|ch| pd.position_secs >= ch.start_secs); let ch_step = 78.0; let ch_h = 72.0; let scroll = pd.selected_idx.saturating_sub(7);
+                let playing_idx = info.chapters.iter().rposition(|ch| pd.position_secs >= ch.start_secs);
+                let ch_step = 78.0;
+                let ch_h = 72.0;
+                let thumb_w = 112.0;
+                let thumb_h = 63.0;
+                let scroll = pd.selected_idx.saturating_sub(7);
                 for (vis_i, (idx, ch)) in info.chapters.iter().enumerate().skip(scroll).take(11).enumerate() {
-                    let y = start_y + vis_i as f32 * ch_step; let rx = px + 28.0; let rw = pw - 56.0; let is_foc = pd.selected_idx == idx; let is_playing = playing_idx == Some(idx);
-                    let bg = if is_foc { BG_CHIP_ACTIVE } else if is_playing { [0x28, 0x28, 0x28, 0xFF] } else { BG_SURFACE }; dl.rounded_rect(rx, y, rw, ch_h, 12.0, bg, None); if is_playing { dl.rounded_rect(rx + 10.0, y + (ch_h - 36.0) * 0.5, 4.0, 36.0, 2.0, YT_RED, None); }
-                    let text_x = rx + if is_playing { 26.0 } else { 18.0 }; let fg_title = if is_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY }; dl.text(text_x, y + 14.0, 21.0, fg_title, is_foc || is_playing, truncate_str(&ch.title, 36));
-                    let ts = fmt_time(ch.start_secs); let ts_w = measure_text(&ts, 16.0, false) + 14.0; let ts_bg = if is_foc { [0x00, 0x00, 0x00, 0x22] } else { [0xFF, 0xFF, 0xFF, 0x1A] }; let ts_fg = if is_foc { TEXT_ON_LIGHT } else { TEXT_SECONDARY }; dl.rounded_rect(text_x, y + 43.0, ts_w, 22.0, 6.0, ts_bg, None); dl.text(text_x + 7.0, y + 46.0, 16.0, ts_fg, false, ts); if is_playing { let now_txt = "Сейчас"; let nw = measure_text(now_txt, 17.0, true); dl.text(rx + rw - 18.0 - nw, y + 26.0, 17.0, YT_RED, true, now_txt); }
+                    let y = start_y + vis_i as f32 * ch_step;
+                    let rx = px + 28.0;
+                    let rw = pw - 56.0;
+                    let is_foc = pd.selected_idx == idx;
+                    let is_playing = playing_idx == Some(idx);
+                    let bg = if is_foc { BG_CHIP_ACTIVE } else if is_playing { [0x28, 0x28, 0x28, 0xFF] } else { BG_SURFACE };
+                    dl.rounded_rect(rx, y, rw, ch_h, 12.0, bg, None);
+                    if is_playing {
+                        dl.rounded_rect(rx + 5.0, y + (ch_h - 36.0) * 0.5, 4.0, 36.0, 2.0, YT_RED, None);
+                    }
+                    let tx = rx + if is_playing { 14.0 } else { 8.0 };
+                    let ty = y + (ch_h - thumb_h) * 0.5;
+                    dl.rounded_rect(tx, ty, thumb_w, thumb_h, 8.0, [0x2A, 0x2A, 0x2A, 0xFF], None);
+                    dl.image(format!("ch:{}:{}", info.video_id, idx), tx, ty, thumb_w, thumb_h, 8.0);
+                    let text_x = tx + thumb_w + 14.0;
+                    let fg_title = if is_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                    let title_max_w = (rx + rw - 14.0) - text_x;
+                    dl.text_clipped(text_x, y + 12.0, 20.0, fg_title, is_foc || is_playing, &ch.title, title_max_w);
+                    let ts = fmt_time(ch.start_secs);
+                    let ts_w = measure_text(&ts, 16.0, false) + 14.0;
+                    let ts_bg = if is_foc { [0x00, 0x00, 0x00, 0x22] } else { [0xFF, 0xFF, 0xFF, 0x1A] };
+                    let ts_fg = if is_foc { TEXT_ON_LIGHT } else { TEXT_SECONDARY };
+                    dl.rounded_rect(text_x, y + 43.0, ts_w, 22.0, 6.0, ts_bg, None);
+                    dl.text(text_x + 7.0, y + 46.0, 16.0, ts_fg, false, ts);
+                    if is_playing {
+                        let now_txt = "Сейчас";
+                        let nw = measure_text(now_txt, 15.0, true);
+                        let bw = nw + 16.0;
+                        let bh = 24.0;
+                        let bx = rx + rw - 12.0 - bw;
+                        let by = y + ch_h - bh - 7.0;
+                        dl.rounded_rect(bx, by, bw, bh, 6.0, YT_RED, None);
+                        dl.text(bx + 8.0, by + 4.0, 15.0, TEXT_PRIMARY, true, now_txt);
+                    }
                 }
             }
         }
@@ -291,16 +327,24 @@ pub fn draw_player_panel(
                 cy += 32.0;
             }
 
-            // Channel pill
+            // Channel pill (focusable at panel_idx == 0)
             cy += 6.0;
-            dl.rounded_rect(card_x, cy, card_w, 50.0, 12.0, [0x22, 0x22, 0x22, 0xFF], None);
+            let ch_focused = pd.selected_idx == 0;
+            let ch_bg = if ch_focused { [0x2E, 0x2E, 0x2E, 0xFF] } else { [0x22, 0x22, 0x22, 0xFF] };
+            let ch_stroke = if ch_focused { Some((2.5, FOCUS_RING)) } else { None };
+            dl.rounded_rect(card_x, cy, card_w, 50.0, 12.0, ch_bg, ch_stroke);
             dl.circle(card_x + 26.0, cy + 25.0, 16.0, YT_RED);
             let ch_init = info.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
             dl.text(card_x + 19.0, cy + 14.0, 18.0, TEXT_PRIMARY, true, ch_init);
             if let Some(ref cid) = info.channel_id {
                 dl.image(format!("av:{}", cid), card_x + 10.0, cy + 9.0, 32.0, 32.0, 16.0);
             }
-            dl.text(card_x + 54.0, cy + 14.0, 20.0, TEXT_PRIMARY, true, truncate_str(&info.channel_name, 34));
+            dl.text(card_x + 54.0, cy + 14.0, 20.0, TEXT_PRIMARY, true, truncate_str(&info.channel_name, 28));
+            if ch_focused && info.channel_id.is_some() {
+                let cue = "Канал ›";
+                let cw = measure_text(cue, 16.0, true);
+                dl.text(card_x + card_w - 16.0 - cw, cy + 16.0, 16.0, TEXT_SECONDARY, true, cue);
+            }
             cy += 64.0;
 
             // 3-column YouTube TV metric strip
@@ -336,17 +380,29 @@ pub fn draw_player_panel(
             // Scrollable description card
             let desc_h = 336.0;
             dl.rounded_rect(card_x, cy, card_w, desc_h, 14.0, [0x20, 0x20, 0x20, 0xFF], Some((1.0, DIVIDER)));
-            let desc_text = if info.description.trim().is_empty() {
-                "Автор не добавил описание к этому видео."
-            } else {
-                info.description.as_str()
-            };
-            let desc_lines = wrap_lines(desc_text, 42, 80);
+            let desc_lines = description_lines(&info.description);
             let visible_rows = 11usize;
             let max_scroll = desc_lines.len().saturating_sub(visible_rows);
-            let scroll = pd.selected_idx.min(max_scroll);
+            let line_sel = if pd.selected_idx > 0 {
+                Some((pd.selected_idx - 1).min(desc_lines.len().saturating_sub(1)))
+            } else {
+                None
+            };
+            let scroll = match line_sel {
+                Some(ls) => ls.saturating_sub(visible_rows - 1).min(max_scroll),
+                None => 0,
+            };
             for (i, line) in desc_lines.iter().skip(scroll).take(visible_rows).enumerate() {
-                dl.text(card_x + 18.0, cy + 16.0 + i as f32 * 28.0, 19.0, TEXT_PRIMARY, false, line);
+                let abs_idx = scroll + i;
+                let ly = cy + 16.0 + i as f32 * 28.0;
+                let is_sel = line_sel == Some(abs_idx);
+                if is_sel {
+                    dl.rounded_rect(card_x + 10.0, ly - 3.0, card_w - 26.0, 26.0, 6.0, [0x34, 0x34, 0x34, 0xFF], None);
+                    if parse_description_timestamp(line).is_some() {
+                        dl.rounded_rect(card_x + 10.0, ly, 3.0, 20.0, 1.5, YT_RED, None);
+                    }
+                }
+                dl.text(card_x + 18.0, ly, 19.0, TEXT_PRIMARY, is_sel, line);
             }
             if desc_lines.len() > visible_rows {
                 let track_x = card_x + card_w - 10.0;
@@ -465,21 +521,21 @@ pub fn draw_player_panel(
             let sb_val = if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }.to_string();
             let codec_val = cfg.preferred_codec.label_ru().to_string();
             let fps_val = format!("{} fps", cfg.max_video_fps);
-            let rows: [(IconKind, &str, String); 11] = [
-                (IconKind::Settings, "Качество", qual_val),
-                (IconKind::Subtitles, "Субтитры", cap_val),
-                (IconKind::Music, "Качество звука", aq_val.to_string()),
-                (IconKind::Playlist, "Звуковая дорожка", audio_track_val.to_string()),
-                (IconKind::Play, "Скорость воспроизведения", speed_val),
-                (IconKind::Next, "Повтор", loop_val.to_string()),
-                (IconKind::Pause, "Таймер сна", sleep_val),
-                (IconKind::Music, "Только аудио", audio_only_val),
-                (IconKind::Shield, "SponsorBlock", sb_val),
-                (IconKind::Settings, "Кодек видео", codec_val),
-                (IconKind::Play, "Макс. FPS", fps_val),
+            let rows: [(IconKind, &str, String, bool); 11] = [
+                (IconKind::Settings, "Качество", qual_val, true),
+                (IconKind::Subtitles, "Субтитры", cap_val, true),
+                (IconKind::Music, "Качество звука", aq_val.to_string(), true),
+                (IconKind::Globe, "Звуковая дорожка", audio_track_val.to_string(), true),
+                (IconKind::Play, "Скорость воспроизведения", speed_val, true),
+                (IconKind::Playlist, "Повтор", loop_val.to_string(), true),
+                (IconKind::Pause, "Таймер сна", sleep_val, true),
+                (IconKind::Music, "Только аудио", audio_only_val, false),
+                (IconKind::Shield, "SponsorBlock", sb_val, true),
+                (IconKind::Settings, "Кодек видео", codec_val, false),
+                (IconKind::Play, "Макс. FPS", fps_val, false),
             ];
-            let scroll_off = pd.selected_idx.saturating_sub(9);
-            for (vis_i, (icon, title, val)) in rows.iter().skip(scroll_off).take(10).enumerate() {
+            let scroll_off = pd.selected_idx.saturating_sub(10);
+            for (vis_i, (icon, title, val, has_sub)) in rows.iter().skip(scroll_off).take(11).enumerate() {
                 let i = scroll_off + vis_i;
                 let x = px + 28.0;
                 let y = start_y + vis_i as f32 * row_h;
@@ -491,7 +547,7 @@ pub fn draw_player_panel(
                 dl.rounded_rect(x, y, w, 58.0, 12.0, bg, None);
                 dl.icon(*icon, x + 28.0, y + 29.0, 22.0, fg_title);
                 dl.text(x + 54.0, y + 17.0, 21.0, fg_title, true, *title);
-                let val_str = format!("{} ›", val);
+                let val_str = if *has_sub { format!("{} ›", val) } else { val.clone() };
                 let vw = measure_text(&val_str, 19.0, false);
                 dl.text(x + w - 20.0 - vw, y + 18.0, 19.0, fg_val, false, &val_str);
             }
@@ -899,36 +955,44 @@ pub fn draw_channel_screen(
     let sub_bg = if sub_focused { FOCUS_RING } else if is_subscribed { BG_SURFACE_ELEVATED } else { YT_RED };
     let sub_fg = if sub_focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
     let sub_label = if is_subscribed { "Вы подписаны ✓" } else { "Подписаться" };
-    dl.rounded_rect(left + 1410.0, 98.0, 250.0, 48.0, 24.0, sub_bg, None);
-    dl.text(left + 1446.0, 110.0, 22.0, sub_fg, true, sub_label);
+    let sub_x = left + 1410.0;
+    let sub_w = 250.0;
+    let sub_tw = measure_text(sub_label, 22.0, true);
+    dl.rounded_rect(sub_x, 98.0, sub_w, 48.0, 24.0, sub_bg, None);
+    dl.text(sub_x + (sub_w - sub_tw) * 0.5, 110.0, 22.0, sub_fg, true, sub_label);
 
     let mut tx = left;
     for (i, (tab_title, _)) in channel.tabs.iter().enumerate() {
         let focused = matches!(nav.focus, FocusZone::CategoryChips { index } if index == i + 1);
         let active = active_tab == i;
+        let bold = active || focused;
+        let tw = measure_text(tab_title, 21.0, bold);
+        let tab_w = (tw + 48.0).max(120.0);
         let bg = if focused { FOCUS_RING } else if active { BG_CHIP_ACTIVE } else { BG_SURFACE };
         let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-        dl.rounded_rect(tx, 236.0, 176.0, 48.0, 24.0, bg, None);
-        dl.text(tx + 28.0, 249.0, 21.0, fg, active || focused, tab_title);
-        tx += 192.0;
+        dl.rounded_rect(tx, 236.0, tab_w, 48.0, 24.0, bg, None);
+        dl.text(tx + (tab_w - tw) * 0.5, 249.0, 21.0, fg, bold, tab_title);
+        tx += tab_w + 16.0;
     }
 
+    let ch_card_w = 480.0;
+    let ch_card_h = 270.0;
     for (vis_row, (s_idx, shelf)) in channel.shelves.iter().enumerate().skip(nav.shelf_scroll_y).take(2).enumerate() {
-        let sy = 326.0 + vis_row as f32 * 410.0;
-        dl.text(left, sy, 26.0, TEXT_PRIMARY, true, &shelf.title);
+        let sy = 304.0 + vis_row as f32 * 380.0;
+        dl.text(left, sy, 24.0, TEXT_PRIMARY, true, &shelf.title);
         let scroll = nav.shelf_scroll_x(s_idx);
         for (idx, item) in shelf.items.iter().enumerate().skip(scroll).take(3) {
             let col = idx - scroll;
-            let cx = left + col as f32 * (CARD_W + CARD_GAP);
-            let cy = sy + 44.0;
+            let cx = left + col as f32 * (ch_card_w + CARD_GAP);
+            let cy = sy + 36.0;
             let focused = matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, card } if fs == s_idx && card == idx);
             if focused {
-                dl.rounded_rect(cx - 4.0, cy - 4.0, CARD_W + 8.0, CARD_H + 8.0, 18.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
+                dl.rounded_rect(cx - 4.0, cy - 4.0, ch_card_w + 8.0, ch_card_h + 8.0, 18.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
             }
-            dl.image(&item.video_id, cx, cy, CARD_W, CARD_H, 14.0);
-            dl.text(cx + 4.0, cy + CARD_H + 14.0, 22.0, TEXT_PRIMARY, true, truncate_str(&item.title, 40));
+            dl.image(&item.video_id, cx, cy, ch_card_w, ch_card_h, 14.0);
+            dl.text(cx + 4.0, cy + ch_card_h + 10.0, 20.0, TEXT_PRIMARY, true, truncate_str(&item.title, 38));
             let meta = item.views_text.as_deref().unwrap_or("");
-            dl.text(cx + 4.0, cy + CARD_H + 46.0, 18.0, TEXT_SECONDARY, false, meta);
+            dl.text(cx + 4.0, cy + ch_card_h + 38.0, 17.0, TEXT_SECONDARY, false, meta);
         }
     }
 }
@@ -1015,14 +1079,42 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars { s.to_string() } else { format!("{}…", s.chars().take(max_chars.saturating_sub(1)).collect::<String>()) }
 }
 
-pub fn description_scroll_rows(desc: &str) -> usize {
+pub fn description_lines(desc: &str) -> Vec<String> {
     let text = if desc.trim().is_empty() {
         "Автор не добавил описание к этому видео."
     } else {
         desc
     };
-    let line_count = wrap_lines(text, 42, 80).len();
-    line_count.saturating_sub(11).saturating_add(1)
+    wrap_lines(text, 42, 80)
+}
+
+pub fn description_scroll_rows(desc: &str) -> usize {
+    1 + description_lines(desc).len()
+}
+
+pub fn parse_description_timestamp(line: &str) -> Option<f64> {
+    for raw in line.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| !c.is_ascii_digit() && c != ':');
+        let parts: Vec<&str> = tok.split(':').collect();
+        if parts.len() == 2 && parts[1].len() == 2 {
+            if let (Ok(m), Ok(s)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                if s < 60 {
+                    return Some((m * 60 + s) as f64);
+                }
+            }
+        } else if parts.len() == 3 && parts[1].len() == 2 && parts[2].len() == 2 {
+            if let (Ok(h), Ok(m), Ok(s)) = (
+                parts[0].parse::<u64>(),
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
+            ) {
+                if m < 60 && s < 60 {
+                    return Some((h * 3600 + m * 60 + s) as f64);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn wrap_lines_ellipsis(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {

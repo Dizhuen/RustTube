@@ -356,6 +356,40 @@ pub mod navigation {
         }
     }
 
+    pub const SEARCH_KB_COLS: usize = 8;
+    pub const SEARCH_KB_KEY_ROWS: usize = 5;
+    pub const SEARCH_KB_ACTION_ROW: usize = 5;
+    pub const SEARCH_KB_ACTION_COLS: usize = 3;
+
+    pub fn search_key_rows(layout: u8, cyrillic: bool) -> [[&'static str; SEARCH_KB_COLS]; SEARCH_KB_KEY_ROWS] {
+        let rows_en: [[&'static str; SEARCH_KB_COLS]; SEARCH_KB_KEY_ROWS] = [
+            ["A", "B", "C", "D", "E", "F", "G", "BS"],
+            ["H", "I", "J", "K", "L", "M", "N", "123"],
+            ["O", "P", "Q", "R", "S", "T", "U", "RU"],
+            ["V", "W", "X", "Y", "Z", "-", "'", "OK"],
+            ["0", "1", "2", "3", "4", "5", "6", "."],
+        ];
+        let rows_ru: [[&'static str; SEARCH_KB_COLS]; SEARCH_KB_KEY_ROWS] = [
+            ["А", "Б", "В", "Г", "Д", "Е", "Ё", "BS"],
+            ["Ж", "З", "И", "Й", "К", "Л", "М", "123"],
+            ["Н", "О", "П", "Р", "С", "Т", "У", "EN"],
+            ["Ф", "Х", "Ц", "Ч", "Ш", "Щ", "Ъ", "OK"],
+            ["Ы", "Ь", "Э", "Ю", "Я", "-", ".", ","],
+        ];
+        let rows_num: [[&'static str; SEARCH_KB_COLS]; SEARCH_KB_KEY_ROWS] = [
+            ["1", "2", "3", "4", "5", "6", "7", "BS"],
+            ["8", "9", "0", "-", "_", ".", ",", "EN"],
+            ["?", "!", ":", ";", "'", "\"", "/", "RU"],
+            ["#", "@", "&", "+", "=", "(", ")", "OK"],
+            ["*", "%", "$", "€", "[", "]", "<", ">"],
+        ];
+        match layout {
+            1 => rows_en,
+            2 => rows_num,
+            _ => if cyrillic { rows_ru } else { rows_en },
+        }
+    }
+
     pub fn sidebar_index_for(sec: NavSection) -> usize {
         1 + NavSection::ALL.iter().position(|&s| s == sec).unwrap_or(1)
     }
@@ -680,10 +714,10 @@ pub mod navigation {
                 },
                 FocusZone::SearchKeyboard { row, col } => match key {
                     RemoteKey::Up if row > 0 => self.focus = FocusZone::SearchKeyboard { row: row - 1, col },
-                    RemoteKey::Down if row < 4 => {
+                    RemoteKey::Down if row < SEARCH_KB_ACTION_ROW => {
                         self.focus = FocusZone::SearchKeyboard {
                             row: row + 1,
-                            col: col.min(if row + 1 == 4 { 2 } else { 7 }),
+                            col: col.min(if row + 1 == SEARCH_KB_ACTION_ROW { SEARCH_KB_ACTION_COLS - 1 } else { SEARCH_KB_COLS - 1 }),
                         };
                     }
                     RemoteKey::Down => {
@@ -695,7 +729,7 @@ pub mod navigation {
                         self.focus = FocusZone::SidebarRail { index: sidebar_index_for(NavSection::Search) };
                     }
                     RemoteKey::Right => {
-                        let max_c = if row == 4 { 2 } else { 7 };
+                        let max_c = if row == SEARCH_KB_ACTION_ROW { SEARCH_KB_ACTION_COLS - 1 } else { SEARCH_KB_COLS - 1 };
                         if col < max_c {
                             self.focus = FocusZone::SearchKeyboard { row, col: col + 1 };
                         } else if search_results > 0 {
@@ -717,7 +751,7 @@ pub mod navigation {
                         self.focus = FocusZone::SearchResult { index: 0 };
                     }
                     RemoteKey::Up => {
-                        self.focus = FocusZone::SearchKeyboard { row: 4, col: index.min(2) };
+                        self.focus = FocusZone::SearchKeyboard { row: SEARCH_KB_ACTION_ROW, col: index.min(SEARCH_KB_ACTION_COLS - 1) };
                     }
                     RemoteKey::Down if chip_count > 0 => {
                         self.focus = FocusZone::SearchSuggestion { index: 0 };
@@ -1731,34 +1765,12 @@ pub mod screens {
         let col = if query.is_empty() { TEXT_SECONDARY } else { TEXT_PRIMARY };
         dl.text(left + 64.0, 55.0, 25.0, col, !query.is_empty(), disp);
 
-        let rows_en: [&[&str]; 4] = [
-            &["A", "B", "C", "D", "E", "F", "G", "BS"],
-            &["H", "I", "J", "K", "L", "M", "N", "123"],
-            &["O", "P", "Q", "R", "S", "T", "U", "RU"],
-            &["V", "W", "X", "Y", "Z", "-", "'", "OK"],
-        ];
-        let rows_ru: [&[&str]; 4] = [
-            &["А", "Б", "В", "Г", "Д", "Е", "Ё", "BS"],
-            &["Ж", "З", "И", "Й", "К", "Л", "М", "123"],
-            &["Н", "О", "П", "Р", "С", "Т", "У", "EN"],
-            &["Ф", "Х", "Ц", "Ч", "Ш", "Щ", "Ь", "OK"],
-        ];
-        let rows_num: [&[&str]; 4] = [
-            &["1", "2", "3", "4", "5", "6", "7", "BS"],
-            &["8", "9", "0", "Ъ", "Ы", "Э", "Ю", "Я"],
-            &["-", "_", ".", ",", "?", "!", ":", "RU"],
-            &["#", "@", "&", "+", "/", "(", ")", "OK"],
-        ];
-        let rows = match nav.search_layout {
-            1 => rows_en,
-            2 => rows_num,
-            _ => if nav.search_cyrillic { rows_ru } else { rows_en },
-        };
+        let rows = crate::navigation::search_key_rows(nav.search_layout, nav.search_cyrillic);
 
         let kx0 = left;
         let ky0 = 148.0;
-        let cell = 72.0;
-        let gap = 10.0;
+        let cell = 60.0;
+        let gap = 8.0;
 
         for (r, row) in rows.iter().enumerate() {
             for (c, &lbl) in row.iter().enumerate() {
@@ -1767,42 +1779,47 @@ pub mod screens {
                 let y = ky0 + (r as f32) * (cell + gap);
                 let bg = if focused { BG_CHIP_ACTIVE } else if c == 7 { BG_SURFACE_ELEVATED } else { BG_SURFACE };
                 let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-                dl.rounded_rect(x, y, cell, cell, 12.0, bg, None);
+                dl.rounded_rect(x, y, cell, cell, 10.0, bg, None);
                 if lbl == "BS" {
-                    dl.icon(IconKind::Backspace, x + cell * 0.5, y + cell * 0.5, 28.0, fg);
+                    dl.icon(IconKind::Backspace, x + cell * 0.5, y + cell * 0.5, 24.0, fg);
                 } else {
-                    let tw = measure_text(lbl, 24.0, true);
-                    dl.text(x + (cell - tw) * 0.5, y + 23.0, 24.0, fg, true, lbl);
+                    let tw = measure_text(lbl, 21.0, true);
+                    dl.text(x + (cell - tw) * 0.5, y + 19.0, 21.0, fg, true, lbl);
                 }
             }
         }
 
         let actions = ["ПРОБЕЛ", "ОЧИСТИТЬ", "ПОИСК"];
-        let aw = 206.0;
-        let ay = ky0 + 4.0 * (cell + gap) + 8.0;
+        let aw = 172.0;
+        let agap = 10.0;
+        let ay = ky0 + 5.0 * (cell + gap) + 6.0;
         for (c, &lbl) in actions.iter().enumerate() {
-            let focused = matches!(nav.focus, FocusZone::SearchKeyboard { row: 4, col: fc } if fc == c);
-            let x = kx0 + (c as f32) * (aw + 14.0);
+            let focused = matches!(nav.focus, FocusZone::SearchKeyboard { row: crate::navigation::SEARCH_KB_ACTION_ROW, col: fc } if fc == c);
+            let x = kx0 + (c as f32) * (aw + agap);
             let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE_ELEVATED };
             let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-            dl.rounded_rect(x, ay, aw, 62.0, 12.0, bg, None);
-            let tw = measure_text(lbl, 20.0, true);
-            dl.text(x + (aw - tw) * 0.5, ay + 19.0, 20.0, fg, true, lbl);
+            dl.rounded_rect(x, ay, aw, 54.0, 10.0, bg, None);
+            let tw = measure_text(lbl, 19.0, true);
+            dl.text(x + (aw - tw) * 0.5, ay + 17.0, 19.0, fg, true, lbl);
         }
 
         // Search filter chips & live autocomplete suggestions under keyboard
+        let kb_w = 8.0 * cell + 7.0 * gap;
         let mut fx = left;
-        let fy = ay + 82.0;
+        let fy = ay + 72.0;
         for (fi, f) in SearchFilter::ALL.iter().copied().enumerate() {
             let focused = matches!(nav.focus, FocusZone::SearchFilter { index } if index == fi);
             let active = extra.search_filter == f;
             let bg = if focused || active { BG_CHIP_ACTIVE } else { BG_SURFACE };
             let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
             let stroke = if focused { Some((3.0, FOCUS_RING)) } else { None };
-            let w = (measure_text(f.label_ru(), 18.0, true) + 32.0).max(90.0);
+            let label = f.label_ru();
+            let bold = focused || active;
+            let tw = measure_text(label, 18.0, bold);
+            let w = (tw + 28.0).max(84.0);
             dl.rounded_rect(fx, fy, w, 38.0, 19.0, bg, stroke);
-            dl.text(fx + 16.0, fy + 9.0, 18.0, fg, focused || active, f.label_ru());
-            fx += w + 10.0;
+            dl.text(fx + (w - tw) * 0.5, fy + 9.0, 18.0, fg, bold, label);
+            fx += w + 8.0;
         }
         if !extra.search_suggestions.is_empty() {
             dl.text(left, fy + 56.0, 19.0, TEXT_SECONDARY, true, "Подсказки:");
@@ -1812,12 +1829,12 @@ pub mod screens {
                 let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
                 let fg = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
                 let stroke = if focused { Some((2.5, FOCUS_RING)) } else { None };
-                dl.rounded_rect(left, sy, 646.0, 38.0, 10.0, bg, stroke);
-                dl.text_clipped(left + 16.0, sy + 9.0, 19.0, fg, focused, sug, 614.0);
+                dl.rounded_rect(left, sy, kb_w, 38.0, 10.0, bg, stroke);
+                dl.text_clipped(left + 16.0, sy + 9.0, 19.0, fg, focused, sug, kb_w - 32.0);
             }
         }
 
-        let rx = left + 688.0;
+        let rx = left + kb_w + 40.0;
         dl.text(rx, 148.0, 26.0, TEXT_PRIMARY, true, "Результаты поиска");
         if let Some(shelf) = feed.shelves.first() {
             let focused_row = match nav.focus {
@@ -1826,14 +1843,17 @@ pub mod screens {
             };
             let scroll_row = focused_row.saturating_sub(1);
             let skip_items = scroll_row * 2;
-            let sr_w = 508.0;
-            let sr_h = 286.0;
+            let col_gap = 24.0;
+            let avail_w = (LOGICAL_WIDTH - 48.0 - rx).max(600.0);
+            let sr_w = ((avail_w - col_gap) * 0.5).min(480.0);
+            let sr_h = (sr_w * 9.0 / 16.0).round();
+            let row_step = sr_h + 162.0;
             for (vis_i, item) in shelf.items.iter().skip(skip_items).take(4).enumerate() {
                 let abs_i = skip_items + vis_i;
                 let col_i = vis_i % 2;
                 let row_i = vis_i / 2;
-                let cx = rx + (col_i as f32) * (sr_w + 26.0);
-                let cy = 196.0 + (row_i as f32) * 424.0;
+                let cx = rx + (col_i as f32) * (sr_w + col_gap);
+                let cy = 196.0 + (row_i as f32) * row_step;
                 let focused = matches!(nav.focus, FocusZone::SearchResult { index } if index == abs_i);
                 draw_video_card(dl, item, cx, cy, sr_w, sr_h, focused, if focused { 1.0 } else { 0.0 }, "ЭФИР", "Джем");
             }
@@ -1872,7 +1892,13 @@ pub mod screens {
             let txt_col: Rgba = [txt_rgb[0], txt_rgb[1], txt_rgb[2], txt_a];
             let sh_col: Rgba = [0, 0, 0, ((txt_a as f32) * 0.85) as u8];
             let base_y = 972.0 - osd_t * 324.0 + extra.anim.map(|a| a.sub_slide_y).unwrap_or(0.0);
-            let lines: Vec<&str> = w.active_subtitle_lines.iter().copied().take(3).collect();
+            let mut lines: Vec<String> = Vec::with_capacity(3);
+            for raw in w.active_subtitle_lines.iter().copied() {
+                if lines.len() >= 3 { break; }
+                let (l1, l2) = wrap_two_lines(raw, fs, false, 1580.0);
+                if !l1.is_empty() { lines.push(l1); }
+                if !l2.is_empty() && lines.len() < 3 { lines.push(l2); }
+            }
             let pad_x = 22.0;
             let pad_y = 8.0;
             let row_h = fs + pad_y * 2.0;
@@ -1892,14 +1918,17 @@ pub mod screens {
                 let max_w = bw - pad_x * 2.0 + fs * 1.5;
                 match cfg.subtitles.edge_style {
                     0 => {
-                        dl.text_clipped(tx + 2.5, ty + 2.5, fs, sh_col, false, *line, max_w);
+                        dl.text_clipped(tx + 2.5, ty + 2.5, fs, sh_col, false, line, max_w);
                     }
                     1 => {
-                        dl.text_clipped(tx + 2.0, ty + 2.0, fs, sh_col, false, *line, max_w);
+                        dl.text_clipped(tx - 2.0, ty, fs, sh_col, false, line, max_w);
+                        dl.text_clipped(tx + 2.0, ty, fs, sh_col, false, line, max_w);
+                        dl.text_clipped(tx, ty - 2.0, fs, sh_col, false, line, max_w);
+                        dl.text_clipped(tx, ty + 2.0, fs, sh_col, false, line, max_w);
                     }
                     _ => {}
                 }
-                dl.text_clipped(tx, ty, fs, txt_col, false, *line, max_w);
+                dl.text_clipped(tx, ty, fs, txt_col, false, line, max_w);
             }
         }
 
@@ -1961,6 +1990,7 @@ pub mod screens {
         }
         dl.text_clipped(84.0, meta_y, 24.0, mul_a([0xDC, 0xDC, 0xDC, 0xFF], osd_t), false, meta, 1440.0);
 
+        let upnext_open = extra.panel_data.as_ref().map(|p| p.show_up_next).unwrap_or(false);
         let bar_x = 84.0;
         let bar_y = 708.0 + slide_y - up_t * 36.0;
         let bar_w = LOGICAL_WIDTH - 168.0;
@@ -1968,11 +1998,17 @@ pub mod screens {
 
         let display_secs = w.seek_preview_secs.unwrap_or(w.position_secs);
         let is_scrubbing = w.seek_preview_secs.is_some();
-        let cur_time = fmt_time(display_secs);
-        let mut left_lbl = cur_time;
+        if !upnext_open && up_t < 0.25 {
+        let mut left_lbl = if w.info.is_live {
+            fmt_time(display_secs)
+        } else {
+            format!("{} / {}", fmt_time(display_secs), fmt_time(dur))
+        };
         if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| display_secs >= c.start_secs) {
-            left_lbl.push_str(" • ");
-            left_lbl.push_str(&active_ch.title);
+            if !active_ch.title.is_empty() {
+                left_lbl.push_str(" • ");
+                left_lbl.push_str(&active_ch.title);
+            }
         }
         dl.text_clipped(bar_x, bar_y - 36.0, 22.0, mul_a(TEXT_PRIMARY, osd_t), true, left_lbl, 1180.0);
 
@@ -2034,13 +2070,13 @@ pub mod screens {
             }
         }
         // 6. Chapter boundary gaps/ticks (skipping t <= 0.5s so left rounded cap stays intact)
-        if !w.info.chapters.is_empty() {
+        if w.info.chapters.len() >= 2 {
             for ch in &w.info.chapters {
                 if ch.start_secs <= 0.5 {
                     continue;
                 }
                 let cx = bar_x + ((ch.start_secs / dur).clamp(0.0, 1.0) as f32) * bar_w;
-                dl.rounded_rect(cx - 1.5, bar_top - 1.0, 3.0, bar_h + 2.0, 0.0, mul_a([0x0F, 0x0F, 0x12, 0xE8], osd_t), None);
+                dl.rounded_rect(cx - 1.0, bar_top - 1.0, 2.0, bar_h + 2.0, 0.0, mul_a([0x0F, 0x0F, 0x12, 0xE8], osd_t), None);
             }
         }
         let knob_x = bar_x + bar_w * (display_secs / dur).clamp(0.0, 1.0) as f32;
@@ -2080,6 +2116,7 @@ pub mod screens {
             dl.rounded_rect(px, py, pw, ph, 12.0, mul_a([0x18, 0x18, 0x18, 0xF5], osd_t), Some((1.0, mul_a([0xFF, 0xFF, 0xFF, 0x2A], osd_t))));
             dl.text_clipped(px + 14.0, py + 7.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &pill_txt, pw - 28.0);
         }
+        } // end if !upnext_open && up_t < 0.25
 
         let pd = extra.panel_data.as_ref();
         let is_liked = pd.map(|p| p.is_liked).unwrap_or(false);
@@ -2596,7 +2633,7 @@ mod tests {
     fn test_search_filter_suggestion_and_channel_up_guard() {
         let mut nav = navigation::NavigationState::default();
         nav.screen = navigation::ActiveScreen::Browse(NavSection::Search);
-        nav.focus = navigation::FocusZone::SearchKeyboard { row: 4, col: 1 };
+        nav.focus = navigation::FocusZone::SearchKeyboard { row: navigation::SEARCH_KB_ACTION_ROW, col: 1 };
         nav.handle_key(navigation::RemoteKey::Down, 3, &[4], 9);
         assert_eq!(nav.focus, navigation::FocusZone::SearchFilter { index: 1 });
         nav.handle_key(navigation::RemoteKey::Right, 3, &[4], 9);
@@ -2614,6 +2651,30 @@ mod tests {
         nav.focus = navigation::FocusZone::CategoryChips { index: 0 };
         nav.handle_key(navigation::RemoteKey::Up, 3, &[4], 9);
         assert_eq!(nav.focus, navigation::FocusZone::CategoryChips { index: 0 });
+    }
+
+    #[test]
+    fn test_search_ru_keyboard_has_all_33_letters_and_123_switches() {
+        let ru = navigation::search_key_rows(0, true);
+        let flat_ru: Vec<&str> = ru.iter().flat_map(|r| r.iter().copied()).collect();
+        for ch in [
+            "А","Б","В","Г","Д","Е","Ё","Ж","З","И","Й","К","Л","М","Н","О","П",
+            "Р","С","Т","У","Ф","Х","Ц","Ч","Ш","Щ","Ъ","Ы","Ь","Э","Ю","Я",
+        ] {
+            assert!(flat_ru.contains(&ch), "missing RU letter: {}", ch);
+        }
+        let num = navigation::search_key_rows(2, true);
+        let flat_num: Vec<&str> = num.iter().flat_map(|r| r.iter().copied()).collect();
+        assert!(flat_num.contains(&"EN"));
+        assert!(flat_num.contains(&"RU"));
+    }
+
+    #[test]
+    fn test_parse_description_timestamp() {
+        assert_eq!(panels::parse_description_timestamp("00:00 Вступление"), Some(0.0));
+        assert_eq!(panels::parse_description_timestamp("См. (12:34) — разбор"), Some(754.0));
+        assert_eq!(panels::parse_description_timestamp("foo:bar 1:02:03 Финал"), Some(3723.0));
+        assert_eq!(panels::parse_description_timestamp("Без таймкодов 12:99"), None);
     }
 
     #[test]

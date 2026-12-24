@@ -235,6 +235,7 @@ fn main() {
 
     let mut active_panel = PlayerPanel::None;
     let mut panel_idx: usize = 0;
+    let mut last_settings_idx: usize = 0;
     let mut loop_mode = LoopMode::Off;
     let mut active_caption_idx: Option<usize> = None;
     let mut active_audio_idx: usize = 0;
@@ -455,6 +456,17 @@ fn main() {
                                         watch_queue_idx = 0;
                                     }
                                 }
+                                for (i, ch) in info.chapters.iter().enumerate() {
+                                    if let Some(ref url) = ch.thumbnail_url {
+                                        thumb_loader.enqueue_image_url(
+                                            format!("ch:{}:{}", info.video_id, i),
+                                            url.clone(),
+                                            160,
+                                            90,
+                                            &mut queued_thumbs,
+                                        );
+                                    }
+                                }
                                 if let Some((idx, track)) =
                                     pick_subtitle_track(&info, &cfg.subtitles.preferred_language)
                                 {
@@ -620,6 +632,9 @@ fn main() {
                             thumb_loader.enqueue_video_items(&sh.items, &mut queued_thumbs);
                         }
                         active_channel = Some(ch);
+                        if sb_toast.as_ref().map(|(m, _)| m == "Открытие канала...").unwrap_or(false) {
+                            sb_toast = None;
+                        }
                         if nav.screen != ActiveScreen::Channel {
                             channel_tab = 0;
                             nav.push_screen(ActiveScreen::Channel);
@@ -1805,8 +1820,27 @@ fn main() {
 
             // --- PLAYLIST / MIX VIEWER ---
             if nav.screen == ActiveScreen::PlaylistMix {
+                if nav.rail_expanded {
+                    match key {
+                        RemoteKey::Right | RemoteKey::Back => {
+                            nav.rail_expanded = false;
+                            continue;
+                        }
+                        _ => {
+                            nav.handle_key(key, 0, &[], 0);
+                            continue;
+                        }
+                    }
+                }
                 match key {
                     RemoteKey::Back => { nav.pop_screen(); continue; }
+                    RemoteKey::Left => {
+                        nav.rail_expanded = true;
+                        nav.focus = FocusZone::SidebarRail {
+                            index: rusttube_ui::navigation::sidebar_index_for(nav.active_section),
+                        };
+                        continue;
+                    }
                     RemoteKey::Up if playlist_idx > 0 => { playlist_idx -= 1; continue; }
                     RemoteKey::Down => {
                         if let Some(ref pl) = active_playlist {
@@ -1929,7 +1963,7 @@ fn main() {
                         RemoteKey::Back => {
                             if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Captions | PlayerPanel::AudioQuality | PlayerPanel::AudioTrack | PlayerPanel::Speed | PlayerPanel::Loop | PlayerPanel::SleepTimer | PlayerPanel::SponsorBlock) {
                                 active_panel = PlayerPanel::Settings;
-                                panel_idx = 0;
+                                panel_idx = last_settings_idx;
                             } else {
                                 active_panel = PlayerPanel::None;
                             }
@@ -1940,30 +1974,37 @@ fn main() {
                             if active_panel == PlayerPanel::Settings {
                                 match panel_idx {
                                     0 => {
+                                        last_settings_idx = 0;
                                         active_panel = PlayerPanel::Quality;
                                         panel_idx = QUALITIES.iter().position(|&h| h == cfg.max_video_height).unwrap_or(0);
                                     }
                                     1 => {
+                                        last_settings_idx = 1;
                                         active_panel = PlayerPanel::Captions;
                                         panel_idx = if subtitles_enabled { active_caption_idx.map(|i| i + 1).unwrap_or(0) } else { 0 };
                                     }
                                     2 => {
+                                        last_settings_idx = 2;
                                         active_panel = PlayerPanel::AudioQuality;
                                         panel_idx = audio_quality_idx;
                                     }
                                     3 => {
+                                        last_settings_idx = 3;
                                         active_panel = PlayerPanel::AudioTrack;
                                         panel_idx = active_audio_idx;
                                     }
                                     4 => {
+                                        last_settings_idx = 4;
                                         active_panel = PlayerPanel::Speed;
                                         panel_idx = SPEEDS.iter().position(|&s| (s - player.speed).abs() < 0.01).unwrap_or(0);
                                     }
                                     5 => {
+                                        last_settings_idx = 5;
                                         active_panel = PlayerPanel::Loop;
                                         panel_idx = if matches!(loop_mode, LoopMode::Off) { 0 } else { 1 };
                                     }
                                     6 => {
+                                        last_settings_idx = 6;
                                         active_panel = PlayerPanel::SleepTimer;
                                         panel_idx = SleepTimerPreset::ALL.iter().position(|&p| p == sleep_timer_preset).unwrap_or(0);
                                     }
@@ -1990,6 +2031,7 @@ fn main() {
                                         }
                                     }
                                     8 => {
+                                        last_settings_idx = 8;
                                         active_panel = PlayerPanel::SponsorBlock;
                                         panel_idx = 0;
                                     }
@@ -2016,6 +2058,33 @@ fn main() {
                                         sb_toast = Some((format!("Макс. частота кадров: {} fps", cfg.max_video_fps), Instant::now()));
                                     }
                                     _ => {}
+                                }
+                            } else if active_panel == PlayerPanel::Description {
+                                if panel_idx == 0 {
+                                    if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
+                                        active_panel = PlayerPanel::None;
+                                        sb_toast = Some(("Открытие канала...".into(), Instant::now()));
+                                        let it = innertube.clone();
+                                        let tx = msg_tx.clone();
+                                        std::thread::spawn(move || {
+                                            let res = it.browse_channel(&cid, None).map_err(|e| e.to_string());
+                                            let _ = tx.send(AsyncMsg::ChannelLoaded(res));
+                                        });
+                                    }
+                                } else if let Some(ref w) = active_watch {
+                                    let lines = rusttube_ui::panels::description_lines(&w.description);
+                                    if let Some(line) = lines.get(panel_idx - 1) {
+                                        if let Some(secs) = rusttube_ui::panels::parse_description_timestamp(line) {
+                                            let _ = player.seek_absolute(secs);
+                                            let total = secs.max(0.0) as u64;
+                                            let ts = if total >= 3600 {
+                                                format!("{}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60)
+                                            } else {
+                                                format!("{}:{:02}", total / 60, total % 60)
+                                            };
+                                            sb_toast = Some((format!("Переход к {}", ts), Instant::now()));
+                                        }
+                                    }
                                 }
                             } else {
                                 apply_panel_selection(
@@ -2737,24 +2806,30 @@ fn main() {
                                 });
                             }
                             11 => {
-                                cfg.web_remote_enabled = true;
+                                cfg.web_remote_enabled = !cfg.web_remote_enabled;
                                 let _ = cfg.save(&cfg_path);
-                                if web_remote_server.is_none() {
-                                    let tx_rem = msg_tx.clone();
-                                    if let Ok(srv) = devmode::LocalPairingServer::start_with_remote(move |cmd| {
-                                        let _ = tx_rem.send(AsyncMsg::RemoteCmd(cmd));
-                                    }) {
-                                        web_remote_server = Some(srv);
-                                    }
-                                }
-                                if let Some(ref srv) = web_remote_server {
-                                    devmode_modal_info = Some(DevModeModalInfo {
-                                        local_url: srv.local_url.clone(),
-                                        status_text: "Откройте адрес на телефоне в той же Wi-Fi сети".into(),
-                                        is_web_remote: true,
-                                    });
+                                if !cfg.web_remote_enabled {
+                                    web_remote_server = None;
+                                    devmode_modal_info = None;
+                                    sb_toast = Some(("Веб-пульт выключен".into(), Instant::now()));
                                 } else {
-                                    sb_toast = Some(("Не удалось запустить веб-пульт".into(), Instant::now()));
+                                    if web_remote_server.is_none() {
+                                        let tx_rem = msg_tx.clone();
+                                        if let Ok(srv) = devmode::LocalPairingServer::start_with_remote(move |cmd| {
+                                            let _ = tx_rem.send(AsyncMsg::RemoteCmd(cmd));
+                                        }) {
+                                            web_remote_server = Some(srv);
+                                        }
+                                    }
+                                    if let Some(ref srv) = web_remote_server {
+                                        devmode_modal_info = Some(DevModeModalInfo {
+                                            local_url: srv.local_url.clone(),
+                                            status_text: "Откройте адрес на телефоне в той же Wi-Fi сети".into(),
+                                            is_web_remote: true,
+                                        });
+                                    } else {
+                                        sb_toast = Some(("Не удалось запустить веб-пульт".into(), Instant::now()));
+                                    }
                                 }
                             }
                             12 => {
