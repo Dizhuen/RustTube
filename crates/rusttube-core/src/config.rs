@@ -2,6 +2,7 @@
 
 use crate::i18n::Language;
 use crate::json::JsonValue;
+use crate::models::SleepScreenFilter;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -211,6 +212,53 @@ impl SubtitleConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SleepModeConfig {
+    pub enabled: bool,
+    pub screen_filter: SleepScreenFilter,
+    /// 0 = off, else TV volume ceiling (5, 10, 15, 20, 25, 30)
+    pub volume_cap: u8,
+    /// 0 = off, else TV backlight ceiling % (10, 20, 30, 40, 50, 60)
+    pub brightness_cap: u8,
+    /// Disables dynamic contrast / local dimming / auto energy saving and locks backlight static
+    pub fixed_video_brightness: bool,
+}
+
+impl Default for SleepModeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            screen_filter: SleepScreenFilter::Warm,
+            volume_cap: 15,
+            brightness_cap: 30,
+            fixed_video_brightness: false,
+        }
+    }
+}
+
+impl SleepModeConfig {
+    pub const VOLUME_CAPS: [u8; 7] = [0, 5, 10, 15, 20, 25, 30];
+    pub const BRIGHTNESS_CAPS: [u8; 7] = [0, 10, 20, 30, 40, 50, 60];
+
+    pub fn next_volume_cap(cur: u8) -> u8 {
+        let pos = Self::VOLUME_CAPS.iter().position(|&v| v == cur).unwrap_or(0);
+        Self::VOLUME_CAPS[(pos + 1) % Self::VOLUME_CAPS.len()]
+    }
+
+    pub fn next_brightness_cap(cur: u8) -> u8 {
+        let pos = Self::BRIGHTNESS_CAPS.iter().position(|&v| v == cur).unwrap_or(0);
+        Self::BRIGHTNESS_CAPS[(pos + 1) % Self::BRIGHTNESS_CAPS.len()]
+    }
+
+    pub fn volume_cap_label(&self) -> String {
+        if self.volume_cap == 0 { "Выкл".into() } else { format!("до {}", self.volume_cap) }
+    }
+
+    pub fn brightness_cap_label(&self) -> String {
+        if self.brightness_cap == 0 { "Выкл".into() } else { format!("до {}%", self.brightness_cap) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     pub language: Language,
@@ -235,6 +283,7 @@ pub struct AppConfig {
     pub abr_enabled: bool,
     pub ryd_enabled: bool,
     pub dearrow_enabled: bool,
+    pub sleep_mode: SleepModeConfig,
 }
 
 impl Default for AppConfig {
@@ -262,6 +311,7 @@ impl Default for AppConfig {
             abr_enabled: true,
             ryd_enabled: true,
             dearrow_enabled: false,
+            sleep_mode: SleepModeConfig::default(),
         }
     }
 }
@@ -411,6 +461,18 @@ impl AppConfig {
                 if let Some(sp) = v.get("default_playback_speed").and_then(JsonValue::as_f64) {
                     cfg.default_playback_speed = finite_clamp(sp as f32, 1.0, 0.25, 2.0);
                 }
+                if let Some(sf) = v.get("sleep_screen_filter").and_then(JsonValue::as_str) {
+                    cfg.sleep_mode.screen_filter = SleepScreenFilter::from_str(sf);
+                }
+                if let Some(vc) = v.get("sleep_volume_cap").and_then(JsonValue::as_u64) {
+                    cfg.sleep_mode.volume_cap = (vc as u8).min(60);
+                }
+                if let Some(bc) = v.get("sleep_brightness_cap").and_then(JsonValue::as_u64) {
+                    cfg.sleep_mode.brightness_cap = (bc as u8).min(100);
+                }
+                if let Some(fb) = v.get("sleep_fixed_video_brightness").and_then(JsonValue::as_bool) {
+                    cfg.sleep_mode.fixed_video_brightness = fb;
+                }
                 cfg
             }).unwrap_or_default(),
             Err(_) => Self::default(),
@@ -461,6 +523,10 @@ impl AppConfig {
             ("abr_enabled", JsonValue::Bool(self.abr_enabled)),
             ("ryd_enabled", JsonValue::Bool(self.ryd_enabled)),
             ("dearrow_enabled", JsonValue::Bool(self.dearrow_enabled)),
+            ("sleep_screen_filter", JsonValue::String(self.sleep_mode.screen_filter.as_str().into())),
+            ("sleep_volume_cap", JsonValue::Number(self.sleep_mode.volume_cap as f64)),
+            ("sleep_brightness_cap", JsonValue::Number(self.sleep_mode.brightness_cap as f64)),
+            ("sleep_fixed_video_brightness", JsonValue::Bool(self.sleep_mode.fixed_video_brightness)),
         ]);
         crate::storage::atomic_write_private(path, root.to_json_string().as_bytes())
     }

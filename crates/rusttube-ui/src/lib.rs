@@ -1248,6 +1248,19 @@ pub mod screens {
                 dl.text_clipped(bx + 32.0, 1002.0, 20.0, TEXT_PRIMARY, true, msg, bw - 64.0);
             }
         }
+
+        // Subtle warm/night UI tint when Sleep Mode is enabled (never adds milky grey veil in B&W modes;
+        // real hardware TV B&W + W40/W50 + backlight lock run via com.webos.settingsservice).
+        if cfg.sleep_mode.enabled && !matches!(nav.screen, ActiveScreen::Splash) {
+            let tint = match cfg.sleep_mode.screen_filter {
+                rusttube_core::models::SleepScreenFilter::Warm => Some([0xFF, 0xA8, 0x38, 18]),
+                rusttube_core::models::SleepScreenFilter::RedShift => Some([0xE6, 0x2E, 0x10, 40]),
+                _ => None,
+            };
+            if let Some(col) = tint {
+                dl.rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, col);
+            }
+        }
     }
 
     fn draw_splash(dl: &mut DrawList, progress: f32) {

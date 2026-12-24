@@ -297,18 +297,25 @@ pub enum SleepTimerPreset {
     Min30,
     Min45,
     Min60,
+    Min90,
     EndOfVideo,
 }
 
 impl SleepTimerPreset {
-    pub const ALL: [SleepTimerPreset; 6] = [
+    pub const ALL: [SleepTimerPreset; 7] = [
         SleepTimerPreset::Off,
         SleepTimerPreset::Min15,
         SleepTimerPreset::Min30,
         SleepTimerPreset::Min45,
         SleepTimerPreset::Min60,
+        SleepTimerPreset::Min90,
         SleepTimerPreset::EndOfVideo,
     ];
+
+    pub fn next(self) -> Self {
+        let pos = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(pos + 1) % Self::ALL.len()]
+    }
 
     pub fn label_ru(self) -> &'static str {
         match self {
@@ -317,6 +324,7 @@ impl SleepTimerPreset {
             SleepTimerPreset::Min30 => "30 минут",
             SleepTimerPreset::Min45 => "45 минут",
             SleepTimerPreset::Min60 => "60 минут",
+            SleepTimerPreset::Min90 => "90 минут",
             SleepTimerPreset::EndOfVideo => "До конца видео",
         }
     }
@@ -327,7 +335,62 @@ impl SleepTimerPreset {
             SleepTimerPreset::Min30 => Some(30 * 60),
             SleepTimerPreset::Min45 => Some(45 * 60),
             SleepTimerPreset::Min60 => Some(60 * 60),
+            SleepTimerPreset::Min90 => Some(90 * 60),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepScreenFilter {
+    Off,
+    Warm,
+    RedShift,
+    Grayscale,
+    WarmGrayscale,
+}
+
+impl SleepScreenFilter {
+    pub const ALL: [SleepScreenFilter; 5] = [
+        SleepScreenFilter::Off,
+        SleepScreenFilter::Warm,
+        SleepScreenFilter::RedShift,
+        SleepScreenFilter::Grayscale,
+        SleepScreenFilter::WarmGrayscale,
+    ];
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "warm" => SleepScreenFilter::Warm,
+            "red_shift" => SleepScreenFilter::RedShift,
+            "grayscale" => SleepScreenFilter::Grayscale,
+            "warm_grayscale" => SleepScreenFilter::WarmGrayscale,
+            _ => SleepScreenFilter::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SleepScreenFilter::Off => "off",
+            SleepScreenFilter::Warm => "warm",
+            SleepScreenFilter::RedShift => "red_shift",
+            SleepScreenFilter::Grayscale => "grayscale",
+            SleepScreenFilter::WarmGrayscale => "warm_grayscale",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let pos = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ALL[(pos + 1) % Self::ALL.len()]
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            SleepScreenFilter::Off => "Выкл",
+            SleepScreenFilter::Warm => "Тёплый (W40)",
+            SleepScreenFilter::RedShift => "Ночной красный",
+            SleepScreenFilter::Grayscale => "Чёрно-белый",
+            SleepScreenFilter::WarmGrayscale => "Тёплый Ч/Б",
         }
     }
 }

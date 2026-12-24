@@ -45,7 +45,7 @@ impl PlayerPanel {
             PlayerPanel::Settings => "Настройки",
             PlayerPanel::AudioQuality => "← Аудио",
             PlayerPanel::Loop => "← Повтор",
-            PlayerPanel::SleepTimer => "← Таймер сна",
+            PlayerPanel::SleepTimer => "← Режим сна",
         }
     }
 }
@@ -546,7 +546,7 @@ pub fn draw_player_panel(
                 (IconKind::Globe, "Звуковая дорожка", audio_track_val.to_string(), true),
                 (IconKind::Play, "Скорость воспроизведения", speed_val, true),
                 (IconKind::Playlist, "Повтор", loop_val.to_string(), true),
-                (IconKind::Pause, "Таймер сна", sleep_val, true),
+                (IconKind::Pause, "Режим сна", sleep_val, true),
                 (IconKind::Music, "Только аудио", audio_only_val, false),
                 (IconKind::Shield, "SponsorBlock", sb_val, true),
                 (IconKind::Settings, "Кодек видео", codec_val, false),
@@ -584,16 +584,61 @@ pub fn draw_player_panel(
             }
         }
         PlayerPanel::SleepTimer => {
-            for (i, preset) in SleepTimerPreset::ALL.iter().enumerate() {
-                draw_panel_row(
-                    dl,
-                    px + 28.0,
-                    start_y + i as f32 * row_h,
-                    pw - 56.0,
-                    preset.label_ru(),
-                    pd.sleep_timer_idx == i,
-                    pd.selected_idx == i,
-                );
+            let sm = cfg.sleep_mode;
+            let timer_val = pd
+                .sleep_timer_label
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    SleepTimerPreset::ALL
+                        .get(pd.sleep_timer_idx)
+                        .copied()
+                        .unwrap_or(SleepTimerPreset::Off)
+                        .label_ru()
+                        .to_string()
+                });
+            let rows: [(&str, String); 6] = [
+                ("Режим сна", if sm.enabled { "Вкл".into() } else { "Выкл".into() }),
+                ("Таймер сна", timer_val),
+                ("Фильтр экрана", sm.screen_filter.label_ru().into()),
+                ("Потолок громкости", sm.volume_cap_label()),
+                ("Потолок яркости", sm.brightness_cap_label()),
+                ("Фикс. яркость видео", if sm.fixed_video_brightness { "Вкл".into() } else { "Выкл".into() }),
+            ];
+            for (i, (title, val)) in rows.iter().enumerate() {
+                let x = px + 28.0;
+                let y = start_y + i as f32 * row_h;
+                let w = pw - 56.0;
+                let focused = pd.selected_idx == i;
+                let bg = if focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
+                let fg_title = if focused { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+                let fg_val = if focused {
+                    [0x22, 0x22, 0x22, 0xFF]
+                } else if (i == 0 && sm.enabled) || (i == 5 && sm.fixed_video_brightness) {
+                    [0x76, 0xE0, 0x8C, 0xFF]
+                } else {
+                    [0xB8, 0xB8, 0xB8, 0xFF]
+                };
+                dl.rounded_rect(x, y, w, 58.0, 12.0, bg, None);
+                dl.text(x + 20.0, y + 17.0, 21.0, fg_title, true, *title);
+                let vw = measure_text(val, 19.0, true);
+                dl.text(x + w - 20.0 - vw, y + 18.0, 19.0, fg_val, true, val);
+            }
+
+            // Helpful note card explaining fixed video brightness & hardware restore
+            let note_x = px + 28.0;
+            let note_y = start_y + rows.len() as f32 * row_h + 18.0;
+            let note_w = pw - 56.0;
+            let note_h = 164.0;
+            dl.rounded_rect(note_x, note_y, note_w, note_h, 14.0, [0x14, 0x14, 0x14, 0xFF], Some((1.0, DIVIDER)));
+            dl.text(note_x + 18.0, note_y + 16.0, 18.0, TEXT_PRIMARY, true, "Фиксированная яркость видео");
+            let note_lines = [
+                "Отключает динамический контраст, авто-подсветку",
+                "и локальное затемнение ТВ, фиксируя уровень LED.",
+                "Нагрев подсветки не скачет — пластик не трещит.",
+                "При выключении настройки ТВ вернутся обратно.",
+            ];
+            for (li, line) in note_lines.iter().enumerate() {
+                dl.text_clipped(note_x + 18.0, note_y + 48.0 + li as f32 * 26.0, 16.5, TEXT_SECONDARY, false, *line, note_w - 36.0);
             }
         }
         PlayerPanel::None => {}

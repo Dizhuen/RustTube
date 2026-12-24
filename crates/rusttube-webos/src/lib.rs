@@ -3,6 +3,7 @@
 //! branchless shaders, frustum culling, GL state cache, SVG icon atlas, Roboto font atlas) & Magic Remote keymap.
 
 pub mod ndl;
+pub mod sleep;
 pub mod starfish;
 use rusttube_core::cache::ByteBoundedLru;
 use rusttube_core::error::{Error, Result};

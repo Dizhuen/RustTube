@@ -351,6 +351,47 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     build_frame(&mut dl, &nav_w, cfg, &feed, "", Some(&watch_desc), &extra_desc);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("12_watch_description.png")).unwrap();
 
+    // 9c. Watch screen with full Sleep Mode panel open (720p audit)
+    let mut cfg_sleep = cfg.clone();
+    cfg_sleep.sleep_mode.enabled = true;
+    cfg_sleep.sleep_mode.screen_filter = rusttube_core::models::SleepScreenFilter::Warm;
+    cfg_sleep.sleep_mode.volume_cap = 15;
+    cfg_sleep.sleep_mode.brightness_cap = 25;
+    cfg_sleep.sleep_mode.fixed_video_brightness = true;
+    let panel_sleep = PanelData {
+        panel: PlayerPanel::SleepTimer,
+        selected_idx: 5,
+        speed: 1.0,
+        loop_mode: LoopMode::Off,
+        active_caption_idx: Some(0),
+        active_quality_height: 1080,
+        active_audio_idx: 0,
+        subtitles_enabled: true,
+        audio_quality_idx: 0, sleep_timer_label: Some("30м"), sleep_timer_idx: 2, audio_only: false, ryd_dislikes_text: None, autoplay_next_video: None, autoplay_focus_btn: 0, autoplay_progress: 0.0, abr_kbps: 12500,
+        comments: &[],
+        live_chat: &[],
+        show_up_next: false,
+        up_next_idx: 0,
+        autoplay_countdown: None,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        buffered_secs: 690.0,
+        is_liked: false,
+        is_disliked: false,
+        is_watch_later: false,
+        position_secs: 215.0,
+        is_subscribed: false,
+    };
+    let extra_sleep = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        panel_data: Some(panel_sleep),
+        sleep_timer_label: Some("Вкл • 30м"),
+        ..FrameExtra::default()
+    };
+    build_frame(&mut dl, &nav_w, &cfg_sleep, &feed, "", Some(&watch_desc), &extra_sleep);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("13_watch_sleep_mode.png")).unwrap();
+
     // 10. Settings screen — Animations tab
     let mut nav_set_anim = NavigationState::default();
     nav_set_anim.active_section = NavSection::Settings;
