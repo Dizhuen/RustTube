@@ -268,13 +268,13 @@ pub fn draw_player_panel(
                     dl.text(text_x + 7.0, y + 46.0, 16.0, ts_fg, false, ts);
                     if is_playing {
                         let now_txt = "Сейчас";
-                        let nw = measure_text(now_txt, 15.0, true);
+                        let nw = measure_text(now_txt, 16.5, true);
                         let bw = nw + 16.0;
                         let bh = 24.0;
                         let bx = rx + rw - 12.0 - bw;
                         let by = y + ch_h - bh - 7.0;
                         dl.rounded_rect(bx, by, bw, bh, 6.0, YT_RED, None);
-                        dl.text(bx + 8.0, by + 4.0, 15.0, TEXT_PRIMARY, true, now_txt);
+                        dl.text(bx + 8.0, by + 3.0, 16.5, TEXT_PRIMARY, true, now_txt);
                     }
                 }
             }
@@ -336,18 +336,20 @@ pub fn draw_player_panel(
             dl.circle(card_x + 26.0, cy + 25.0, 16.0, YT_RED);
             let ch_init = info.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
             dl.text(card_x + 19.0, cy + 14.0, 18.0, TEXT_PRIMARY, true, ch_init);
-            if let Some(ref cid) = info.channel_id {
-                dl.image(format!("av:{}", cid), card_x + 10.0, cy + 9.0, 32.0, 32.0, 16.0);
+            if info.channel_avatar_url.is_some() {
+                if let Some(ref cid) = info.channel_id {
+                    dl.image(format!("av:{}", cid), card_x + 10.0, cy + 9.0, 32.0, 32.0, 16.0);
+                }
             }
             dl.text(card_x + 54.0, cy + 14.0, 20.0, TEXT_PRIMARY, true, truncate_str(&info.channel_name, 28));
             if ch_focused && info.channel_id.is_some() {
                 let cue = "Канал ›";
-                let cw = measure_text(cue, 16.0, true);
-                dl.text(card_x + card_w - 16.0 - cw, cy + 16.0, 16.0, TEXT_SECONDARY, true, cue);
+                let cw = measure_text(cue, 17.0, true);
+                dl.text(card_x + card_w - 16.0 - cw, cy + 15.0, 17.0, TEXT_SECONDARY, true, cue);
             }
             cy += 64.0;
 
-            // 3-column YouTube TV metric strip
+            // 3-column YouTube TV metric strip (auto-fit font so full date fits without clipping)
             let col_gap = 10.0;
             let col_w = (card_w - col_gap * 2.0) / 3.0;
             let likes_val = info.like_count_text.as_deref().unwrap_or("—");
@@ -367,18 +369,33 @@ pub fn draw_player_panel(
             let metrics = [
                 (likes_val, "Лайки"),
                 (views_val.as_str(), "Просмотры"),
-                (date_val, "Дата публикации"),
+                (date_val, "Опубликовано"),
             ];
             for (mi, &(val, lbl)) in metrics.iter().enumerate() {
                 let mx = card_x + mi as f32 * (col_w + col_gap);
-                dl.rounded_rect(mx, cy, col_w, 66.0, 12.0, [0x22, 0x22, 0x22, 0xFF], None);
-                dl.text(mx + 14.0, cy + 12.0, 21.0, TEXT_PRIMARY, true, truncate_str(val, 12));
-                dl.text(mx + 14.0, cy + 40.0, 15.0, TEXT_SECONDARY, false, lbl);
+                dl.rounded_rect(mx, cy, col_w, 72.0, 12.0, [0x22, 0x22, 0x22, 0xFF], None);
+                let inner_w = col_w - 16.0;
+                let mut val_fs = 20.0_f32;
+                let mut vtw = measure_text(val, val_fs, true);
+                if vtw > inner_w {
+                    val_fs = 17.5;
+                    vtw = measure_text(val, val_fs, true);
+                }
+                if vtw > inner_w {
+                    val_fs = 16.0;
+                    vtw = measure_text(val, val_fs, true);
+                }
+                let vx = mx + ((col_w - vtw.min(inner_w)) * 0.5).max(8.0);
+                let vy = cy + 12.0 + (20.0 - val_fs) * 0.4;
+                dl.text_clipped(vx, vy, val_fs, TEXT_PRIMARY, true, val, inner_w);
+                let ltw = measure_text(lbl, 16.5, false);
+                let lx = mx + ((col_w - ltw.min(inner_w)) * 0.5).max(8.0);
+                dl.text_clipped(lx, cy + 43.0, 16.5, TEXT_SECONDARY, false, lbl, inner_w);
             }
-            cy += 80.0;
+            cy += 84.0;
 
             // Scrollable description card
-            let desc_h = 336.0;
+            let desc_h = 332.0;
             dl.rounded_rect(card_x, cy, card_w, desc_h, 14.0, [0x20, 0x20, 0x20, 0xFF], Some((1.0, DIVIDER)));
             let desc_lines = description_lines(&info.description);
             let visible_rows = 11usize;
@@ -432,11 +449,12 @@ pub fn draw_player_panel(
                 format!("ID: {}  •  Клиент: {}", info.video_id, prof_lbl),
                 format!("Видео: {} ({}x{}@{}fps)", vstream.map(|s| s.codec.as_str()).unwrap_or("H.264"), vstream.map(|s| s.width).unwrap_or(1920), vstream.map(|s| s.height).unwrap_or(1080), vstream.map(|s| s.fps).unwrap_or(30)),
                 format!("Аудио: {} ({} kbps)  •  Сеть: {}", astream.map(|s| s.codec.as_str()).unwrap_or("AAC"), astream.map(|s| s.bitrate / 1000).unwrap_or(128), abr_txt),
-                format!("Буфер: {:.1} с  •  Скорость: {}x  •  {}", pd.buffered_secs, pd.speed, pd.backend_name),
+                format!("Буфер: {:.1} с  •  Скорость: {}x", pd.buffered_secs, pd.speed),
                 format!("Потоки: {}V / {}A  •  Субтитры: {}", info.video_streams.len(), info.audio_streams.len(), info.captions.len()),
+                format!("Движок: {}", pd.backend_name),
             ];
             for (i, line) in stats.iter().enumerate() {
-                dl.text(card_x + 18.0, sy + 46.0 + i as f32 * 26.0, 16.0, TEXT_SECONDARY, false, truncate_str(line, 54));
+                dl.text_clipped(card_x + 18.0, sy + 46.0 + i as f32 * 26.0, 17.5, TEXT_SECONDARY, false, line, card_w - 36.0);
             }
         }
         PlayerPanel::SponsorBlock => {

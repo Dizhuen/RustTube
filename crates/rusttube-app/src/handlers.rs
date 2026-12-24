@@ -377,6 +377,7 @@ pub(crate) fn start_video_watch(
         title: item.title.clone(),
         channel_name: item.channel_name.clone(),
         channel_id: item.channel_id.clone(),
+        channel_avatar_url: item.channel_avatar_url.clone(),
         description: String::new(),
         length_secs: item.duration_secs.unwrap_or(0) as f64,
         view_count: None,

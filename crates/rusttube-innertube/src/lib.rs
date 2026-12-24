@@ -1003,4 +1003,47 @@ mod p0_innertube_tests {
         let client_err = InnerTubeClient::new(mock_err, Language::Ru, "RU");
         assert!(client_err.refresh_access_token("cid", "csec", "old_rt").is_err());
     }
+
+    #[test]
+    fn test_collect_primary_info_extracts_description_and_avatar_from_next() {
+        let json_str = r#"{
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "results": {
+                        "results": {
+                            "contents": [
+                                {
+                                    "videoPrimaryInfoRenderer": {
+                                        "dateText": { "simpleText": "18 дек. 2025 г." }
+                                    }
+                                },
+                                {
+                                    "videoSecondaryInfoRenderer": {
+                                        "owner": {
+                                            "videoOwnerRenderer": {
+                                                "thumbnail": {
+                                                    "thumbnails": [
+                                                        { "url": "https://yt3.ggpht.com/s48=c-k-c0x00ffffff-no-rj" },
+                                                        { "url": "https://yt3.ggpht.com/s176=c-k-c0x00ffffff-no-rj" }
+                                                    ]
+                                                }
+                                            }
+                                        },
+                                        "attributedDescription": {
+                                            "content": "00:00 Вступление\n01:30 Основная часть\nПолное описание ролика."
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let val = JsonValue::parse(json_str).unwrap();
+        let (_views, _likes, date, desc, avatar) = parser::collect_primary_info(&val);
+        assert_eq!(date.as_deref(), Some("18 дек. 2025 г."));
+        assert!(desc.as_deref().unwrap_or("").contains("Полное описание ролика."));
+        assert_eq!(avatar.as_deref(), Some("https://yt3.ggpht.com/s176=c-k-c0x00ffffff-no-rj"));
+    }
 }

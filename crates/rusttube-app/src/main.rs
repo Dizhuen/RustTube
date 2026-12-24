@@ -564,6 +564,9 @@ fn main() {
                                 playback_started_at = Instant::now();
                                 first_watchtime_sent = false;
                                 if let Some(ref card) = active_video_item { if (info.title.is_empty() || info.title == vid) && !card.title.is_empty() { info.title = card.title.clone(); } if info.channel_name.is_empty() && !card.channel_name.is_empty() { info.channel_name = card.channel_name.clone(); } }
+                                if let (Some(ref cid), Some(ref av)) = (info.channel_id.as_ref(), info.channel_avatar_url.as_ref()) {
+                                    thumb_loader.enqueue_image_url(format!("av:{}", cid), (*av).clone(), 160, 160, &mut queued_thumbs);
+                                }
                                 active_watch = Some(info);
                                 save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                 if store.auth_tokens.is_some() {
@@ -2246,7 +2249,7 @@ fn main() {
                     RemoteKey::Up | RemoteKey::Down if !was_osd_visible => {
                         osd_force_hidden = false;
                         last_osd_activity = Instant::now();
-                        nav.focus = FocusZone::PlayerControls { button: 3 };
+                        nav.focus = FocusZone::PlayerControls { button: 4 };
                         continue;
                     }
                     RemoteKey::Left if !was_osd_visible || matches!(nav.focus, FocusZone::PlayerSeekbar) => {
@@ -2401,8 +2404,21 @@ fn main() {
                     RemoteKey::Select => {
                         if let FocusZone::PlayerControls { button } = nav.focus {
                             match button {
-                            0 => { active_panel = PlayerPanel::Description; panel_idx = 0; }
-                            1 => {
+                            0 => {
+                                if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
+                                    sb_toast = Some(("Открытие канала...".into(), Instant::now()));
+                                    let it = innertube.clone();
+                                    let tx = msg_tx.clone();
+                                    std::thread::spawn(move || {
+                                        let res = it.browse_channel(&cid, None).map_err(|e| e.to_string());
+                                        let _ = tx.send(AsyncMsg::ChannelLoaded(res));
+                                    });
+                                } else {
+                                    sb_toast = Some(("ID канала недоступен".into(), Instant::now()));
+                                }
+                            }
+                            1 => { active_panel = PlayerPanel::Description; panel_idx = 0; }
+                            2 => {
                                 if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
                                     let ch_name = active_watch.as_ref().map(|w| w.channel_name.clone()).unwrap_or_default();
                                     let subbed = store.toggle_subscribe(&cid, &ch_name);
@@ -2414,7 +2430,7 @@ fn main() {
                                     sb_toast = Some(("ID канала недоступен".into(), Instant::now()));
                                 }
                             }
-                            2 => {
+                            3 => {
                                 if let Some(prev_entry) = store.history.get(1).cloned() {
                                     save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                     start_video_watch(
@@ -2429,8 +2445,8 @@ fn main() {
                                     );
                                 }
                             }
-                            3 => { let _ = player.toggle_play_pause(); }
-                            4 => {
+                            4 => { let _ = player.toggle_play_pause(); }
+                            5 => {
                                 if let Some(next_item) = advance_queue(&watch_queue, &mut watch_queue_idx, loop_mode) {
                                     save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                                     start_video_watch(
@@ -2445,7 +2461,7 @@ fn main() {
                                     );
                                 }
                             }
-                            5 => {
+                            6 => {
                                 if store.auth_tokens.is_none() {
                                     sb_toast = Some(("Войдите в аккаунт Google для оценки видео".into(), Instant::now()));
                                 } else if let Some(item) = active_video_item.clone() {
@@ -2457,7 +2473,7 @@ fn main() {
                                     sb_toast = Some((if liked { "Отмечено «Нравится»" } else { "Отметка «Нравится» снята" }.into(), Instant::now()));
                                 }
                             }
-                            6 => {
+                            7 => {
                                 if store.auth_tokens.is_none() {
                                     sb_toast = Some(("Войдите в аккаунт Google для оценки видео".into(), Instant::now()));
                                 } else if let Some(item) = active_video_item.clone() {
@@ -2469,12 +2485,12 @@ fn main() {
                                     sb_toast = Some((if is_disliked { "Отмечено «Не нравится»" } else { "Оценка снята" }.into(), Instant::now()));
                                 }
                             }
-                            7 => {
+                            8 => {
                                 let is_live = active_watch.as_ref().map(|w| w.is_live).unwrap_or(false);
                                 active_panel = if is_live { PlayerPanel::LiveChat } else { PlayerPanel::Comments };
                                 panel_idx = 0;
                             }
-                            8 => {
+                            9 => {
                                 subtitles_enabled = !subtitles_enabled;
                                 if subtitles_enabled {
                                     if let Some(ref info) = active_watch {
@@ -2502,7 +2518,7 @@ fn main() {
                                     }
                                 }
                             }
-                            9 => {
+                            10 => {
                                 if let Some(item) = active_video_item.clone() {
                                     let added = store.toggle_watch_later(item.clone());
                                     let it = innertube.clone();
@@ -2513,7 +2529,7 @@ fn main() {
                                     sb_toast = Some((if added { "Добавлено в «Смотреть позже»" } else { "Удалено из «Смотреть позже»" }.into(), Instant::now()));
                                 }
                             }
-                            10 => { active_panel = PlayerPanel::Settings; panel_idx = 0; }
+                            11 => { active_panel = PlayerPanel::Settings; panel_idx = 0; }
                             _ => {}
                      
                             }
@@ -3376,6 +3392,8 @@ last_osd_activity = Instant::now();
         if !needs_redraw && !watch_dirty && !animating && !splash_active && !fading_textures && seek_preview_secs.is_none() && select_hold_start.is_none() {
             let wait_ms = if has_active_work {
                 16
+            } else if is_playing && subtitles_enabled {
+                25
             } else if on_video_screen {
                 100
             } else {

@@ -233,6 +233,15 @@ impl InnerTubeClient {
             if info.view_count.is_none() { info.view_count = next.view_count; }
             if info.like_count_text.is_none() { info.like_count_text = next.like_count_text; }
             if info.publish_date.is_none() { info.publish_date = next.publish_date; }
+            if info.channel_avatar_url.is_none() { info.channel_avatar_url = next.channel_avatar_url; }
+            if let Some(desc) = next.description {
+                if info.description.trim().is_empty() || desc.len() > info.description.len() {
+                    info.description = desc;
+                    if info.chapters.is_empty() {
+                        info.chapters = crate::parser::parse_chapters_from_description(&info.description);
+                    }
+                }
+            }
             if let (Some(tok), Some(li)) = (next.live_chat_token, info.live_info.as_mut()) {
                 li.live_chat_continuation = Some(tok);
             }
@@ -712,8 +721,8 @@ impl InnerTubeClient {
         collect_chapters(&root, &mut chapters);
         let comments_token = find_continuation_for(&root, "comment");
         let live_chat_token = find_live_chat_token(&root);
-        let (view_count, like_count_text, publish_date) = collect_primary_info(&root);
-        Ok(NextDetails { related, chapters, comments_token, live_chat_token, view_count, like_count_text, publish_date })
+        let (view_count, like_count_text, publish_date, description, channel_avatar_url) = collect_primary_info(&root);
+        Ok(NextDetails { related, chapters, comments_token, live_chat_token, view_count, like_count_text, publish_date, description, channel_avatar_url })
     }
 
     pub fn fetch_search_suggestions(&self, query: &str) -> Vec<String> {

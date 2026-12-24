@@ -469,7 +469,7 @@ pub mod navigation {
             self.focus = match next {
                 ActiveScreen::Splash => FocusZone::ShelfCard { shelf: 0, card: 0 },
                 ActiveScreen::AccountPicker => FocusZone::AccountPickerAvatar { index: 0 },
-                ActiveScreen::Watch => FocusZone::PlayerControls { button: 3 },
+                ActiveScreen::Watch => FocusZone::PlayerControls { button: 4 },
                 ActiveScreen::Browse(NavSection::Search) => FocusZone::SearchKeyboard { row: 0, col: 0 },
                 ActiveScreen::Browse(NavSection::Settings) => FocusZone::SettingsList { index: 0 },
                 _ => FocusZone::ShelfCard { shelf: 0, card: 0 },
@@ -802,13 +802,13 @@ pub mod navigation {
                     _ => {}
                 },
                 FocusZone::PlayerSeekbar => match key {
-                    RemoteKey::Down => self.focus = FocusZone::PlayerControls { button: 3 },
+                    RemoteKey::Down => self.focus = FocusZone::PlayerControls { button: 4 },
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
                 },
                 FocusZone::PlayerControls { button } => match key {
                     RemoteKey::Left if button > 0 => self.focus = FocusZone::PlayerControls { button: button - 1 },
-                    RemoteKey::Right if button < 10 => self.focus = FocusZone::PlayerControls { button: button + 1 },
+                    RemoteKey::Right if button < 11 => self.focus = FocusZone::PlayerControls { button: button + 1 },
                     RemoteKey::Up => self.focus = FocusZone::PlayerSeekbar,
                     RemoteKey::Back => { self.pop_screen(); }
                     _ => {}
@@ -1893,11 +1893,15 @@ pub mod screens {
             let sh_col: Rgba = [0, 0, 0, ((txt_a as f32) * 0.85) as u8];
             let base_y = 972.0 - osd_t * 324.0 + extra.anim.map(|a| a.sub_slide_y).unwrap_or(0.0);
             let mut lines: Vec<String> = Vec::with_capacity(3);
-            for raw in w.active_subtitle_lines.iter().copied() {
+            for raw in w.active_subtitle_lines.iter().copied().take(3) {
                 if lines.len() >= 3 { break; }
-                let (l1, l2) = wrap_two_lines(raw, fs, false, 1580.0);
-                if !l1.is_empty() { lines.push(l1); }
-                if !l2.is_empty() && lines.len() < 3 { lines.push(l2); }
+                if measure_text(raw, fs, false) > 1580.0 {
+                    let (l1, l2) = wrap_two_lines(raw, fs, false, 1580.0);
+                    if !l1.is_empty() { lines.push(l1); }
+                    if !l2.is_empty() && lines.len() < 3 { lines.push(l2); }
+                } else if !raw.is_empty() {
+                    lines.push(raw.to_string());
+                }
             }
             let pad_x = 22.0;
             let pad_y = 8.0;
@@ -1921,10 +1925,8 @@ pub mod screens {
                         dl.text_clipped(tx + 2.5, ty + 2.5, fs, sh_col, false, line, max_w);
                     }
                     1 => {
-                        dl.text_clipped(tx - 2.0, ty, fs, sh_col, false, line, max_w);
-                        dl.text_clipped(tx + 2.0, ty, fs, sh_col, false, line, max_w);
-                        dl.text_clipped(tx, ty - 2.0, fs, sh_col, false, line, max_w);
-                        dl.text_clipped(tx, ty + 2.0, fs, sh_col, false, line, max_w);
+                        dl.text_clipped(tx - 1.5, ty - 1.5, fs, sh_col, false, line, max_w);
+                        dl.text_clipped(tx + 1.5, ty + 1.5, fs, sh_col, false, line, max_w);
                     }
                     _ => {}
                 }
@@ -1999,11 +2001,7 @@ pub mod screens {
         let display_secs = w.seek_preview_secs.unwrap_or(w.position_secs);
         let is_scrubbing = w.seek_preview_secs.is_some();
         if !upnext_open && up_t < 0.25 {
-        let mut left_lbl = if w.info.is_live {
-            fmt_time(display_secs)
-        } else {
-            format!("{} / {}", fmt_time(display_secs), fmt_time(dur))
-        };
+        let mut left_lbl = fmt_time(display_secs);
         if let Some(active_ch) = w.info.chapters.iter().rev().find(|c| display_secs >= c.start_secs) {
             if !active_ch.title.is_empty() {
                 left_lbl.push_str(" • ");
@@ -2132,30 +2130,57 @@ pub mod screens {
             let glass_bg = mul_a([0x21, 0x21, 0x21, 188], ctrl_alpha);
             let glass_stroke = Some((1.5, mul_a([0xFF, 0xFF, 0xFF, 44], ctrl_alpha)));
 
-            let desc_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 0 });
+            // Button 0: Channel circular avatar button (official YouTube TV left edge)
+            let ch_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 0 });
+            let ch_r = 29.0 + if ch_foc { 3.5 * btn_pop } else { 0.0 };
+            let ch_cx = 84.0 + 29.0;
+            if ch_foc {
+                dl.circle(ch_cx, ctrl_cy, ch_r + 3.5, mul_a(FOCUS_RING, ctrl_alpha));
+            }
+            dl.circle(ch_cx, ctrl_cy, ch_r, mul_a(account_avatar_color(0, &w.info.channel_name), ctrl_alpha));
+            let ch_initial: String = w.info.channel_name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+            let init_w = measure_text(&ch_initial, 24.0, true);
+            dl.text(ch_cx - init_w * 0.5, ctrl_cy - 13.0, 24.0, mul_a(TEXT_PRIMARY, ctrl_alpha), true, ch_initial);
+            if w.info.channel_avatar_url.is_some() {
+                if let Some(ref cid) = w.info.channel_id {
+                    dl.image(format!("av:{}", cid), ch_cx - ch_r, ctrl_cy - ch_r, ch_r * 2.0, ch_r * 2.0, ch_r);
+                }
+            }
+            if ch_foc {
+                let ch_tip = if w.info.channel_name.is_empty() { "Канал" } else { w.info.channel_name.as_str() };
+                let tip_w = (measure_text(ch_tip, 19.0, true) + 28.0).min(280.0);
+                let tip_x = (ch_cx - tip_w * 0.5).max(60.0);
+                let tip_y = ctrl_cy + 38.0 + (1.0 - focus_pop_raw) * 6.0;
+                let tip_a = ctrl_alpha * focus_pop_raw;
+                dl.rounded_rect(tip_x, tip_y, tip_w, 34.0, 17.0, mul_a(BG_TOAST, tip_a), None);
+                dl.text_clipped(tip_x + 14.0, tip_y + 7.0, 19.0, mul_a(TEXT_PRIMARY, tip_a), true, ch_tip, tip_w - 28.0);
+            }
+
+            let desc_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 1 });
             let desc_pad = if desc_foc { 3.0 * btn_pop } else { 0.0 };
             let desc_w = 186.0;
             let desc_h = 58.0;
-            dl.rounded_rect(84.0 - desc_pad, ctrl_cy - desc_h * 0.5 - desc_pad * 0.6, desc_w + desc_pad * 2.0, desc_h + desc_pad * 1.2, 29.0,
+            let desc_x = 84.0 + 58.0 + 14.0;
+            dl.rounded_rect(desc_x - desc_pad, ctrl_cy - desc_h * 0.5 - desc_pad * 0.6, desc_w + desc_pad * 2.0, desc_h + desc_pad * 1.2, 29.0,
                 if desc_foc { mul_a(BG_CHIP_ACTIVE, ctrl_alpha) } else { glass_bg },
                 if desc_foc { Some((3.0, mul_a(FOCUS_RING, ctrl_alpha))) } else { glass_stroke });
             let d_tw = measure_text("Описание", 23.0, true);
-            dl.text(84.0 + (desc_w - d_tw) * 0.5, ctrl_cy - 12.0, 23.0, mul_a(if desc_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY }, ctrl_alpha), true, "Описание");
+            dl.text(desc_x + (desc_w - d_tw) * 0.5, ctrl_cy - 12.0, 23.0, mul_a(if desc_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY }, ctrl_alpha), true, "Описание");
 
-            let sub_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 1 });
+            let sub_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 2 });
             let sub_pad = if sub_foc { 3.0 * btn_pop } else { 0.0 };
             let sub_lbl = if is_subbed { "Вы подписаны" } else { "Подписаться" };
             let sub_w = (measure_text(sub_lbl, 23.0, true) + 56.0).max(216.0);
-            let sub_x = 84.0 + desc_w + 16.0;
+            let sub_x = desc_x + desc_w + 14.0;
             dl.rounded_rect(sub_x - sub_pad, ctrl_cy - desc_h * 0.5 - sub_pad * 0.6, sub_w + sub_pad * 2.0, desc_h + sub_pad * 1.2, 29.0,
                 if sub_foc { mul_a(BG_CHIP_ACTIVE, ctrl_alpha) } else { glass_bg },
                 if sub_foc { Some((3.0, mul_a(FOCUS_RING, ctrl_alpha))) } else { glass_stroke });
             let s_tw = measure_text(sub_lbl, 23.0, true);
             dl.text(sub_x + (sub_w - s_tw) * 0.5, ctrl_cy - 12.0, 23.0, mul_a(if sub_foc { TEXT_ON_LIGHT } else { TEXT_PRIMARY }, ctrl_alpha), true, sub_lbl);
 
-            let prev_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 2 });
-            let play_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 3 });
-            let next_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 4 });
+            let prev_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 3 });
+            let play_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 4 });
+            let next_foc = matches!(nav.focus, FocusZone::PlayerControls { button: 5 });
 
             let prev_cx = 864.0;
             let prev_r = 30.0 + if prev_foc { 3.5 * btn_pop } else { 0.0 };
@@ -2188,12 +2213,12 @@ pub mod screens {
                 _ => "Не нравится".to_string(),
             };
             let right_btns: [(usize, IconKind, &str, Option<Rgba>); 6] = [
-                (5, IconKind::ThumbUp, if is_liked { "Нравится ✓" } else { "Нравится" }, if is_liked { Some(YT_RED) } else { None }),
-                (6, IconKind::ThumbDown, &dislike_lbl, if is_disliked { Some(YT_RED) } else { None }),
-                (7, IconKind::Subscriptions, chat_lbl, None),
-                (8, IconKind::Subtitles, "Субтитры", if w.subtitles_enabled { Some(YT_RED) } else { None }),
-                (9, IconKind::Playlist, if is_wl { "В списке ✓" } else { "Сохранить" }, if is_wl { Some(YT_RED) } else { None }),
-                (10, IconKind::Settings, "Настройки", None),
+                (6, IconKind::ThumbUp, if is_liked { "Нравится ✓" } else { "Нравится" }, if is_liked { Some(YT_RED) } else { None }),
+                (7, IconKind::ThumbDown, &dislike_lbl, if is_disliked { Some(YT_RED) } else { None }),
+                (8, IconKind::Subscriptions, chat_lbl, None),
+                (9, IconKind::Subtitles, "Субтитры", if w.subtitles_enabled { Some(YT_RED) } else { None }),
+                (10, IconKind::Playlist, if is_wl { "В списке ✓" } else { "Сохранить" }, if is_wl { Some(YT_RED) } else { None }),
+                (11, IconKind::Settings, "Настройки", None),
             ];
 
             for (idx, &(btn_id, icon, tip, active_ind)) in right_btns.iter().enumerate() {
@@ -2338,7 +2363,7 @@ pub mod screens {
         if nav.settings_tab == 0 {
             let items: [(IconKind, &str, &str, &str); 19] = [
                 (IconKind::User, "Аккаунт YouTube", &acc_desc, if extra.account_name.is_some() { "Вход выполнен" } else { "Гость" }),
-                (IconKind::Shield, "SponsorBlock", if cfg.sponsorblock.enabled { "Включён — автопропуск спонсоров, интро и аутро (подробно во вкладке SponsorBlock)" } else { "Выключен (нажмите OK или перейдите во вкладку SponsorBlock)" }, if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }),
+                (IconKind::Shield, "SponsorBlock", if cfg.sponsorblock.enabled { "Автопропуск спонсоров, интро и аутро (см. вкладку SponsorBlock)" } else { "Выключен (нажмите OK или перейдите во вкладку SponsorBlock)" }, if cfg.sponsorblock.enabled { "Вкл" } else { "Выкл" }),
                 (IconKind::Shield, "Блокировка рекламы", "Включена постоянно: рекламные слоты удаляются на уровне InnerTube API", "Всегда вкл"),
                 (IconKind::Settings, "Качество видео", &qual_desc, &qual_badge),
                 (IconKind::Subtitles, "Субтитры", &sub_desc, if cfg.subtitles.enabled_by_default { "Вкл" } else { "Выкл" }),

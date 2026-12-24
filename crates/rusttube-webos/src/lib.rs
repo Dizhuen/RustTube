@@ -524,15 +524,23 @@ precision mediump float;
             let circle_alpha = generate_circle_atlas_64();
             gl_tex_image_2d(0x0DE1, 0, 0x1906, 64, 64, 0, 0x1906, 0x1401, circle_alpha.as_ptr() as *const c_void);
 
+            let gl_gen_mipmap = opt_sym!("glGenerateMipmap", unsafe extern "C" fn(c_uint));
             let mut font_tex: c_uint = 0;
             gl_gen_textures(1, &mut font_tex);
             gl_bind_texture(0x0DE1, font_tex);
-            gl_tex_param_i(0x0DE1, 0x2801, 0x2601);
+            let font_pot = ATLAS_W.is_power_of_two() && ATLAS_H.is_power_of_two();
+            let font_min_filter = if font_pot && gl_gen_mipmap.is_some() { 0x2703 } else { 0x2601 };
+            gl_tex_param_i(0x0DE1, 0x2801, font_min_filter);
             gl_tex_param_i(0x0DE1, 0x2800, 0x2601);
             gl_tex_param_i(0x0DE1, 0x2802, 0x812F);
             gl_tex_param_i(0x0DE1, 0x2803, 0x812F);
             let font_alpha = decode_atlas_alpha();
             gl_tex_image_2d(0x0DE1, 0, 0x1906, ATLAS_W as c_int, ATLAS_H as c_int, 0, 0x1906, 0x1401, font_alpha.as_ptr() as *const c_void);
+            if font_pot {
+                if let Some(gen_mm) = gl_gen_mipmap {
+                    gen_mm(0x0DE1);
+                }
+            }
 
             let mut icon_tex: c_uint = 0;
             gl_gen_textures(1, &mut icon_tex);

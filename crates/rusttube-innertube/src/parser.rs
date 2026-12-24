@@ -449,7 +449,20 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         title: details.and_then(|d| d.get("title")).and_then(JsonValue::as_str).unwrap_or(video_id).into(),
         channel_name: details.and_then(|d| d.get("author")).and_then(JsonValue::as_str).unwrap_or("").into(),
         channel_id: details.and_then(|d| d.get("channelId")).and_then(JsonValue::as_str).map(str::to_string),
-        description: details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("").into(),
+        channel_avatar_url: None,
+        description: {
+            let sd = details
+                .and_then(|d| d.get("shortDescription"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            if !sd.trim().is_empty() {
+                sd.to_string()
+            } else {
+                mf.and_then(|m| m.get("description"))
+                    .and_then(JsonValue::yt_text)
+                    .unwrap_or_default()
+            }
+        },
         length_secs,
         view_count,
         like_count_text: None,
@@ -485,6 +498,8 @@ pub struct NextDetails {
     pub view_count: Option<u64>,
     pub like_count_text: Option<String>,
     pub publish_date: Option<String>,
+    pub description: Option<String>,
+    pub channel_avatar_url: Option<String>,
 }
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
@@ -494,15 +509,15 @@ fn parse_u64_digits(s: &str) -> Option<u64> {
 
 pub(crate) fn collect_primary_info(
     node: &JsonValue,
-) -> (Option<u64>, Option<String>, Option<String>) {
-    let mut out = (None, None, None);
+) -> (Option<u64>, Option<String>, Option<String>, Option<String>, Option<String>) {
+    let mut out = (None, None, None, None, None);
     collect_primary_info_depth(node, &mut out, 0);
     out
 }
 
 fn collect_primary_info_depth(
     node: &JsonValue,
-    out: &mut (Option<u64>, Option<String>, Option<String>),
+    out: &mut (Option<u64>, Option<String>, Option<String>, Option<String>, Option<String>),
     depth: usize,
 ) {
     if depth >= MAX_WALK_DEPTH { return; }
@@ -545,15 +560,52 @@ fn collect_primary_info_depth(
                 }
                 return;
             }
+            if let Some(sec) = map.get("videoSecondaryInfoRenderer") {
+                let candidate = sec
+                    .path(&["attributedDescription", "content"])
+                    .and_then(JsonValue::as_str)
+                    .map(String::from)
+                    .or_else(|| sec.get("description").and_then(JsonValue::yt_text));
+                if let Some(d) = candidate {
+                    if !d.trim().is_empty() && out.3.as_ref().map(|cur| d.len() > cur.len()).unwrap_or(true) {
+                        out.3 = Some(d);
+                    }
+                }
+                if out.4.is_none() {
+                    if let Some(url) = sec
+                        .path(&["owner", "videoOwnerRenderer", "thumbnail", "thumbnails"])
+                        .and_then(JsonValue::as_array)
+                        .and_then(|arr| arr.last())
+                        .and_then(|t| t.get("url"))
+                        .and_then(JsonValue::as_str)
+                    {
+                        if !url.is_empty() {
+                            out.4 = Some(url.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(exp) = map.get("expandableVideoDescriptionBodyRenderer") {
+                let candidate = exp
+                    .path(&["attributedDescriptionBodyText", "content"])
+                    .and_then(JsonValue::as_str)
+                    .map(String::from)
+                    .or_else(|| exp.get("descriptionBodyText").and_then(JsonValue::yt_text));
+                if let Some(d) = candidate {
+                    if !d.trim().is_empty() && out.3.as_ref().map(|cur| d.len() > cur.len()).unwrap_or(true) {
+                        out.3 = Some(d);
+                    }
+                }
+            }
             for v in map.values() {
                 collect_primary_info_depth(v, out, depth + 1);
-                if out.0.is_some() && out.1.is_some() && out.2.is_some() { return; }
+                if out.0.is_some() && out.1.is_some() && out.2.is_some() && out.3.is_some() && out.4.is_some() { return; }
             }
         }
         JsonValue::Array(arr) => {
             for i in arr {
                 collect_primary_info_depth(i, out, depth + 1);
-                if out.0.is_some() && out.1.is_some() && out.2.is_some() { return; }
+                if out.0.is_some() && out.1.is_some() && out.2.is_some() && out.3.is_some() && out.4.is_some() { return; }
             }
         }
         _ => {}

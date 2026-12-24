@@ -208,6 +208,7 @@ pub struct PlaybackInfo {
     pub title: String,
     pub channel_name: String,
     pub channel_id: Option<String>,
+    pub channel_avatar_url: Option<String>,
     pub description: String,
     pub length_secs: f64,
     pub view_count: Option<u64>,

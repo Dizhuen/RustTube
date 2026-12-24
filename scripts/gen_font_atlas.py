@@ -56,7 +56,7 @@ CHARS = list(dict.fromkeys(
 
 FONT_SIZE = 54
 ATLAS_W = 1024
-PAD = 3
+PAD = 6
 
 def build_atlas():
     font_reg = ImageFont.truetype(REG_PATH, FONT_SIZE)

@@ -206,12 +206,13 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         video_id: "vid1".into(),
         title: "Как устроен космос: путешествие к краю Вселенной в 4K".into(),
         channel_name: "Космос Просто".into(),
-        channel_id: None,
-        description: String::new(),
+        channel_id: Some("UCcosmos".into()),
+        channel_avatar_url: None,
+        description: "00:00 Вступление — как мы видим далёкие галактики\n04:15 Красное смещение и расширение Вселенной\n12:40 Телескоп Джеймс Уэбб: новые открытия 2025 года\n\nПодробный разбор наблюдений глубокого космоса и современных космологических моделей.".into(),
         length_secs: 1458.0,
         view_count: Some(1_250_000),
-        like_count_text: Some("42K".into()),
-        publish_date: Some("2026-12-20".into()),
+        like_count_text: Some("42 тыс.".into()),
+        publish_date: Some("18 дек. 2025 г.".into()),
         is_live: false,
         live_info: None,
         video_streams: vec![],
@@ -311,6 +312,44 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     };
     build_frame(&mut dl, &nav_w, cfg, &feed, "", Some(&watch), &extra_panel);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("08_watch_settings_panel.png")).unwrap();
+
+    // 9b. Watch screen with Description panel open (720p text & full date audit)
+    let panel_desc = PanelData {
+        panel: PlayerPanel::Description,
+        selected_idx: 0,
+        speed: 1.0,
+        loop_mode: LoopMode::Off,
+        active_caption_idx: Some(0),
+        active_quality_height: 1080,
+        active_audio_idx: 0,
+        subtitles_enabled: true,
+        audio_quality_idx: 0, sleep_timer_label: None, sleep_timer_idx: 0, audio_only: false, ryd_dislikes_text: None, autoplay_next_video: None, autoplay_focus_btn: 0, autoplay_progress: 0.0, abr_kbps: 12500,
+        comments: &[],
+        live_chat: &[],
+        show_up_next: false,
+        up_next_idx: 0,
+        autoplay_countdown: None,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        buffered_secs: 690.0,
+        is_liked: false,
+        is_disliked: false,
+        is_watch_later: false,
+        position_secs: 215.0,
+        is_subscribed: false,
+    };
+    let extra_desc = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        panel_data: Some(panel_desc),
+        ..FrameExtra::default()
+    };
+    let watch_desc = WatchOverlayState {
+        sponsor_toast: None,
+        ..watch
+    };
+    build_frame(&mut dl, &nav_w, cfg, &feed, "", Some(&watch_desc), &extra_desc);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("12_watch_description.png")).unwrap();
 
     // 10. Settings screen — Animations tab
     let mut nav_set_anim = NavigationState::default();
