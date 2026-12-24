@@ -3412,7 +3412,7 @@ fn main() {
                 subtitles_data
                     .as_ref()
                     .and_then(|d| d.ms_until_next_change(sub_pos_ms))
-                    .map(|d| d.clamp(4, 25))
+                    .map(|d| d.clamp(4, 25) as i32)
                     .unwrap_or(25)
             } else if on_video_screen {
                 100
