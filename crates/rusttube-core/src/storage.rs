@@ -400,6 +400,12 @@ pub struct AsyncDiskWriter {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+impl Default for AsyncDiskWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AsyncDiskWriter {
     pub fn new() -> Self {
         Self::with_debounce(Duration::from_millis(DEFAULT_DEBOUNCE_MS))

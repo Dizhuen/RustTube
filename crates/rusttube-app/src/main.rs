@@ -25,7 +25,6 @@ use rusttube_ui::screens::{build_frame, FrameExtra, WatchOverlayState};
 use rusttube_ui::{DevModeModalInfo, LoungeModalInfo};
 use rusttube_innertube::lounge::{self, LoungeCommand, LoungeListener, LoungePairingInfo};
 use rusttube_player::{AbrController, AbrDecision};
-use rusttube_core::models::SleepTimerPreset;
 use rusttube_ui::software::render_to_png;
 use rusttube_ui::theme::{BG_CANVAS, BG_SPLASH, BG_TRANSPARENT};
 use rusttube_webos::starfish::StarfishMediaBackend;
@@ -341,11 +340,6 @@ fn main() {
     let mut select_hold_start: Option<Instant> = None;
     let mut select_long_press_fired = false;
     let mut ryd_dislikes_text: Option<String> = None;
-    let mut sleep_timer_preset = SleepTimerPreset::Off;
-    let mut sleep_timer_deadline: Option<Instant> = None;
-    let sleep_ctrl = rusttube_webos::sleep::WebosSleepController::with_backup_dir(data_dir.clone());
-    sleep_ctrl.recover_crash_backup_async();
-    let mut last_volume_cap_check = Instant::now();
     let mut last_decipher_gc_check = Instant::now();
     let mut audio_only = false;
 
@@ -1969,7 +1963,7 @@ fn main() {
                     let max_rows = panel_row_count(active_panel, active_watch.as_ref(), comments.len(), live_chat.len());
                     match key {
                         RemoteKey::Back => {
-                            if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Captions | PlayerPanel::AudioQuality | PlayerPanel::AudioTrack | PlayerPanel::Speed | PlayerPanel::Loop | PlayerPanel::SleepTimer | PlayerPanel::SponsorBlock) {
+                            if matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Captions | PlayerPanel::AudioQuality | PlayerPanel::AudioTrack | PlayerPanel::Speed | PlayerPanel::Loop | PlayerPanel::SponsorBlock) {
                                 active_panel = PlayerPanel::Settings;
                                 panel_idx = last_settings_idx;
                             } else {
@@ -2012,11 +2006,6 @@ fn main() {
                                         panel_idx = if matches!(loop_mode, LoopMode::Off) { 0 } else { 1 };
                                     }
                                     6 => {
-                                        last_settings_idx = 6;
-                                        active_panel = PlayerPanel::SleepTimer;
-                                        panel_idx = 0;
-                                    }
-                                    7 => {
                                         audio_only = !audio_only;
                                         if audio_only {
                                             let _ = player.set_video_area(0, 0, 0, 0);
@@ -2038,12 +2027,12 @@ fn main() {
                                             sb_toast = Some(("Видео включено".into(), Instant::now()));
                                         }
                                     }
-                                    8 => {
-                                        last_settings_idx = 8;
+                                    7 => {
+                                        last_settings_idx = 7;
                                         active_panel = PlayerPanel::SponsorBlock;
                                         panel_idx = 0;
                                     }
-                                    9 => {
+                                    8 => {
                                         cfg.preferred_codec = cfg.preferred_codec.next();
                                         let _ = cfg.save(&cfg_path);
                                         player.set_playback_profile(cfg.playback_profile());
@@ -2054,7 +2043,7 @@ fn main() {
                                         }
                                         sb_toast = Some((format!("Кодек видео: {}", cfg.preferred_codec.label_ru()), Instant::now()));
                                     }
-                                    10 => {
+                                    9 => {
                                         cfg.max_video_fps = if cfg.max_video_fps <= 30 { 60 } else { 30 };
                                         let _ = cfg.save(&cfg_path);
                                         player.set_playback_profile(cfg.playback_profile());
@@ -2099,11 +2088,10 @@ fn main() {
                                 &mut active_panel, panel_idx, &mut cfg, &cfg_path,
                                 active_watch.as_ref(), &mut player, &http, &msg_tx,
                                 &active_video_id, &mut subtitles_enabled,
-                                &mut active_caption_idx, &mut active_audio_idx, &mut audio_quality_idx, &mut loop_mode, &mut sleep_timer_preset, &mut sleep_timer_deadline, &sleep_ctrl, &mut sb_toast,
+                                &mut active_caption_idx, &mut active_audio_idx, &mut audio_quality_idx, &mut loop_mode, &mut sb_toast,
                             );
-                            let keep_open = active_panel == PlayerPanel::SleepTimer
-                                || (active_panel == PlayerPanel::Captions
-                                    && panel_idx > active_watch.as_ref().map(|w| w.captions.len().min(6)).unwrap_or(0));
+                            let keep_open = active_panel == PlayerPanel::Captions
+                                && panel_idx > active_watch.as_ref().map(|w| w.captions.len().min(6)).unwrap_or(0);
                             if !keep_open && matches!(active_panel, PlayerPanel::Quality | PlayerPanel::Speed | PlayerPanel::Captions | PlayerPanel::AudioTrack | PlayerPanel::AudioQuality | PlayerPanel::Loop | PlayerPanel::Chapters) {
                                 active_panel = PlayerPanel::None;
                             }
@@ -3174,19 +3162,7 @@ fn main() {
                         last_watchtime_pos = pos_secs;
                         last_watchtime_sent = Instant::now();
                     }
-                    if sleep_timer_preset == SleepTimerPreset::EndOfVideo {
-                        let _ = player.pause();
-                        sleep_timer_preset = SleepTimerPreset::Off;
-                        sleep_timer_deadline = None;
-                        if cfg.sleep_mode.enabled {
-                            cfg.sleep_mode.enabled = false;
-                            sleep_ctrl.apply_async(cfg.sleep_mode);
-                        }
-                        autoplay_started = None;
-                        osd_force_hidden = false;
-                        last_osd_activity = Instant::now();
-                        sb_toast = Some(("Режим сна: видео завершено, пауза".into(), Instant::now()));
-                    } else if loop_mode == LoopMode::SingleVideo {
+                    if loop_mode == LoopMode::SingleVideo {
                         let _ = player.seek_absolute(0.0);
                         let _ = player.play();
                     } else if cfg.autoplay_next && autoplay_dismissed_for_vid.as_deref() != Some(active_video_id.as_str()) {
@@ -3460,51 +3436,10 @@ fn main() {
         #[cfg(not(feature = "sponsorblock"))]
         let sb_prompt_txt: Option<String> = None;
 
-        // 1. Sleep Mode timer & periodic hardware volume ceiling enforcement
-        if let Some(dl_at) = sleep_timer_deadline {
-            if Instant::now() >= dl_at {
-                sleep_timer_deadline = None;
-                sleep_timer_preset = SleepTimerPreset::Off;
-                if cfg.sleep_mode.enabled {
-                    cfg.sleep_mode.enabled = false;
-                    sleep_ctrl.apply_async(cfg.sleep_mode);
-                }
-                autoplay_started = None;
-                if nav.screen == ActiveScreen::Watch {
-                    let _ = player.pause();
-                    osd_force_hidden = false;
-                    last_osd_activity = Instant::now();
-                }
-                sb_toast = Some(("Режим сна: время вышло, пауза".into(), Instant::now()));
-            }
-        }
-        if cfg.sleep_mode.enabled
-            && cfg.sleep_mode.volume_cap > 0
-            && last_volume_cap_check.elapsed() >= Duration::from_secs(12)
-        {
-            last_volume_cap_check = Instant::now();
-            sleep_ctrl.enforce_volume_cap_async(cfg.sleep_mode.volume_cap);
-        }
         if last_decipher_gc_check.elapsed() >= Duration::from_secs(30) {
             last_decipher_gc_check = Instant::now();
             let _ = innertube.evict_idle_decipherer();
         }
-        let sleep_timer_label_owned: Option<String> = {
-            let t_str: Option<String> = match sleep_timer_preset {
-                SleepTimerPreset::Off => None,
-                SleepTimerPreset::EndOfVideo => Some("До конца".into()),
-                _ => sleep_timer_deadline.map(|dl_at| {
-                    let rem = dl_at.saturating_duration_since(Instant::now()).as_secs();
-                    format!("{}м", (rem + 59) / 60)
-                }),
-            };
-            match (cfg.sleep_mode.enabled, t_str) {
-                (true, Some(t)) => Some(format!("Вкл • {}", t)),
-                (true, None) => Some("Вкл".into()),
-                (false, Some(t)) => Some(t),
-                (false, None) => None,
-            }
-        };
 
         // 2. ABR evaluation (once per second during active Watch playback)
         if nav.screen == ActiveScreen::Watch
@@ -3699,8 +3634,6 @@ fn main() {
             is_watch_later: is_wl,
             is_subscribed: is_sub,
             position_secs: pos_secs,
-            sleep_timer_label: sleep_timer_label_owned.as_deref(),
-            sleep_timer_idx: SleepTimerPreset::ALL.iter().position(|&p| p == sleep_timer_preset).unwrap_or(0),
             audio_only,
             ryd_dislikes_text: ryd_dislikes_text.as_deref(),
             autoplay_next_video: autoplay_next_item.as_ref(),
@@ -3738,7 +3671,6 @@ fn main() {
             lounge_modal: lounge_modal_info.as_ref(),
             storyboard_preview_key: if storyboard_preview_ready { Some("__storyboard_preview") } else { None },
             ryd_dislikes_text: ryd_dislikes_text.as_deref(),
-            sleep_timer_label: sleep_timer_label_owned.as_deref(),
             audio_only,
             context_menu: context_menu.as_ref(),
         };
@@ -3762,7 +3694,6 @@ fn main() {
         }
     }
     rusttube_core::storage::flush_async_writes_sync();
-    sleep_ctrl.restore_sync();
 }
 
 fn advance_queue(queue: &[VideoItem], idx: &mut usize, loop_mode: LoopMode) -> Option<VideoItem> {

@@ -17,8 +17,6 @@
     "activity.operation",
     "media.operation",
     "audio.operation",
-    "settings.query",
-    "settings.write",
-    "tvpower.operation"
+    "settings.query"
   ]
 }

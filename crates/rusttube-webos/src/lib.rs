@@ -3,7 +3,6 @@
 //! branchless shaders, frustum culling, GL state cache, SVG icon atlas, Roboto font atlas) & Magic Remote keymap.
 
 pub mod ndl;
-pub mod sleep;
 pub mod starfish;
 use rusttube_core::cache::ByteBoundedLru;
 use rusttube_core::error::{Error, Result};
@@ -456,7 +455,7 @@ precision mediump float;
                     float fill_a = clamp(0.5 - d, 0.0, 1.0) * fill.a;
                     vec4 out_col = vec4(fill.rgb, fill_a);
                     if (u_stroke_w > 0.05) {
-                        float sa = clamp(u_stroke_w - d + 0.5, 0.0, 1.0) * clamp(d + u_stroke_w * 0.25 + 0.5, 0.0, 1.0) * u_stroke_col.a;
+                        float sa = clamp(u_stroke_w - d + 0.5, 0.0, 1.0) * clamp(d + 0.5, 0.0, 1.0) * u_stroke_col.a;
                         out_col = vec4(mix(out_col.rgb, u_stroke_col.rgb, sa), max(out_col.a, sa));
                     }
                     gl_FragColor = out_col;

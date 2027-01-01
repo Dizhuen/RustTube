@@ -52,7 +52,7 @@ fn parse_env_log_level() -> u8 {
 
 #[inline]
 pub fn debug_enabled() -> bool {
-    LOG_LEVEL.load(Ordering::Relaxed) <= LEVEL_DEBUG
+    LOG_LEVEL.load(Ordering::Relaxed) == LEVEL_DEBUG
 }
 
 pub fn set_debug_enabled(enabled: bool) {

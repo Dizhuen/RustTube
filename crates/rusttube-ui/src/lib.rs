@@ -1138,7 +1138,6 @@ pub mod screens {
         pub lounge_modal: Option<&'a LoungeModalInfo>,
         pub storyboard_preview_key: Option<&'a str>,
         pub ryd_dislikes_text: Option<&'a str>,
-        pub sleep_timer_label: Option<&'a str>,
         pub audio_only: bool,
         pub context_menu: Option<&'a crate::panels::ContextMenuState>,
     }
@@ -1170,7 +1169,6 @@ pub mod screens {
                 lounge_modal: None,
                 storyboard_preview_key: None,
                 ryd_dislikes_text: None,
-                sleep_timer_label: None,
                 audio_only: false,
                 context_menu: None,
             }
@@ -1246,19 +1244,6 @@ pub mod screens {
                 let bx = (LOGICAL_WIDTH - bw) * 0.5;
                 dl.rounded_rect(bx, 984.0, bw, 56.0, 28.0, BG_TOAST, Some((1.5, BG_SURFACE_ELEVATED)));
                 dl.text_clipped(bx + 32.0, 1002.0, 20.0, TEXT_PRIMARY, true, msg, bw - 64.0);
-            }
-        }
-
-        // Subtle warm/night UI tint when Sleep Mode is enabled (never adds milky grey veil in B&W modes;
-        // real hardware TV B&W + W40/W50 + backlight lock run via com.webos.settingsservice).
-        if cfg.sleep_mode.enabled && !matches!(nav.screen, ActiveScreen::Splash) {
-            let tint = match cfg.sleep_mode.screen_filter {
-                rusttube_core::models::SleepScreenFilter::Warm => Some([0xFF, 0xA8, 0x38, 18]),
-                rusttube_core::models::SleepScreenFilter::RedShift => Some([0xE6, 0x2E, 0x10, 40]),
-                _ => None,
-            };
-            if let Some(col) = tint {
-                dl.rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, col);
             }
         }
     }
@@ -2275,15 +2260,6 @@ pub mod screens {
             );
         }
 
-        if let Some(st_lbl) = extra.sleep_timer_label {
-            if osd_t > 0.1 {
-                let txt = format!("Сон: {}", st_lbl);
-                let tw = measure_text(&txt, 20.0, true) + 28.0;
-                let bx = LOGICAL_WIDTH - 84.0 - tw;
-                dl.rounded_rect(bx, 42.0, tw, 38.0, 19.0, mul_a(BG_TOAST, osd_t), Some((1.5, mul_a([0xFF, 0xFF, 0xFF, 0x33], osd_t))));
-                dl.text(bx + 14.0, 51.0, 20.0, mul_a(TEXT_PRIMARY, osd_t), true, &txt);
-            }
-        }
         if let Some(pd) = pd {
             let p_slide = extra.anim.map(|a| a.panel_slide).unwrap_or(if pd.panel != crate::panels::PlayerPanel::None { 1.0 } else { 0.0 });
             let p_pop = extra.anim.map(|a| a.panel_focus_pop).unwrap_or(1.0);

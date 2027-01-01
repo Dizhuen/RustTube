@@ -149,8 +149,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Description => info
             .map(|i| rusttube_ui::panels::description_scroll_rows(&i.description))
             .unwrap_or(1),
-        PlayerPanel::Settings => 11,
-        PlayerPanel::SleepTimer => 6,
+        PlayerPanel::Settings => 10,
         PlayerPanel::AudioQuality => 3,
         PlayerPanel::Loop => 2,
         _ => 1,
@@ -173,9 +172,6 @@ pub(crate) fn apply_panel_selection(
     active_audio_idx: &mut usize,
     audio_quality_idx: &mut usize,
     loop_mode: &mut LoopMode,
-    sleep_timer_preset: &mut rusttube_core::models::SleepTimerPreset,
-    sleep_timer_deadline: &mut Option<Instant>,
-    sleep_ctrl: &rusttube_webos::sleep::WebosSleepController,
     toast: &mut Option<(String, Instant)>,
 ) {
     match *active_panel {
@@ -326,74 +322,6 @@ pub(crate) fn apply_panel_selection(
             };
             *toast = Some((format!("Режим повтора: {}", loop_mode.label_ru()), Instant::now()));
             *active_panel = PlayerPanel::Settings;
-        }
-        PlayerPanel::SleepTimer => {
-            match idx {
-                0 => {
-                    cfg.sleep_mode.enabled = !cfg.sleep_mode.enabled;
-                    sleep_ctrl.apply_async(cfg.sleep_mode);
-                    *toast = Some((
-                        if cfg.sleep_mode.enabled {
-                            "Режим сна включён".into()
-                        } else {
-                            "Режим сна выключен, настройки ТВ восстановлены".into()
-                        },
-                        Instant::now(),
-                    ));
-                }
-                1 => {
-                    let next = sleep_timer_preset.next();
-                    *sleep_timer_preset = next;
-                    *sleep_timer_deadline = next
-                        .duration_secs()
-                        .map(|secs| Instant::now() + Duration::from_secs(secs));
-                    if next != rusttube_core::models::SleepTimerPreset::Off && !cfg.sleep_mode.enabled {
-                        cfg.sleep_mode.enabled = true;
-                        sleep_ctrl.apply_async(cfg.sleep_mode);
-                    }
-                    *toast = Some((format!("Таймер сна: {}", next.label_ru()), Instant::now()));
-                }
-                2 => {
-                    cfg.sleep_mode.screen_filter = cfg.sleep_mode.screen_filter.next();
-                    let _ = cfg.save(cfg_path);
-                    if cfg.sleep_mode.enabled {
-                        sleep_ctrl.apply_async(cfg.sleep_mode);
-                    }
-                    *toast = Some((format!("Фильтр экрана: {}", cfg.sleep_mode.screen_filter.label_ru()), Instant::now()));
-                }
-                3 => {
-                    cfg.sleep_mode.volume_cap = rusttube_core::config::SleepModeConfig::next_volume_cap(cfg.sleep_mode.volume_cap);
-                    let _ = cfg.save(cfg_path);
-                    if cfg.sleep_mode.enabled {
-                        sleep_ctrl.apply_async(cfg.sleep_mode);
-                    }
-                    *toast = Some((format!("Потолок громкости: {}", cfg.sleep_mode.volume_cap_label()), Instant::now()));
-                }
-                4 => {
-                    cfg.sleep_mode.brightness_cap = rusttube_core::config::SleepModeConfig::next_brightness_cap(cfg.sleep_mode.brightness_cap);
-                    let _ = cfg.save(cfg_path);
-                    if cfg.sleep_mode.enabled {
-                        sleep_ctrl.apply_async(cfg.sleep_mode);
-                    }
-                    *toast = Some((format!("Потолок яркости: {}", cfg.sleep_mode.brightness_cap_label()), Instant::now()));
-                }
-                5 => {
-                    cfg.sleep_mode.fixed_video_brightness = !cfg.sleep_mode.fixed_video_brightness;
-                    let _ = cfg.save(cfg_path);
-                    if cfg.sleep_mode.enabled {
-                        sleep_ctrl.apply_async(cfg.sleep_mode);
-                    }
-                    *toast = Some((
-                        if cfg.sleep_mode.fixed_video_brightness {
-                            "Фиксированная яркость видео: вкл (подсветка стабильна)".into()
-                        } else {
-                            "Фиксированная яркость видео: выкл".into()
-                        },
-                        Instant::now(),
-                    ));
-                }
-                _ => {}
-            }
         }
         _ => {}
     }

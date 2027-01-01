@@ -282,7 +282,7 @@ impl PlayerDecipherer {
     }
 
     pub fn evict_idle_runtime_with_ttl(&self, ttl: Duration) -> bool {
-        if let Ok(mut guard) = self.state.lock() {
+        if let Ok(mut guard) = self.state.try_lock() {
             let should_evict = match guard.active.as_ref() {
                 Some(rt) => rt.last_used_at.elapsed() >= ttl,
                 None => false,
@@ -1283,7 +1283,7 @@ mod tests {
     #[test]
     fn test_eval_cstr_bytes_and_gc_and_ejs_fallback_script_clean() {
         let rt = QuickJsRuntime::new(16 * 1024 * 1024, JS_STACK_LIMIT).expect("QuickJS init");
-        let buf = b"var a = 21; a * 2 ";
+        let buf = b"var a = 21; a * 2\0";
         assert_eq!(rt.eval_cstr_bytes(buf, 2000).unwrap(), "42");
         rt.run_gc();
         // Missing NUL must be rejected
@@ -1325,6 +1325,29 @@ mod tests {
             .expect("cached n should succeed without HTTP");
         assert_eq!(n_map.get("in_n").map(|s| s.as_str()), Some("out_n"));
         assert!(sig_map.is_empty());
+        assert!(dec.state.lock().unwrap().active.is_none());
+    }
+
+    #[test]
+    fn test_idle_runtime_eviction_non_blocking_when_locked() {
+        let dec = PlayerDecipherer::new();
+        {
+            let mut g = dec.state.lock().unwrap();
+            let rt = QuickJsRuntime::new(16 * 1024 * 1024, JS_STACK_LIMIT).unwrap();
+            g.active = Some(ActiveRuntime {
+                mode: SolverMode::DirectAlr,
+                runtime: rt,
+                last_used_at: Instant::now() - Duration::from_secs(200),
+            });
+            // While mutex is held (e.g. background base.js fetch/compile), eviction must return
+            // `false` immediately without blocking the UI thread.
+            let t0 = Instant::now();
+            assert!(!dec.evict_idle_runtime_with_ttl(Duration::from_secs(0)));
+            assert!(t0.elapsed() < Duration::from_millis(50));
+            assert!(g.active.is_some());
+        }
+        // Once the lock is released, eviction succeeds normally.
+        assert!(dec.evict_idle_runtime());
         assert!(dec.state.lock().unwrap().active.is_none());
     }
 }
