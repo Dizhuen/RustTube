@@ -62,6 +62,15 @@ void rt_js_free(void *handle) {
     free(h);
 }
 
+void rt_js_gc(void *handle) {
+    if (!handle) return;
+    RtJsHandle *h = (RtJsHandle *)handle;
+    if (h->rt) {
+        JS_UpdateStackTop(h->rt);
+        JS_RunGC(h->rt);
+    }
+}
+
 int rt_js_set_global_str(void *handle, const char *name, const char *val, size_t val_len) {
     if (!handle || !name || !val) return -1;
     RtJsHandle *h = (RtJsHandle *)handle;
@@ -103,7 +112,7 @@ char *rt_js_eval_str(void *handle, const char *code, size_t code_len, unsigned i
         h->deadline_ms = 0;
         return dup_cstr("js code exceeds size limit");
     }
-    /* Rust caller passes a NUL-terminated CString; avoid duplicating multi-MB base.js buffers. */
+    /* Rust caller passes a NUL-terminated buffer; avoid duplicating multi-MB base.js buffers. */
     JSValue val = JS_Eval(h->ctx, code, code_len, "<ejs>", JS_EVAL_TYPE_GLOBAL);
     h->deadline_ms = 0;
 

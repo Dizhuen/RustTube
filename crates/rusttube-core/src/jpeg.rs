@@ -47,13 +47,26 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct HuffTable {
+    /// 256-entry fast lookup table for Huffman codes <= 8 bits: `(symbol, bit_len)`.
+    /// `bit_len == 0` indicates a >8-bit code handled by the fallback table.
+    fast_lut: [(u8, u8); 256],
     codes: [Vec<(u16, u8)>; 17],
+}
+
+impl Default for HuffTable {
+    fn default() -> Self {
+        Self {
+            fast_lut: [(0, 0); 256],
+            codes: Default::default(),
+        }
+    }
 }
 
 impl HuffTable {
     fn build(&mut self, bits: &[u8; 16], vals: &[u8]) {
+        self.fast_lut = [(0, 0); 256];
         for v in &mut self.codes {
             v.clear();
         }
@@ -63,7 +76,16 @@ impl HuffTable {
             let count = bits[len - 1] as usize;
             for _ in 0..count {
                 if idx < vals.len() {
-                    self.codes[len].push((code, vals[idx]));
+                    let sym = vals[idx];
+                    self.codes[len].push((code, sym));
+                    if len <= 8 {
+                        let shift = 8 - len;
+                        let start = (code as usize) << shift;
+                        let end = start + (1usize << shift);
+                        for slot in &mut self.fast_lut[start..end] {
+                            *slot = (sym, len as u8);
+                        }
+                    }
                     idx += 1;
                 }
                 code = code.wrapping_add(1);
@@ -72,7 +94,24 @@ impl HuffTable {
         }
     }
 
+    #[inline(always)]
     fn decode(&self, br: &mut BitReader<'_>) -> Option<u8> {
+        if br.bits < 8 {
+            br.fill();
+        }
+        if br.bits >= 8 {
+            let idx = ((br.buf >> (br.bits - 8)) & 0xFF) as usize;
+            let (sym, len) = self.fast_lut[idx];
+            if len > 0 {
+                br.bits -= len;
+                return Some(sym);
+            }
+        }
+        self.decode_slow(br)
+    }
+
+    #[inline(never)]
+    fn decode_slow(&self, br: &mut BitReader<'_>) -> Option<u8> {
         let mut code: u16 = 0;
         for len in 1..=16 {
             code = (code << 1) | (br.read_bit()? as u16);
@@ -121,6 +160,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline(always)]
     fn read_bit(&mut self) -> Option<u8> {
         if self.bits == 0 {
             self.fill();
@@ -132,15 +172,19 @@ impl<'a> BitReader<'a> {
         Some(((self.buf >> self.bits) & 1) as u8)
     }
 
+    #[inline(always)]
     fn read_bits(&mut self, n: u8) -> Option<u16> {
         if n == 0 {
             return Some(0);
         }
-        let mut v: u16 = 0;
-        for _ in 0..n {
-            v = (v << 1) | (self.read_bit()? as u16);
+        if self.bits < n {
+            self.fill();
         }
-        Some(v)
+        if self.bits < n {
+            return None;
+        }
+        self.bits -= n;
+        Some(((self.buf >> self.bits) & ((1u32 << n) - 1)) as u16)
     }
 
     /// Consume DRI restart marker (0xFF 0xD0..=0xD7), rewinding any unread whole bytes first.
@@ -227,40 +271,144 @@ const ZIGZAG: [usize; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-const COS_TBL: [[f32; 8]; 8] = [
-    [1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000, 1.0000000],
-    [0.9807853, 0.8314696, 0.5555702, 0.1950903, -0.1950903, -0.5555702, -0.8314696, -0.9807853],
-    [0.9238795, 0.3826834, -0.3826834, -0.9238795, -0.9238795, -0.3826834, 0.3826834, 0.9238795],
-    [0.8314696, -0.1950903, -0.9807853, -0.5555702, 0.5555702, 0.9807853, 0.1950903, -0.8314696],
-    [0.7071068, -0.7071068, -0.7071068, 0.7071068, 0.7071068, -0.7071068, -0.7071068, 0.7071068],
-    [0.5555702, -0.9807853, 0.1950903, 0.8314696, -0.8314696, -0.1950903, 0.9807853, -0.5555702],
-    [0.3826834, -0.9238795, 0.9238795, -0.3826834, -0.3826834, 0.9238795, -0.9238795, 0.3826834],
-    [0.1950903, -0.5555702, 0.8314696, -0.9807853, 0.9807853, -0.8314696, 0.5555702, -0.1950903],
-];
+/// Fast 2-pass fixed-point (`i32`) 8x8 Loeffler/IJG IDCT (zero `f32`, DC-only row fast path).
+#[inline]
+fn clamp_u8(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
 
 fn idct_8x8(block: &[i32; 64], out: &mut [u8; 64]) {
-    let mut tmp = [0.0f32; 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0.0f32;
-            for u in 0..8 {
-                let c = if u == 0 { 0.70710678 } else { 1.0 };
-                sum += c * block[y * 8 + u] as f32 * COS_TBL[u][x];
-            }
-            tmp[y * 8 + x] = sum * 0.5;
+    let mut tmp = [0i32; 64];
+
+    // Pass 1: 1D IDCT on rows
+    for row in 0..8 {
+        let r = row * 8;
+        let s0 = block[r];
+        let s1 = block[r + 1];
+        let s2 = block[r + 2];
+        let s3 = block[r + 3];
+        let s4 = block[r + 4];
+        let s5 = block[r + 5];
+        let s6 = block[r + 6];
+        let s7 = block[r + 7];
+
+        if (s1 | s2 | s3 | s4 | s5 | s6 | s7) == 0 {
+            let dc = s0 << 2;
+            tmp[r] = dc;
+            tmp[r + 1] = dc;
+            tmp[r + 2] = dc;
+            tmp[r + 3] = dc;
+            tmp[r + 4] = dc;
+            tmp[r + 5] = dc;
+            tmp[r + 6] = dc;
+            tmp[r + 7] = dc;
+            continue;
         }
+
+        let p1 = (s2 + s6).wrapping_mul(2217);
+        let t2 = p1.wrapping_add(s6.wrapping_mul(-7568));
+        let t3 = p1.wrapping_add(s2.wrapping_mul(3135));
+        let t0 = (s0 + s4) << 12;
+        let t1 = (s0 - s4) << 12;
+        let x0 = t0.wrapping_add(t3).wrapping_add(512);
+        let x3 = t0.wrapping_sub(t3).wrapping_add(512);
+        let x1 = t1.wrapping_add(t2).wrapping_add(512);
+        let x2 = t1.wrapping_sub(t2).wrapping_add(512);
+
+        let p3 = s7 + s3;
+        let p4 = s5 + s1;
+        let p1 = s7 + s1;
+        let p2 = s5 + s3;
+        let p5 = (p3 + p4).wrapping_mul(4816);
+        let mut o0 = s7.wrapping_mul(1223);
+        let mut o1 = s5.wrapping_mul(8410);
+        let mut o2 = s3.wrapping_mul(12586);
+        let mut o3 = s1.wrapping_mul(6149);
+        let p1 = p5.wrapping_add(p1.wrapping_mul(-3686));
+        let p2 = p5.wrapping_add(p2.wrapping_mul(-10498));
+        let p3 = p3.wrapping_mul(-8035);
+        let p4 = p4.wrapping_mul(-1598);
+        o3 = o3.wrapping_add(p1).wrapping_add(p4);
+        o2 = o2.wrapping_add(p2).wrapping_add(p3);
+        o1 = o1.wrapping_add(p2).wrapping_add(p4);
+        o0 = o0.wrapping_add(p1).wrapping_add(p3);
+
+        tmp[r] = x0.wrapping_add(o3) >> 10;
+        tmp[r + 7] = x0.wrapping_sub(o3) >> 10;
+        tmp[r + 1] = x1.wrapping_add(o2) >> 10;
+        tmp[r + 6] = x1.wrapping_sub(o2) >> 10;
+        tmp[r + 2] = x2.wrapping_add(o1) >> 10;
+        tmp[r + 5] = x2.wrapping_sub(o1) >> 10;
+        tmp[r + 3] = x3.wrapping_add(o0) >> 10;
+        tmp[r + 4] = x3.wrapping_sub(o0) >> 10;
     }
-    for x in 0..8 {
-        for y in 0..8 {
-            let mut sum = 0.0f32;
-            for v in 0..8 {
-                let c = if v == 0 { 0.70710678 } else { 1.0 };
-                sum += c * tmp[v * 8 + x] * COS_TBL[v][y];
-            }
-            let val = (sum * 0.5 + 128.0).round().clamp(0.0, 255.0) as u8;
-            out[y * 8 + x] = val;
-        }
+
+    // Pass 2: 1D IDCT on columns
+    for col in 0..8 {
+        let s0 = tmp[col];
+        let s1 = tmp[col + 8];
+        let s2 = tmp[col + 16];
+        let s3 = tmp[col + 24];
+        let s4 = tmp[col + 32];
+        let s5 = tmp[col + 40];
+        let s6 = tmp[col + 48];
+        let s7 = tmp[col + 56];
+
+        let p1 = (s2 + s6).wrapping_mul(2217);
+        let t2 = p1.wrapping_add(s6.wrapping_mul(-7568));
+        let t3 = p1.wrapping_add(s2.wrapping_mul(3135));
+        let t0 = (s0 + s4) << 12;
+        let t1 = (s0 - s4) << 12;
+        let bias = 65536 + (128 << 17);
+        let x0 = t0.wrapping_add(t3).wrapping_add(bias);
+        let x3 = t0.wrapping_sub(t3).wrapping_add(bias);
+        let x1 = t1.wrapping_add(t2).wrapping_add(bias);
+        let x2 = t1.wrapping_sub(t2).wrapping_add(bias);
+
+        let p3 = s7 + s3;
+        let p4 = s5 + s1;
+        let p1 = s7 + s1;
+        let p2 = s5 + s3;
+        let p5 = (p3 + p4).wrapping_mul(4816);
+        let mut o0 = s7.wrapping_mul(1223);
+        let mut o1 = s5.wrapping_mul(8410);
+        let mut o2 = s3.wrapping_mul(12586);
+        let mut o3 = s1.wrapping_mul(6149);
+        let p1 = p5.wrapping_add(p1.wrapping_mul(-3686));
+        let p2 = p5.wrapping_add(p2.wrapping_mul(-10498));
+        let p3 = p3.wrapping_mul(-8035);
+        let p4 = p4.wrapping_mul(-1598);
+        o3 = o3.wrapping_add(p1).wrapping_add(p4);
+        o2 = o2.wrapping_add(p2).wrapping_add(p3);
+        o1 = o1.wrapping_add(p2).wrapping_add(p4);
+        o0 = o0.wrapping_add(p1).wrapping_add(p3);
+
+        out[col] = clamp_u8(x0.wrapping_add(o3) >> 17);
+        out[col + 56] = clamp_u8(x0.wrapping_sub(o3) >> 17);
+        out[col + 8] = clamp_u8(x1.wrapping_add(o2) >> 17);
+        out[col + 48] = clamp_u8(x1.wrapping_sub(o2) >> 17);
+        out[col + 16] = clamp_u8(x2.wrapping_add(o1) >> 17);
+        out[col + 40] = clamp_u8(x2.wrapping_sub(o1) >> 17);
+        out[col + 24] = clamp_u8(x3.wrapping_add(o0) >> 17);
+        out[col + 32] = clamp_u8(x3.wrapping_sub(o0) >> 17);
     }
+}
+
+#[inline(always)]
+fn ycbcr_to_rgb_i32(yv: u8, cbv: u8, crv: u8) -> (u8, u8, u8) {
+    let y = yv as i32;
+    let cb = cbv as i32 - 128;
+    let cr = crv as i32 - 128;
+    let r = clamp_u8(y + ((cr * 91881 + 32768) >> 16));
+    let g = clamp_u8(y + ((-cb * 22554 - cr * 46802 + 32768) >> 16));
+    let b = clamp_u8(y + ((cb * 116130 + 32768) >> 16));
+    (r, g, b)
 }
 
 #[derive(Clone, Default)]
@@ -491,6 +639,10 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     let rgba_len = width.checked_mul(height).and_then(|p| p.checked_mul(4))?;
                     let mut rgba = vec![255u8; rgba_len];
                     let mut mcu_count = 0usize;
+                    let mut planes: Vec<Vec<u8>> = comps
+                        .iter()
+                        .map(|c| vec![128u8; c.h_samp * 8 * c.v_samp * 8])
+                        .collect();
 
                     for mr in 0..mcu_rows {
                         for mc in 0..mcu_cols {
@@ -502,11 +654,9 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                             }
                             mcu_count += 1;
 
-                            let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
-                            for c in &mut comps {
+                            for (ci, c) in comps.iter_mut().enumerate() {
                                 let pw = c.h_samp * 8;
-                                let ph = c.v_samp * 8;
-                                let mut plane = vec![128u8; pw * ph];
+                                let plane = &mut planes[ci];
                                 for bv in 0..c.v_samp {
                                     for bh in 0..c.h_samp {
                                         let mut block = [0i32; 64];
@@ -561,7 +711,6 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                         }
                                     }
                                 }
-                                planes.push(plane);
                             }
 
                             for py in 0..mcu_h {
@@ -574,18 +723,13 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                                     if ix >= width {
                                         continue;
                                     }
-                                    let yv = sample_plane(&planes[0], comps[0].h_samp, comps[0].v_samp, px, py, max_h, max_v) as f32;
+                                    let yv = sample_plane(&planes[0], comps[0].h_samp, comps[0].v_samp, px, py, max_h, max_v);
                                     let (r, g, b) = if comps.len() >= 3 {
-                                        let cb = sample_plane(&planes[1], comps[1].h_samp, comps[1].v_samp, px, py, max_h, max_v) as f32 - 128.0;
-                                        let cr = sample_plane(&planes[2], comps[2].h_samp, comps[2].v_samp, px, py, max_h, max_v) as f32 - 128.0;
-                                        (
-                                            (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8,
-                                            (yv - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8,
-                                            (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8,
-                                        )
+                                        let cb = sample_plane(&planes[1], comps[1].h_samp, comps[1].v_samp, px, py, max_h, max_v);
+                                        let cr = sample_plane(&planes[2], comps[2].h_samp, comps[2].v_samp, px, py, max_h, max_v);
+                                        ycbcr_to_rgb_i32(yv, cb, cr)
                                     } else {
-                                        let g = yv.round().clamp(0.0, 255.0) as u8;
-                                        (g, g, g)
+                                        (yv, yv, yv)
                                     };
                                     let di = (iy * width + ix) * 4;
                                     rgba[di] = r;
@@ -781,14 +925,16 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
         let mcu_h = max_v * 8;
         let rgba_len = width.checked_mul(height).and_then(|p| p.checked_mul(4))?;
         let mut rgba = vec![255u8; rgba_len];
+        let mut planes: Vec<Vec<u8>> = comps
+            .iter()
+            .map(|c| vec![128u8; c.h_samp * 8 * c.v_samp * 8])
+            .collect();
         for mr in 0..mcu_rows {
             for mc in 0..mcu_cols {
-                let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
                 for (ci, c) in comps.iter().enumerate() {
                     let pw = c.h_samp * 8;
-                    let ph = c.v_samp * 8;
                     let bw = prog_blocks_w[ci];
-                    let mut plane = vec![128u8; pw * ph];
+                    let plane = &mut planes[ci];
                     for bv in 0..c.v_samp {
                         for bh_i in 0..c.h_samp {
                             let by = mr * c.v_samp + bv;
@@ -808,7 +954,6 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                             }
                         }
                     }
-                    planes.push(plane);
                 }
                 for py in 0..mcu_h {
                     let iy = mr * mcu_h + py;
@@ -816,18 +961,13 @@ pub fn decode_jpeg_rgba(data: &[u8]) -> Option<RgbaImage> {
                     for px in 0..mcu_w {
                         let ix = mc * mcu_w + px;
                         if ix >= width { continue; }
-                        let yv = sample_plane(&planes[0], comps[0].h_samp, comps[0].v_samp, px, py, max_h, max_v) as f32;
+                        let yv = sample_plane(&planes[0], comps[0].h_samp, comps[0].v_samp, px, py, max_h, max_v);
                         let (r, g, b) = if comps.len() >= 3 {
-                            let cb = sample_plane(&planes[1], comps[1].h_samp, comps[1].v_samp, px, py, max_h, max_v) as f32 - 128.0;
-                            let cr = sample_plane(&planes[2], comps[2].h_samp, comps[2].v_samp, px, py, max_h, max_v) as f32 - 128.0;
-                            (
-                                (yv + 1.402 * cr).round().clamp(0.0, 255.0) as u8,
-                                (yv - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8,
-                                (yv + 1.772 * cb).round().clamp(0.0, 255.0) as u8,
-                            )
+                            let cb = sample_plane(&planes[1], comps[1].h_samp, comps[1].v_samp, px, py, max_h, max_v);
+                            let cr = sample_plane(&planes[2], comps[2].h_samp, comps[2].v_samp, px, py, max_h, max_v);
+                            ycbcr_to_rgb_i32(yv, cb, cr)
                         } else {
-                            let g = yv.round().clamp(0.0, 255.0) as u8;
-                            (g, g, g)
+                            (yv, yv, yv)
                         };
                         let di = (iy * width + ix) * 4;
                         rgba[di] = r;

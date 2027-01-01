@@ -155,14 +155,27 @@ impl StarfishFfi {
             if load_with_data.is_none() && load_legacy.is_none() {
                 return None;
             }
-            let feed_modern = opt_sym!(
-                "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc",
-                unsafe extern "C" fn(*mut ModernStdString, *mut c_void, *const c_char)
+            let dtor_str_modern = opt_sym!(
+                "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev",
+                unsafe extern "C" fn(*mut ModernStdString)
             );
-            let feed_legacy = opt_sym!(
-                "_ZN17StarfishMediaAPIs4FeedEPKc",
-                unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *const c_char)
-            );
+            let dtor_str_legacy = opt_sym!("_ZNSsD1Ev", unsafe extern "C" fn(*mut LegacyStdString));
+            let feed_modern = if dtor_str_modern.is_some() {
+                opt_sym!(
+                    "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc",
+                    unsafe extern "C" fn(*mut ModernStdString, *mut c_void, *const c_char)
+                )
+            } else {
+                None
+            };
+            let feed_legacy = if dtor_str_legacy.is_some() {
+                opt_sym!(
+                    "_ZN17StarfishMediaAPIs4FeedEPKc",
+                    unsafe extern "C" fn(*mut LegacyStdString, *mut c_void, *const c_char)
+                )
+            } else {
+                None
+            };
             if feed_modern.is_none() && feed_legacy.is_none() {
                 return None;
             }
@@ -176,11 +189,8 @@ impl StarfishFfi {
                 load_legacy,
                 feed_modern,
                 feed_legacy,
-                dtor_str_modern: opt_sym!(
-                    "_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEED1Ev",
-                    unsafe extern "C" fn(*mut ModernStdString)
-                ),
-                dtor_str_legacy: opt_sym!("_ZNSsD1Ev", unsafe extern "C" fn(*mut LegacyStdString)),
+                dtor_str_modern,
+                dtor_str_legacy,
                 notify_foreground,
                 _notify_background: opt_sym!("_ZN17StarfishMediaAPIs16notifyBackgroundEv", unsafe extern "C" fn(*mut c_void) -> bool),
                 play,
@@ -198,10 +208,9 @@ impl StarfishFfi {
         None
     }
 
-    fn feed_json(&self, obj: *mut c_void, payload: &str) -> Result<String> {
-        let c_payload = CString::new(payload).map_err(|_| Error::Media("Invalid feed JSON".into()))?;
+    fn feed_cstr(&self, obj: *mut c_void, c_payload: &CStr) -> Result<String> {
         unsafe {
-            if let Some(f) = self.feed_modern {
+            if let (Some(f), Some(d)) = (self.feed_modern, self.dtor_str_modern) {
                 let mut out = ModernStdString { ptr: std::ptr::null(), len: 0, inline_or_cap: [0; 4] };
                 f(&mut out, obj, c_payload.as_ptr());
                 let text = if !out.ptr.is_null() {
@@ -209,12 +218,10 @@ impl StarfishFfi {
                 } else {
                     String::new()
                 };
-                if let Some(d) = self.dtor_str_modern {
-                    d(&mut out);
-                }
+                d(&mut out);
                 return Ok(text);
             }
-            if let Some(f) = self.feed_legacy {
+            if let (Some(f), Some(d)) = (self.feed_legacy, self.dtor_str_legacy) {
                 let mut out = LegacyStdString { ptr: std::ptr::null() };
                 f(&mut out, obj, c_payload.as_ptr());
                 let text = if !out.ptr.is_null() {
@@ -222,9 +229,7 @@ impl StarfishFfi {
                 } else {
                     String::new()
                 };
-                if let Some(d) = self.dtor_str_legacy {
-                    d(&mut out);
-                }
+                d(&mut out);
                 return Ok(text);
             }
         }
@@ -294,6 +299,7 @@ struct DecoderStatus {
     playing: AtomicI32,
     ended: AtomicI32,
     resetting: AtomicI32,
+    acb_ready: AtomicI32,
     frame_ns: AtomicI64,
     dropped: AtomicU64,
     active: AtomicBool,
@@ -308,6 +314,7 @@ impl DecoderStatus {
             playing: AtomicI32::new(0),
             ended: AtomicI32::new(0),
             resetting: AtomicI32::new(0),
+            acb_ready: AtomicI32::new(0),
             frame_ns: AtomicI64::new(-1),
             dropped: AtomicU64::new(0),
             active: AtomicBool::new(true),
@@ -315,10 +322,26 @@ impl DecoderStatus {
     }
 }
 
-static ACB_DISPLAY_READY: AtomicI32 = AtomicI32::new(0);
+static ACB_CALLBACK_SLOTS: Mutex<Vec<(c_long, Arc<DecoderStatus>)>> = Mutex::new(Vec::new());
 static SF_NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 static SF_CALLBACK_SLOTS: Mutex<Vec<(usize, Arc<DecoderStatus>)>> = Mutex::new(Vec::new());
 static LEGACY_STATUS_SLOT: Mutex<Option<Arc<DecoderStatus>>> = Mutex::new(None);
+
+fn register_acb_slot(acb_id: c_long, status: &Arc<DecoderStatus>) {
+    if let Ok(mut slots) = ACB_CALLBACK_SLOTS.lock() {
+        slots.retain(|(id, _)| *id != acb_id);
+        slots.push((acb_id, Arc::clone(status)));
+    }
+}
+
+fn unregister_acb_slot(acb_id: c_long) {
+    if acb_id < 0 {
+        return;
+    }
+    if let Ok(mut slots) = ACB_CALLBACK_SLOTS.lock() {
+        slots.retain(|(id, _)| *id != acb_id);
+    }
+}
 
 fn register_status_slot(status: &Arc<DecoderStatus>) -> usize {
     let mut token = SF_NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -344,7 +367,7 @@ fn unregister_status_slot(token: usize, status: &Arc<DecoderStatus>) {
 }
 
 unsafe extern "C" fn acb_display_callback(
-    _id: c_long,
+    id: c_long,
     _task: c_long,
     event: c_long,
     app_state: c_long,
@@ -352,7 +375,15 @@ unsafe extern "C" fn acb_display_callback(
     _reply: *const c_char,
 ) {
     if event == 1 && app_state == ACB_APP_FOREGROUND && play_state == ACB_PLAY_LOADED {
-        ACB_DISPLAY_READY.store(1, Ordering::Release);
+        let status = ACB_CALLBACK_SLOTS
+            .lock()
+            .ok()
+            .and_then(|slots| slots.iter().find(|(aid, _)| *aid == id).map(|(_, s)| Arc::clone(s)));
+        if let Some(st) = status {
+            if st.active.load(Ordering::Acquire) {
+                st.acb_ready.store(1, Ordering::Release);
+            }
+        }
     }
 }
 
@@ -532,6 +563,7 @@ struct StarfishSession {
     display_playing: bool,
     pending_video_meta: Option<CString>,
     eos_sent: bool,
+    feed_buf: Vec<u8>,
 }
 
 impl StarfishSession {
@@ -581,11 +613,11 @@ impl StarfishSession {
         .to_json_string();
         let pending_video_meta = CString::new(meta_str).ok();
 
-        ACB_DISPLAY_READY.store(0, Ordering::Release);
         let mut acb_id: c_long = -1;
         if let Some(ref a) = acb {
             let id = unsafe { (a.create)() };
             if id >= 0 {
+                register_acb_slot(id, &status);
                 let c_app = CString::new(app_id).unwrap_or_else(|_| CString::new("com.rusttube.app").unwrap());
                 let ok_init = unsafe { (a.initialize)(id, 10, c_app.as_ptr(), acb_display_callback) };
                 if ok_init {
@@ -603,6 +635,7 @@ impl StarfishSession {
                     };
                     acb_id = id;
                 } else {
+                    unregister_acb_slot(id);
                     unsafe { (a.destroy)(id); }
                 }
             }
@@ -626,6 +659,7 @@ impl StarfishSession {
             }
         };
         if !loaded_ok {
+            unregister_acb_slot(acb_id);
             unregister_status_slot(cb_token, &status);
             if let Some(ref a) = acb {
                 if acb_id >= 0 {
@@ -640,6 +674,7 @@ impl StarfishSession {
             sf, acb, storage, status, cb_token, acb_id,
             display_bound: false, display_playing: false,
             pending_video_meta, eos_sent: false,
+            feed_buf: Vec::with_capacity(128),
         })
     }
 
@@ -660,7 +695,7 @@ impl StarfishSession {
             }
             self.display_bound = true;
         }
-        if !self.display_playing && self.acb_id >= 0 && ACB_DISPLAY_READY.load(Ordering::Acquire) != 0 {
+        if !self.display_playing && self.acb_id >= 0 && self.status.acb_ready.load(Ordering::Acquire) != 0 {
             if let Some(ref a) = self.acb {
                 let mut task: c_long = 0;
                 if let Some(ref meta) = self.pending_video_meta {
@@ -673,15 +708,22 @@ impl StarfishSession {
     }
 
     fn feed_packet(&mut self, data: &[u8], pts_secs: f64, is_video: bool) -> Result<bool> {
+        use std::io::Write;
         if data.is_empty() { return Ok(true); }
-        let body = format!(
+        self.feed_buf.clear();
+        let _ = write!(
+            &mut self.feed_buf,
             r#"{{"bufferAddr":"0x{:x}","bufferSize":{},"pts":{},"esData":{}}}"#,
-            data.as_ptr() as usize, data.len(),
+            data.as_ptr() as usize,
+            data.len(),
             (pts_secs.max(0.0) * 1e9) as i64,
             if is_video { 1 } else { 2 }
         );
-        let obj = self.obj_ptr();
-        let reply = self.sf.feed_json(obj, &body)?;
+        self.feed_buf.push(0);
+        let c_payload = CStr::from_bytes_with_nul(&self.feed_buf)
+            .map_err(|_| Error::Media("Invalid feed JSON".into()))?;
+        let obj = self.storage.as_mut() as *mut StarfishStorage as *mut c_void;
+        let reply = self.sf.feed_cstr(obj, c_payload)?;
         if reply.contains("BufferFull") || reply.contains("Pending") { return Ok(false); }
         if reply.contains("Ok") { return Ok(true); }
         Err(Error::Media(format!("Starfish Feed rejected: {}", reply)))
@@ -747,8 +789,11 @@ impl Drop for StarfishSession {
         let obj = self.obj_ptr();
         unsafe { let _ = (self.sf.unload)(obj); }
         let start = Instant::now();
-        while self.status.unloaded.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2) {
+        while self.status.unloaded.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_millis(400) {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.acb_id >= 0 {
+            unregister_acb_slot(self.acb_id);
         }
         if let Some(ref a) = self.acb {
             if self.acb_id >= 0 {
@@ -773,7 +818,7 @@ struct SharedState {
     paused: AtomicBool,
     muted: AtomicBool,
     speed_x100: AtomicU32,
-    stop_flag: AtomicBool,
+    stop_flag: Arc<AtomicBool>,
     seek_target_ms: AtomicI64,
     video_area: Mutex<(i32, i32, i32, i32)>,
     area_dirty: AtomicBool,
@@ -788,7 +833,7 @@ impl SharedState {
             position_ms: AtomicU64::new(0), buffered_ms: AtomicU64::new(0),
             state: AtomicU32::new(0), paused: AtomicBool::new(false),
             muted: AtomicBool::new(false), speed_x100: AtomicU32::new(100),
-            stop_flag: AtomicBool::new(false), seek_target_ms: AtomicI64::new(-1),
+            stop_flag: Arc::new(AtomicBool::new(false)), seek_target_ms: AtomicI64::new(-1),
             video_area: Mutex::new(area), area_dirty: AtomicBool::new(false),
             last_error: Mutex::new(None),
             stall_count: AtomicU32::new(0),
@@ -998,12 +1043,20 @@ fn apply_stream_headers(req: HttpRequest, ua: &str) -> HttpRequest {
         .with_header("DNT", "?1")
 }
 
-fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64, ua: &str) -> Result<Vec<u8>> {
+fn fetch_range(
+    http: &Arc<dyn HttpClient>,
+    url: &str,
+    start: u64,
+    end: u64,
+    ua: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Vec<u8>> {
     let req = apply_stream_headers(
         HttpRequest::get(url).with_header("Range", format!("bytes={}-{}", start, end)),
         ua,
     )
-    .with_timeout_ms(12000);
+    .with_timeout_ms(12000)
+    .with_cancel_flag(Arc::clone(cancel));
     let resp = http.execute(&req)?;
     if resp.status != 200 && resp.status != 206 {
         return Err(Error::HttpStatus { status: resp.status, body: String::new() });
@@ -1011,10 +1064,15 @@ fn fetch_range(http: &Arc<dyn HttpClient>, url: &str, start: u64, end: u64, ua: 
     Ok(resp.body)
 }
 
-fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str, ua: &str) -> Result<(Mp4Init, Vec<u8>)> {
+fn fetch_mp4_init(
+    http: &Arc<dyn HttpClient>,
+    url: &str,
+    ua: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Mp4Init, Vec<u8>)> {
     let mut chunk_end = 262_143u64;
     for _ in 0..3 {
-        let bytes = fetch_range(http, url, 0, chunk_end, ua)?;
+        let bytes = fetch_range(http, url, 0, chunk_end, ua, cancel)?;
         let init = parse_init(&bytes);
         let has_track = init.video.is_some() || init.audio.is_some();
         let has_sidx = !init.segments.is_empty();
@@ -1023,7 +1081,7 @@ fn fetch_mp4_init(http: &Arc<dyn HttpClient>, url: &str, ua: &str) -> Result<(Mp
         }
         chunk_end = (chunk_end + 1) * 4 - 1;
     }
-    let bytes = fetch_range(http, url, 0, 524_287, ua)?;
+    let bytes = fetch_range(http, url, 0, 524_287, ua, cancel)?;
     let init = parse_init(&bytes);
     Ok((init, bytes))
 }
@@ -1077,7 +1135,7 @@ fn run_mp4_loop(
     shared: &Arc<SharedState>,
     ua: &str,
 ) {
-    let (v_init, v_head) = match fetch_mp4_init(http, &vstream.url, ua) {
+    let (v_init, v_head) = match fetch_mp4_init(http, &vstream.url, ua, &shared.stop_flag) {
         Ok(v) => v,
         Err(e) => {
             if let Some(code) = is_fatal_403_error(&e) {
@@ -1104,7 +1162,7 @@ fn run_mp4_loop(
     };
 
     let (a_init_opt, _a_head) = if let Some(as_ref) = astream {
-        match fetch_mp4_init(http, &as_ref.url, ua) {
+        match fetch_mp4_init(http, &as_ref.url, ua, &shared.stop_flag) {
             Ok((ai, ah)) => (Some(ai), ah),
             Err(e) => {
                 if let Some(code) = is_fatal_403_error(&e) {
@@ -1167,7 +1225,7 @@ fn run_mp4_loop(
     let mut a_thread: Option<JoinHandle<()>> = None;
 
     let v_rx = if v_init.is_fragmented && !v_init.segments.is_empty() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(6);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(3);
         let http_v = http.clone();
         let url_v = vstream.url.clone();
         let segs_v = v_init.segments.clone();
@@ -1201,7 +1259,7 @@ fn run_mp4_loop(
                 let seg = &segs_v[idx];
                 idx += 1;
                 let dl_start = Instant::now();
-                match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v) {
+                match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v, &stop_v.stop_flag) {
                     Ok(seg_bytes) => {
                         let ms = dl_start.elapsed().as_millis().max(1) as u64;
                         let kbps = ((seg_bytes.len() as u64) * 8 / ms).min(u32::MAX as u64) as u32;
@@ -1253,36 +1311,56 @@ fn run_mp4_loop(
         v_thread = Some(handle);
         Some(rx)
     } else {
-        if !v_init.is_fragmented && !v_track.samples.is_empty() {
-            let last = v_track.samples.last().map(|s| s.offset + s.size as u64).unwrap_or(0);
-            let full = if last <= v_head.len() as u64 {
-                v_head.clone()
-            } else {
-                fetch_range(http, &vstream.url, 0, last.min(32 * 1024 * 1024), ua).unwrap_or(v_head.clone())
-            };
-            let v_start = if start_secs > 0.0 {
-                v_track.samples.iter().rposition(|s| s.is_keyframe && s.pts_secs <= start_secs).unwrap_or(0)
-            } else {
-                0
-            };
-            build_video_packets(&v_track.samples[v_start..], &full, 0, avc.as_ref(), &mut v_queue);
-            if let Some(ref at) = a_track {
-                let a_start = if start_secs > 0.0 {
-                    at.samples.iter().rposition(|s| s.pts_secs <= start_secs).unwrap_or(0)
-                } else {
-                    0
-                };
-                build_audio_packets(&at.samples[a_start..], &full, 0, &aac, &mut a_queue);
-            }
-        }
-        v_eof = true;
-        a_eof = true;
         None
     };
 
+    struct ProgressiveMp4Window {
+        samples: Vec<Mp4Sample>,
+        idx: usize,
+        chunk_start: u64,
+        chunk_buf: Vec<u8>,
+        consecutive_errs: u32,
+    }
+    let mut prog_mp4: Option<ProgressiveMp4Window> =
+        if !v_init.is_fragmented && !v_track.samples.is_empty() {
+            let mut all_samples = Vec::with_capacity(
+                v_track.samples.len() + a_track.as_ref().map(|t| t.samples.len()).unwrap_or(0),
+            );
+            all_samples.extend(v_track.samples.iter().cloned());
+            if let Some(ref at) = a_track {
+                all_samples.extend(at.samples.iter().cloned());
+            }
+            all_samples.sort_by(|a, b| {
+                a.dts_secs
+                    .partial_cmp(&b.dts_secs)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let init_idx = if start_secs > 0.0 {
+                all_samples
+                    .iter()
+                    .rposition(|s| s.is_video && s.is_keyframe && s.dts_secs <= start_secs)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Some(ProgressiveMp4Window {
+                samples: all_samples,
+                idx: init_idx,
+                chunk_start: 0,
+                chunk_buf: v_head,
+                consecutive_errs: 0,
+            })
+        } else {
+            if v_rx.is_none() {
+                v_eof = true;
+                a_eof = true;
+            }
+            None
+        };
+
     let a_rx = if let (Some(as_ref), Some(ref ai), Some(ref at)) = (astream, &a_init_opt, &a_track) {
         if ai.is_fragmented && !ai.segments.is_empty() {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(8);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(4);
             let http_a = http.clone();
             let url_a = as_ref.url.clone();
             let segs_a = ai.segments.clone();
@@ -1315,7 +1393,7 @@ fn run_mp4_loop(
                     }
                     let seg = &segs_a[idx];
                     idx += 1;
-                    match fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a) {
+                    match fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a, &stop_a.stop_flag) {
                         Ok(seg_bytes) => {
                             consecutive_errs = 0;
                             forbidden_retries = 0;
@@ -1396,6 +1474,15 @@ fn run_mp4_loop(
                 v_seek_gen.store(cur_seek_gen, Ordering::Release);
                 v_seek_idx.store(idx as i64, Ordering::Release);
                 v_eof = false;
+            } else if let Some(ref mut prog) = prog_mp4 {
+                prog.idx = prog
+                    .samples
+                    .iter()
+                    .rposition(|s| s.is_video && s.is_keyframe && s.dts_secs <= target_s)
+                    .unwrap_or(0);
+                prog.consecutive_errs = 0;
+                v_eof = false;
+                a_eof = a_track.is_none();
             }
             if let Some(ref ai) = a_init_opt {
                 if ai.is_fragmented {
@@ -1416,7 +1503,7 @@ fn run_mp4_loop(
         }
 
         if let Some(ref rx) = v_rx {
-            while v_queue.len() < 480 {
+            while v_queue.len() < 180 {
                 match rx.try_recv() {
                     Ok((g, pkts, eof)) => {
                         if g == cur_seek_gen {
@@ -1429,7 +1516,7 @@ fn run_mp4_loop(
             }
         }
         if let Some(ref rx) = a_rx {
-            while a_queue.len() < 900 {
+            while a_queue.len() < 320 {
                 match rx.try_recv() {
                     Ok((g, pkts, eof)) => {
                         if g == cur_seek_gen {
@@ -1439,6 +1526,76 @@ fn run_mp4_loop(
                     }
                     Err(_) => break,
                 }
+            }
+        }
+        if let Some(ref mut prog) = prog_mp4 {
+            while !shared.stop_flag.load(Ordering::Relaxed)
+                && prog.idx < prog.samples.len()
+                && v_queue.len() < 120
+                && a_queue.len() < 240
+            {
+                let s = &prog.samples[prog.idx];
+                let s_end = s.offset.saturating_add(s.size as u64);
+                if s.offset < prog.chunk_start || s_end > prog.chunk_start + prog.chunk_buf.len() as u64 {
+                    let window_end = s.offset.saturating_add(524_287).max(s_end.saturating_sub(1));
+                    let dl_start = Instant::now();
+                    match fetch_range(http, &vstream.url, s.offset, window_end, ua, &shared.stop_flag) {
+                        Ok(body) if !body.is_empty() => {
+                            let ms = dl_start.elapsed().as_millis().max(1) as u64;
+                            let kbps = ((body.len() as u64) * 8 / ms).min(u32::MAX as u64) as u32;
+                            shared.last_kbps.store(kbps, Ordering::Relaxed);
+                            prog.consecutive_errs = 0;
+                            prog.chunk_start = s.offset;
+                            prog.chunk_buf = body;
+                        }
+                        Ok(_) => {
+                            prog.idx = prog.samples.len();
+                            break;
+                        }
+                        Err(e) => {
+                            if shared.stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Some(code) = is_fatal_403_error(&e) {
+                                http.reset_connections();
+                                shared.set_error(format!("HTTP {}: срок действия видеопотока истёк", code));
+                                shared.stop_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            prog.consecutive_errs += 1;
+                            if prog.consecutive_errs > 4 {
+                                shared.set_error(format!("Сбой загрузки MP4-окна: {}", e));
+                                shared.stop_flag.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            sleep_interruptible(&shared.stop_flag, 250);
+                            break;
+                        }
+                    }
+                }
+                let rel = s.offset.saturating_sub(prog.chunk_start) as usize;
+                let rel_end = rel.saturating_add(s.size as usize);
+                if rel_end <= prog.chunk_buf.len() {
+                    if s.is_video {
+                        let payload = match avc.as_ref() {
+                            Some(cfg) => avcc_to_annexb(cfg, &prog.chunk_buf[rel..rel_end], s.is_keyframe),
+                            None => prog.chunk_buf[rel..rel_end].to_vec(),
+                        };
+                        if !payload.is_empty() {
+                            v_queue.push_back(EsPacket { data: payload, pts_secs: s.pts_secs });
+                        }
+                    } else {
+                        let adts = wrap_adts(&aac, &prog.chunk_buf[rel..rel_end]);
+                        if !adts.is_empty() {
+                            a_queue.push_back(EsPacket { data: adts, pts_secs: s.pts_secs });
+                        }
+                    }
+                }
+                prog.idx += 1;
+            }
+            if prog.idx >= prog.samples.len() {
+                v_eof = true;
+                a_eof = true;
             }
         }
 
@@ -1563,7 +1720,7 @@ fn run_hls_loop(
     ua: &str,
 ) {
     let master_resp = match http.execute(
-        &apply_stream_headers(HttpRequest::get(hls_url), ua).with_timeout_ms(10000),
+        &apply_stream_headers(HttpRequest::get(hls_url), ua).with_timeout_ms(10000).with_cancel_flag(Arc::clone(&shared.stop_flag)),
     ) {
         Ok(r) => r,
         Err(e) => { shared.set_error(format!("HLS manifest error: {}", e)); return; }
@@ -1620,7 +1777,7 @@ fn run_hls_loop(
         }
         shared.set_state(PlaybackState::Playing);
         match http.execute(
-            &apply_stream_headers(HttpRequest::get(&media_url), ua).with_timeout_ms(8000),
+            &apply_stream_headers(HttpRequest::get(&media_url), ua).with_timeout_ms(8000).with_cancel_flag(Arc::clone(&shared.stop_flag)),
         ) {
             Ok(resp) if resp.status == 403 || resp.status == 410 => {
                 http.reset_connections();
@@ -1687,7 +1844,7 @@ fn run_hls_loop(
                         }
                         shared.set_state(PlaybackState::Playing);
                         match http.execute(
-                            &apply_stream_headers(HttpRequest::get(&seg.url), ua).with_timeout_ms(8000),
+                            &apply_stream_headers(HttpRequest::get(&seg.url), ua).with_timeout_ms(8000).with_cancel_flag(Arc::clone(&shared.stop_flag)),
                         ) {
                             Ok(ts) if ts.status == 403 || ts.status == 410 => {
                                 http.reset_connections();
@@ -1823,5 +1980,26 @@ mod p0_starfish_tests {
             .and_then(|o| o.get("appId"))
             .and_then(JsonValue::as_str);
         assert_eq!(app_id, Some("com.app\"evil"));
+    }
+
+    #[test]
+    fn test_acb_callback_slots_isolate_sessions_by_acb_id() {
+        let st1 = Arc::new(DecoderStatus::new());
+        let st2 = Arc::new(DecoderStatus::new());
+        register_acb_slot(101, &st1);
+        register_acb_slot(202, &st2);
+
+        unsafe {
+            acb_display_callback(202, 0, 1, ACB_APP_FOREGROUND, ACB_PLAY_LOADED, std::ptr::null());
+        }
+        assert_eq!(st1.acb_ready.load(Ordering::Acquire), 0);
+        assert_eq!(st2.acb_ready.load(Ordering::Acquire), 1);
+
+        unregister_acb_slot(101);
+        unregister_acb_slot(202);
+        unsafe {
+            acb_display_callback(101, 0, 1, ACB_APP_FOREGROUND, ACB_PLAY_LOADED, std::ptr::null());
+        }
+        assert_eq!(st1.acb_ready.load(Ordering::Acquire), 0);
     }
 }

@@ -297,7 +297,7 @@ impl Default for AppConfig {
             default_playback_speed: 1.0,
             prefer_avc_hw: true,
             autoplay_next: true,
-            texture_cache_mb: 48,
+            texture_cache_mb: 24,
             sponsorblock: SponsorBlockConfig::default(),
             subtitles: SubtitleConfig::default(),
             anim_ui: true,
@@ -366,7 +366,7 @@ impl AppConfig {
                     cfg.autoplay_next = b;
                 }
                 if let Some(mb) = v.get("texture_cache_mb").and_then(JsonValue::as_u64) {
-                    cfg.texture_cache_mb = (mb as usize).clamp(16, 128);
+                    cfg.texture_cache_mb = (mb as usize).clamp(16, 64);
                 }
                 if let Some(b) = v.get("sponsorblock_enabled").and_then(JsonValue::as_bool) {
                     cfg.sponsorblock.enabled = b;
@@ -480,9 +480,7 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
+        // Non-blocking save: enqueued to AsyncDiskWriter (creates parent dirs on background thread).
         let cats_json = JsonValue::object(
             self.sponsorblock
                 .categories
@@ -528,7 +526,8 @@ impl AppConfig {
             ("sleep_brightness_cap", JsonValue::Number(self.sleep_mode.brightness_cap as f64)),
             ("sleep_fixed_video_brightness", JsonValue::Bool(self.sleep_mode.fixed_video_brightness)),
         ]);
-        crate::storage::atomic_write_private(path, root.to_json_string().as_bytes())
+        crate::storage::async_write_private(path.to_path_buf(), root.to_json_string().into_bytes());
+        Ok(())
     }
 }
 

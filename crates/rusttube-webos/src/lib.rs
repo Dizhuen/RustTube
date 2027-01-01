@@ -159,6 +159,12 @@ struct BatchVert {
 }
 
 #[derive(Clone, Copy)]
+struct TexEntry {
+    tex: c_uint,
+    prerounded: bool,
+}
+
+#[derive(Clone, Copy)]
 enum DrawRunKind {
     Solid,
     AlphaTex(c_uint),
@@ -238,7 +244,7 @@ pub struct Gles2Renderer {
     circle_tex: c_uint,
     font_tex: c_uint,
     icon_tex: c_uint,
-    thumb_textures: ByteBoundedLru<String, c_uint>,
+    thumb_textures: ByteBoundedLru<String, TexEntry>,
     thumb_uploaded_at: std::collections::HashMap<String, std::time::Instant>,
 
     gl_viewport: unsafe extern "C" fn(c_int, c_int, c_int, c_int),
@@ -581,7 +587,7 @@ precision mediump float;
                 circle_tex,
                 font_tex,
                 icon_tex,
-                thumb_textures: ByteBoundedLru::new(48 * 1024 * 1024),
+                thumb_textures: ByteBoundedLru::new(24 * 1024 * 1024),
                 thumb_uploaded_at: std::collections::HashMap::new(),
                 gl_viewport: sym!("glViewport", unsafe extern "C" fn(c_int, c_int, c_int, c_int)),
                 gl_clear_color: sym!("glClearColor", unsafe extern "C" fn(c_float, c_float, c_float, c_float)),
@@ -615,20 +621,27 @@ precision mediump float;
     }
 
     pub fn set_vram_limit_mb(&mut self, mb: usize) {
-        let bytes = mb.clamp(8, 256) * 1024 * 1024;
+        let bytes = mb.clamp(16, 64) * 1024 * 1024;
         let evicted = self.thumb_textures.set_max_bytes(bytes);
         if !evicted.is_empty() {
-            unsafe { (self.gl_delete_textures)(evicted.len() as c_int, evicted.as_ptr()); }
+            let tex_ids: Vec<c_uint> = evicted.into_iter().map(|e| e.tex).collect();
+            unsafe { (self.gl_delete_textures)(tex_ids.len() as c_int, tex_ids.as_ptr()); }
         }
     }
 
     /// Uploads a decoded RGBA texture to GLES2 VRAM and returns any LRU-evicted keys
     /// so the caller can keep its download dedup set synchronized with VRAM.
     pub fn upload_image(&mut self, key: &str, img: &RgbaImage) -> Vec<String> {
+        self.upload_image_with_flags(key, img, false)
+    }
+
+    /// Uploads a decoded RGBA texture with `prerounded` metadata so already CPU-rounded
+    /// thumbnails/avatars render through fast `RgbaTex` instead of the `RoundedTex` SDF shader.
+    pub fn upload_image_with_flags(&mut self, key: &str, img: &RgbaImage, prerounded: bool) -> Vec<String> {
         if self.thumb_textures.contains_key(key) || img.width == 0 || img.height == 0 {
             return Vec::new();
         }
-        self.upload_image_inner(key, img, true)
+        self.upload_image_inner(key, img, true, prerounded)
     }
 
     /// Replaces (or inserts) a texture in GLES2 VRAM without fade-in (used for live storyboard tiles).
@@ -636,17 +649,17 @@ precision mediump float;
         if img.width == 0 || img.height == 0 {
             return Vec::new();
         }
-        self.upload_image_inner(key, img, false)
+        self.upload_image_inner(key, img, false, false)
     }
 
     /// Removes a specific texture from GLES2 VRAM (e.g. clearing storyboard preview on video switch).
     pub fn remove_image(&mut self, key: &str) {
         self.thumb_uploaded_at.remove(key);
-        if let Some(tex) = self.thumb_textures.remove(key) {
-            if self.active_tex == tex {
+        if let Some(entry) = self.thumb_textures.remove(key) {
+            if self.active_tex == entry.tex {
                 self.active_tex = 0;
             }
-            unsafe { (self.gl_delete_textures)(1, &tex); }
+            unsafe { (self.gl_delete_textures)(1, &entry.tex); }
         }
     }
 
@@ -654,7 +667,7 @@ precision mediump float;
         self.thumb_uploaded_at.values().any(|t| t.elapsed().as_secs_f32() < 0.25)
     }
 
-    fn upload_image_inner(&mut self, key: &str, img: &RgbaImage, with_fade: bool) -> Vec<String> {
+    fn upload_image_inner(&mut self, key: &str, img: &RgbaImage, with_fade: bool, prerounded: bool) -> Vec<String> {
         if img.width == 0 || img.height == 0 {
             return Vec::new();
         }
@@ -683,7 +696,7 @@ precision mediump float;
             (self.gl_tex_param_i)(0x0DE1, 0x2802, 0x812F);
             (self.gl_tex_param_i)(0x0DE1, 0x2803, 0x812F);
             (self.gl_tex_image_2d)(0x0DE1, 0, 0x1908, img.width as c_int, img.height as c_int, 0, 0x1908, 0x1401, img.data.as_ptr() as *const c_void);
-            let evicted = self.thumb_textures.insert_with_keys(key.to_string(), tex, size_bytes);
+            let evicted = self.thumb_textures.insert_with_keys(key.to_string(), TexEntry { tex, prerounded }, size_bytes);
             if with_fade {
                 self.thumb_uploaded_at.insert(key.to_string(), std::time::Instant::now());
             } else {
@@ -699,7 +712,7 @@ precision mediump float;
                     self.thumb_uploaded_at.remove(&k);
                     evicted_keys.push(k);
                 }
-                evicted_tex.push(t);
+                evicted_tex.push(t.tex);
             }
             (self.gl_delete_textures)(evicted_tex.len() as c_int, evicted_tex.as_ptr());
             evicted_keys
@@ -807,7 +820,26 @@ precision mediump float;
                     if is_offscreen(rx, ry, rw, rh) { continue; }
                     if sw < 0.05 {
                         self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
-                    } else if *radius >= 2.0 { let k = DrawRunKind::SdfRect { w: rw, h: rh, radius: *radius, top: *fill, bot: *fill, sc, sw }; self.push_quad(k, ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh), 0.0, 0.0, 1.0, 1.0, *fill, *fill); } else {
+                    } else if *radius >= 2.0 && fill[3] == 0 && sc[3] > 0 {
+                        let c = (*radius + sw).min(rw * 0.5).min(rh * 0.5);
+                        if rw > c * 2.0 + 1.0 && rh > c * 2.0 + 1.0 {
+                            let quads = build_hollow_rounded_frame_quads(rx, ry, rw, rh, *radius, sc, sw);
+                            for q in &quads {
+                                self.push_quad(
+                                    q.kind,
+                                    ndc_x(q.x0), ndc_y(q.y0), ndc_x(q.x1), ndc_y(q.y1),
+                                    q.u0, q.v0, q.u1, q.v1,
+                                    q.color, q.color,
+                                );
+                            }
+                        } else {
+                            let k = DrawRunKind::SdfRect { w: rw, h: rh, radius: *radius, top: *fill, bot: *fill, sc, sw };
+                            self.push_quad(k, ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh), 0.0, 0.0, 1.0, 1.0, *fill, *fill);
+                        }
+                    } else if *radius >= 2.0 {
+                        let k = DrawRunKind::SdfRect { w: rw, h: rh, radius: *radius, top: *fill, bot: *fill, sc, sw };
+                        self.push_quad(k, ndc_x(rx), ndc_y(ry), ndc_x(rx + rw), ndc_y(ry + rh), 0.0, 0.0, 1.0, 1.0, *fill, *fill);
+                    } else {
                       if fill[3] > 0 {
     self.push_9slice_rounded_rect(rx, ry, rw, rh, *radius, *fill, *fill);
 }
@@ -854,7 +886,7 @@ if sc[3] > 0 {
                 }
                 DrawCmd::Image { key, x, y, w, h, radius } => {
                     if is_offscreen(*x, *y, *w, *h) { continue; }
-                    if let Some(tex) = self.thumb_textures.get(key).copied() {
+                    if let Some(entry) = self.thumb_textures.get(key).copied() {
                         let gpu_r = *radius;
                         let mut fade_done = false;
                         let alpha_f = match self.thumb_uploaded_at.get(key) {
@@ -878,11 +910,8 @@ if sc[3] > 0 {
                             self.push_9slice_rounded_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF]);
                         }
                         let tint = [255, 255, 255, alpha_u8];
-                        if gpu_r < 0.5 {
-                            self.push_quad(DrawRunKind::RgbaTex(tex), ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, tint, tint);
-                        } else {
-                            self.push_quad(DrawRunKind::RoundedTex { tex, w: *w, h: *h, radius: gpu_r, alpha: alpha_u8 }, ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, tint, tint);
-                        }
+                        let img_kind = select_image_run_kind(entry, *w, *h, gpu_r, alpha_u8);
+                        self.push_quad(img_kind, ndc_x(*x), ndc_y(*y), ndc_x(*x + *w), ndc_y(*y + *h), 0.0, 0.0, 1.0, 1.0, tint, tint);
                     } else {
                         self.push_9slice_rounded_rect(*x, *y, *w, *h, *radius, [0x2A, 0x2A, 0x30, 0xFF], [0x1A, 0x1A, 0x1E, 0xFF]);
                     }
@@ -1031,9 +1060,10 @@ if sc[3] > 0 {
 impl Drop for Gles2Renderer {
     fn drop(&mut self) {
         let all = self.thumb_textures.drain_all();
+        let all_ids: Vec<c_uint> = all.into_iter().map(|e| e.tex).collect();
         unsafe {
-            if !all.is_empty() {
-                (self.gl_delete_textures)(all.len() as c_int, all.as_ptr());
+            if !all_ids.is_empty() {
+                (self.gl_delete_textures)(all_ids.len() as c_int, all_ids.as_ptr());
             }
             let static_tex = [self.circle_tex, self.font_tex, self.icon_tex];
             (self.gl_delete_textures)(static_tex.len() as c_int, static_tex.as_ptr());
@@ -1124,6 +1154,7 @@ impl WebOsWindow {
             }
             if sdl_init(0x20) != 0 { return Err(Error::Platform("SDL_Init failed".into())); }
             gl_set_attr(0, 8); gl_set_attr(1, 8); gl_set_attr(2, 8); gl_set_attr(3, 8);
+            gl_set_attr(6, 0); gl_set_attr(7, 0);
             gl_set_attr(21, 4);
             gl_set_attr(17, 2);
             gl_set_attr(18, 0);
@@ -1247,6 +1278,72 @@ pub fn is_webos_runtime() -> bool {
     detected
 }
 
+
+struct FrameQuadSpec {
+    kind: DrawRunKind,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    color: Rgba,
+}
+
+fn select_image_run_kind(entry: TexEntry, w: f32, h: f32, radius: f32, alpha: u8) -> DrawRunKind {
+    if radius < 0.5 || entry.prerounded {
+        DrawRunKind::RgbaTex(entry.tex)
+    } else {
+        DrawRunKind::RoundedTex {
+            tex: entry.tex,
+            w,
+            h,
+            radius,
+            alpha,
+        }
+    }
+}
+
+/// Decomposes a hollow rounded focus frame (`fill[3] == 0, sw >= 0.05, radius >= 2.0`) into:
+/// - 4 cheap `Solid` straight-edge quads (top, bottom, left, right)
+/// - 4 `(radius + sw) x (radius + sw)` corner `SdfRect` quads with exact UV sub-ranges
+/// Eliminates ~90% of SDF fragment shader overdraw on Mali-450.
+fn build_hollow_rounded_frame_quads(
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    radius: f32,
+    sc: Rgba,
+    sw: f32,
+) -> [FrameQuadSpec; 8] {
+    let c = (radius + sw).min(rw * 0.5).min(rh * 0.5);
+    let u_c = (c / rw).clamp(0.0, 0.5);
+    let v_c = (c / rh).clamp(0.0, 0.5);
+    let transparent = [0, 0, 0, 0];
+    let sdf_kind = DrawRunKind::SdfRect {
+        w: rw,
+        h: rh,
+        radius,
+        top: transparent,
+        bot: transparent,
+        sc,
+        sw,
+    };
+    [
+        FrameQuadSpec { kind: DrawRunKind::Solid, x0: rx + c, y0: ry, x1: rx + rw - c, y1: ry + sw, u0: 0.5, v0: 0.5, u1: 0.5, v1: 0.5, color: sc },
+        FrameQuadSpec { kind: DrawRunKind::Solid, x0: rx + c, y0: ry + rh - sw, x1: rx + rw - c, y1: ry + rh, u0: 0.5, v0: 0.5, u1: 0.5, v1: 0.5, color: sc },
+        FrameQuadSpec { kind: DrawRunKind::Solid, x0: rx, y0: ry + c, x1: rx + sw, y1: ry + rh - c, u0: 0.5, v0: 0.5, u1: 0.5, v1: 0.5, color: sc },
+        FrameQuadSpec { kind: DrawRunKind::Solid, x0: rx + rw - sw, y0: ry + c, x1: rx + rw, y1: ry + rh - c, u0: 0.5, v0: 0.5, u1: 0.5, v1: 0.5, color: sc },
+        FrameQuadSpec { kind: sdf_kind, x0: rx, y0: ry, x1: rx + c, y1: ry + c, u0: 0.0, v0: 0.0, u1: u_c, v1: v_c, color: transparent },
+        FrameQuadSpec { kind: sdf_kind, x0: rx + rw - c, y0: ry, x1: rx + rw, y1: ry + c, u0: 1.0 - u_c, v0: 0.0, u1: 1.0, v1: v_c, color: transparent },
+        FrameQuadSpec { kind: sdf_kind, x0: rx, y0: ry + rh - c, x1: rx + c, y1: ry + rh, u0: 0.0, v0: 1.0 - v_c, u1: u_c, v1: 1.0, color: transparent },
+        FrameQuadSpec { kind: sdf_kind, x0: rx + rw - c, y0: ry + rh - c, x1: rx + rw, y1: ry + rh, u0: 1.0 - u_c, v0: 1.0 - v_c, u1: 1.0, v1: 1.0, color: transparent },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::keymap::*;
@@ -1273,6 +1370,31 @@ mod tests {
         raw_std[20..24].copy_from_slice(&0x4000_004Fi32.to_ne_bytes());
         assert_eq!(decode_sdl_keydown(&raw_std, false), Some(RemoteKey::Right));
     } #[test] fn test_webos_exit_key_maps_to_quit() { let mut ev = [0u8; 64]; ev[16] = 1; ev[24..28].copy_from_slice(&WEBOS_KEY_EXIT.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&0x4000_010Fi32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&27i32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Quit)); ev[24..28].copy_from_slice(&WEBOS_KEY_BACK.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev, true), Some(super::PlatformEvent::Key(RemoteKey::Back))); let mut ev_std = [0u8; 64]; ev_std[20..24].copy_from_slice(&27i32.to_ne_bytes()); assert_eq!(decode_sdl_keydown_event(&ev_std, false), Some(super::PlatformEvent::Key(RemoteKey::Back))); }
+
+    #[test]
+    fn test_hollow_rounded_frame_decomposes_to_4_solid_and_4_sdf_corners() {
+        use super::*;
+        let quads = build_hollow_rounded_frame_quads(100.0, 200.0, 320.0, 180.0, 12.0, [255, 255, 255, 255], 4.0);
+        let solid_cnt = quads.iter().filter(|q| matches!(q.kind, DrawRunKind::Solid)).count();
+        let sdf_cnt = quads.iter().filter(|q| matches!(q.kind, DrawRunKind::SdfRect { .. })).count();
+        assert_eq!(solid_cnt, 4);
+        assert_eq!(sdf_cnt, 4);
+        let tl = &quads[4];
+        let br = &quads[7];
+        assert!((tl.u0 - 0.0).abs() < 1e-6 && (tl.u1 - 16.0 / 320.0).abs() < 1e-6);
+        assert!((tl.v0 - 0.0).abs() < 1e-6 && (tl.v1 - 16.0 / 180.0).abs() < 1e-6);
+        assert!((br.u0 - (1.0 - 16.0 / 320.0)).abs() < 1e-6 && (br.u1 - 1.0).abs() < 1e-6);
+        assert!((br.v0 - (1.0 - 16.0 / 180.0)).abs() < 1e-6 && (br.v1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_prerounded_texture_uses_fast_rgba_tex_path() {
+        use super::*;
+        let pre = TexEntry { tex: 7, prerounded: true };
+        assert!(matches!(select_image_run_kind(pre, 320.0, 180.0, 10.0, 255), DrawRunKind::RgbaTex(7)));
+        let raw = TexEntry { tex: 8, prerounded: false };
+        assert!(matches!(select_image_run_kind(raw, 320.0, 180.0, 10.0, 255), DrawRunKind::RoundedTex { tex: 8, .. }));
+    }
 }
 
 

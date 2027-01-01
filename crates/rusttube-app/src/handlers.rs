@@ -522,10 +522,15 @@ pub(crate) fn spawn_search(
     });
 }
 
-pub(crate) fn spawn_suggestions(innertube: &Arc<InnerTubeClient>, query: String, tx: &mpsc::Sender<AsyncMsg>) {
+pub(crate) fn spawn_suggestions(
+    bg_pool: &BgTaskPool,
+    innertube: &Arc<InnerTubeClient>,
+    query: String,
+    tx: &mpsc::Sender<AsyncMsg>,
+) {
     let it = innertube.clone();
     let tx = tx.clone();
-    std::thread::spawn(move || {
+    bg_pool.submit_coalesced("search_suggestions", move || {
         let sugs = it.fetch_search_suggestions(&query);
         let _ = tx.send(AsyncMsg::SearchSuggestions(query, sugs));
     });
@@ -583,6 +588,7 @@ pub(crate) fn handle_keyboard_select(
     col: usize,
     store: &mut UserStore,
     innertube: &Arc<InnerTubeClient>,
+    bg_pool: &BgTaskPool,
     tx: &mpsc::Sender<AsyncMsg>,
 ) {
     if row == rusttube_ui::navigation::SEARCH_KB_ACTION_ROW {
@@ -598,7 +604,7 @@ pub(crate) fn handle_keyboard_select(
             _ => {}
         }
         if !query.trim().is_empty() {
-            spawn_suggestions(innertube, query.clone(), tx);
+            spawn_suggestions(bg_pool, innertube, query.clone(), tx);
         }
         return;
     }
@@ -621,7 +627,7 @@ pub(crate) fn handle_keyboard_select(
         ch => query.push_str(&ch.to_lowercase()),
     }
     if !query.trim().is_empty() {
-        spawn_suggestions(innertube, query.clone(), tx);
+        spawn_suggestions(bg_pool, innertube, query.clone(), tx);
     }
 }
 
@@ -669,7 +675,7 @@ struct ThumbJob {
     url: String,
     max_w: u32,
     max_h: u32,
-    round_corners: bool,
+    corner_radius: Option<f32>,
 }
 
 /// Persistent 2-worker thumbnail & avatar decoder pool (Invariant #3: max 2 decoder workers).
@@ -683,7 +689,7 @@ pub(crate) struct ThumbnailLoader {
 impl ThumbnailLoader {
     pub(crate) fn new(
         http: Arc<dyn HttpClient>,
-        tx: mpsc::Sender<(String, RgbaImage)>,
+        tx: mpsc::Sender<(String, RgbaImage, bool)>,
         cache_dir: PathBuf,
     ) -> Self {
         let state = Arc::new((
@@ -750,10 +756,13 @@ impl ThumbnailLoader {
                     };
                     if let Some(body) = raw_bytes {
                         if let Some(mut img) = decode_image_rgba(&body, j.max_w, j.max_h) {
-                            if j.round_corners {
-                                round_image_corners(&mut img, 10.0);
-                            }
-                            let _ = tx_c.send((j.key, img));
+                            let prerounded = if let Some(r) = j.corner_radius {
+                                round_image_corners(&mut img, r);
+                                true
+                            } else {
+                                false
+                            };
+                            let _ = tx_c.send((j.key, img, prerounded));
                         }
                     }
                 }
@@ -779,7 +788,7 @@ impl ThumbnailLoader {
                     url: optimize_thumb_url(&item.thumbnail_url),
                     max_w: 320,
                     max_h: 180,
-                    round_corners: true,
+                    corner_radius: Some(10.0),
                 });
             }
         }
@@ -823,7 +832,7 @@ impl ThumbnailLoader {
                     url: optimize_thumb_url(&item.thumbnail_url),
                     max_w: 320,
                     max_h: 180,
-                    round_corners: true,
+                    corner_radius: Some(10.0),
                 });
             }
         }
@@ -853,13 +862,18 @@ impl ThumbnailLoader {
         if url.is_empty() || !queued.insert(key.clone()) {
             return;
         }
+        let corner_radius = if key.starts_with("acc:") || key.starts_with("av:") {
+            Some((max_w.min(max_h) as f32) * 0.5)
+        } else {
+            None
+        };
         if let Ok(mut q) = self.state.0.lock() {
             q.push_front(ThumbJob {
                 key,
                 url,
                 max_w,
                 max_h,
-                round_corners: false,
+                corner_radius,
             });
             self.state.1.notify_all();
         }
@@ -867,6 +881,93 @@ impl ThumbnailLoader {
 }
 
 impl Drop for ThumbnailLoader {
+    fn drop(&mut self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut q) = self.state.0.lock() {
+            q.clear();
+        }
+        self.state.1.notify_all();
+        while let Some(h) = self.workers.pop() {
+            let _ = h.join();
+        }
+    }
+}
+
+
+type BgJob = (Option<String>, Box<dyn FnOnce() + Send + 'static>);
+
+/// Bounded 2-worker background task pool with key-based coalescing for lightweight
+/// fire-and-forget network tasks (search suggestions, storyboard sheets, watchtime,
+/// RYD/DeArrow, LiveChat polling) so the app never spams OS threads on webOS 3.5.
+pub(crate) struct BgTaskPool {
+    state: Arc<(std::sync::Mutex<std::collections::VecDeque<BgJob>>, std::sync::Condvar)>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl BgTaskPool {
+    pub(crate) fn new() -> Self {
+        let state = Arc::new((
+            std::sync::Mutex::new(std::collections::VecDeque::<BgJob>::new()),
+            std::sync::Condvar::new(),
+        ));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(2);
+        for i in 0..2 {
+            let st = Arc::clone(&state);
+            let sd = Arc::clone(&shutdown);
+            let handle = std::thread::Builder::new()
+                .name(format!("rt-bg-pool-{}", i))
+                .spawn(move || loop {
+                    let task = {
+                        let mut q = match st.0.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while q.is_empty() && !sd.load(std::sync::atomic::Ordering::Relaxed) {
+                            q = match st.1.wait(q) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if sd.load(std::sync::atomic::Ordering::Relaxed) && q.is_empty() {
+                            break;
+                        }
+                        q.pop_front()
+                    };
+                    if let Some((_k, f)) = task {
+                        f();
+                    }
+                })
+                .expect("spawn bg worker");
+            workers.push(handle);
+        }
+        Self { state, shutdown, workers }
+    }
+
+    pub(crate) fn submit<F: FnOnce() + Send + 'static>(&self, f: F) {
+        if let Ok(mut q) = self.state.0.lock() {
+            if q.len() >= 32 {
+                let _ = q.pop_front();
+            }
+            q.push_back((None, Box::new(f)));
+            self.state.1.notify_one();
+        }
+    }
+
+    pub(crate) fn submit_coalesced<F: FnOnce() + Send + 'static>(&self, key: &str, f: F) {
+        if let Ok(mut q) = self.state.0.lock() {
+            q.retain(|(k, _)| k.as_deref() != Some(key));
+            if q.len() >= 32 {
+                let _ = q.pop_front();
+            }
+            q.push_back((Some(key.to_string()), Box::new(f)));
+            self.state.1.notify_one();
+        }
+    }
+}
+
+impl Drop for BgTaskPool {
     fn drop(&mut self) {
         self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut q) = self.state.0.lock() {

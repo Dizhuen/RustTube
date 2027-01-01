@@ -27,14 +27,15 @@ const EJS_ASTRING: &str = include_str!("../vendor/ejs/astring-1.9.0.min.js");
 const EJS_SOLVER_CORE: &str = include_str!("../vendor/ejs/yt.solver.core.js");
 
 const PLAYER_TTL_SECS: u64 = 6 * 3600;
+const RUNTIME_IDLE_TTL_SECS: u64 = 180;
 const FAILURE_COOLDOWN_SECS: u64 = 5;
 const MAX_BASE_JS_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_arch = "arm")]
-const FAST_MEM_LIMIT: usize = 40 * 1024 * 1024;
+const FAST_MEM_LIMIT: usize = 28 * 1024 * 1024;
 #[cfg(not(target_arch = "arm"))]
 const FAST_MEM_LIMIT: usize = 96 * 1024 * 1024;
 #[cfg(target_arch = "arm")]
-const FALLBACK_MEM_LIMIT: usize = 96 * 1024 * 1024;
+const FALLBACK_MEM_LIMIT: usize = 64 * 1024 * 1024;
 #[cfg(not(target_arch = "arm"))]
 const FALLBACK_MEM_LIMIT: usize = 256 * 1024 * 1024;
 #[cfg(target_arch = "arm")]
@@ -81,6 +82,7 @@ globalThis.window.location = globalThis.location;
 extern "C" {
     fn rt_js_new(mem_limit: usize, stack_limit: usize) -> *mut c_void;
     fn rt_js_free(handle: *mut c_void);
+    fn rt_js_gc(handle: *mut c_void);
     fn rt_js_set_global_str(
         handle: *mut c_void,
         name: *const c_char,
@@ -135,15 +137,27 @@ impl QuickJsRuntime {
         }
     }
 
-    fn eval(&self, code: &str, timeout_ms: u32) -> Result<String> {
-        let c_code = CString::new(code)
-            .map_err(|_| Error::Api("NUL byte in JS source".into()))?;
+    fn run_gc(&self) {
+        if !self.handle.is_null() {
+            unsafe { rt_js_gc(self.handle) };
+        }
+    }
+
+    /// Evaluates a NUL-terminated JS byte slice without an extra `CString::new` copy.
+    fn eval_cstr_bytes(&self, bytes_with_nul: &[u8], timeout_ms: u32) -> Result<String> {
+        if bytes_with_nul.is_empty() || bytes_with_nul[bytes_with_nul.len() - 1] != 0 {
+            return Err(Error::Api("JS buffer missing trailing NUL".into()));
+        }
+        let code_len = bytes_with_nul.len() - 1;
+        if bytes_with_nul[..code_len].iter().any(|&b| b == 0) {
+            return Err(Error::Api("NUL byte in JS source".into()));
+        }
         let mut is_err: c_int = 1;
         let ptr = unsafe {
             rt_js_eval_str(
                 self.handle,
-                c_code.as_ptr(),
-                c_code.as_bytes().len(),
+                bytes_with_nul.as_ptr() as *const c_char,
+                code_len,
                 timeout_ms as c_uint,
                 &mut is_err,
             )
@@ -157,6 +171,12 @@ impl QuickJsRuntime {
             return Err(Error::Api(format!("QuickJS-NG error: {}", text)));
         }
         Ok(text)
+    }
+
+    fn eval(&self, code: &str, timeout_ms: u32) -> Result<String> {
+        let c_code = CString::new(code)
+            .map_err(|_| Error::Api("NUL byte in JS source".into()))?;
+        self.eval_cstr_bytes(c_code.as_bytes_with_nul(), timeout_ms)
     }
 }
 
@@ -175,17 +195,25 @@ enum SolverMode {
     EjsFallback,
 }
 
-struct LoadedSolver {
-    _player_url: String,
-    sts: Option<u64>,
-    loaded_at: Instant,
+struct ActiveRuntime {
     mode: SolverMode,
     runtime: QuickJsRuntime,
-    n_cache: HashMap<String, String>,
+    last_used_at: Instant,
+}
+
+struct LoadedSolver {
+    player_url: String,
+    sts: Option<u64>,
+    loaded_at: Instant,
+    active: ActiveRuntime,
 }
 
 struct DecipherState {
-    solver: Option<LoadedSolver>,
+    player_url: Option<String>,
+    sts: Option<u64>,
+    loaded_at: Option<Instant>,
+    active: Option<ActiveRuntime>,
+    n_cache: HashMap<String, String>,
     last_failed_at: Option<Instant>,
     last_error: Option<String>,
 }
@@ -204,7 +232,11 @@ impl PlayerDecipherer {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(DecipherState {
-                solver: None,
+                player_url: None,
+                sts: None,
+                loaded_at: None,
+                active: None,
+                n_cache: HashMap::new(),
                 last_failed_at: None,
                 last_error: None,
             }),
@@ -213,7 +245,11 @@ impl PlayerDecipherer {
 
     pub fn invalidate(&self) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.solver = None;
+            guard.player_url = None;
+            guard.sts = None;
+            guard.loaded_at = None;
+            guard.active = None;
+            guard.n_cache.clear();
             guard.last_failed_at = None;
             guard.last_error = None;
         }
@@ -221,14 +257,44 @@ impl PlayerDecipherer {
 
     pub fn invalidate_if_stale(&self, min_age: Duration) -> bool {
         if let Ok(mut guard) = self.state.lock() {
-            let stale = match guard.solver.as_ref() {
-                Some(solver) => solver.loaded_at.elapsed() >= min_age,
+            let stale = match guard.loaded_at {
+                Some(t) => t.elapsed() >= min_age,
                 None => true,
             };
             if stale {
-                guard.solver = None;
+                guard.player_url = None;
+                guard.sts = None;
+                guard.loaded_at = None;
+                guard.active = None;
+                guard.n_cache.clear();
                 guard.last_failed_at = None;
                 guard.last_error = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drops the idle QuickJS-NG runtime after `RUNTIME_IDLE_TTL_SECS` (180s) to free ~12-28 MB
+    /// of RAM on webOS 3.5 while preserving cached `sts` and `n_cache` entries.
+    pub fn evict_idle_runtime(&self) -> bool {
+        self.evict_idle_runtime_with_ttl(Duration::from_secs(RUNTIME_IDLE_TTL_SECS))
+    }
+
+    pub fn evict_idle_runtime_with_ttl(&self, ttl: Duration) -> bool {
+        if let Ok(mut guard) = self.state.lock() {
+            let should_evict = match guard.active.as_ref() {
+                Some(rt) => rt.last_used_at.elapsed() >= ttl,
+                None => false,
+            };
+            if should_evict {
+                guard.active = None;
+                rusttube_core::rt_info!(
+                    "decipher",
+                    "evicted idle QuickJS-NG runtime (preserved sts={:?}, n_cache={})",
+                    guard.sts,
+                    guard.n_cache.len()
+                );
                 return true;
             }
         }
@@ -244,12 +310,18 @@ impl PlayerDecipherer {
             .lock()
             .map_err(|_| Error::Api("decipherer mutex poisoned".into()))?;
 
-        if let Some(ref s) = guard.solver {
-            if s.loaded_at.elapsed() < Duration::from_secs(PLAYER_TTL_SECS) {
-                return Ok(s.sts);
+        if let Some(loaded_at) = guard.loaded_at {
+            if loaded_at.elapsed() < Duration::from_secs(PLAYER_TTL_SECS) {
+                if guard.sts.is_some() || guard.active.is_some() {
+                    return Ok(guard.sts);
+                }
             }
         }
 
+        self.reload_locked(&mut guard, http)
+    }
+
+    fn reload_locked(&self, guard: &mut DecipherState, http: &dyn HttpClient) -> Result<Option<u64>> {
         if let Some(failed_at) = guard.last_failed_at {
             if failed_at.elapsed() < Duration::from_secs(FAILURE_COOLDOWN_SECS) {
                 let msg = guard
@@ -260,10 +332,18 @@ impl PlayerDecipherer {
             }
         }
 
-        match self.load_solver_locked(http) {
+        let prev_url = guard.player_url.clone();
+        match self.load_solver_locked(http, prev_url.as_deref()) {
             Ok(loaded) => {
                 let sts = loaded.sts;
-                guard.solver = Some(loaded);
+                let url_changed = guard.player_url.as_deref() != Some(loaded.player_url.as_str());
+                if url_changed {
+                    guard.n_cache.clear();
+                }
+                guard.player_url = Some(loaded.player_url);
+                guard.sts = sts;
+                guard.loaded_at = Some(loaded.loaded_at);
+                guard.active = Some(loaded.active);
                 guard.last_failed_at = None;
                 guard.last_error = None;
                 Ok(sts)
@@ -283,16 +363,27 @@ impl PlayerDecipherer {
             .state
             .lock()
             .map_err(|_| Error::Api("decipherer mutex poisoned".into()))?;
-        let loaded = build_solver_from_source(player_url, base_js)?;
+        let loaded = build_solver_from_source(player_url, base_js.to_string())?;
         let sts = loaded.sts;
-        guard.solver = Some(loaded);
+        guard.player_url = Some(loaded.player_url);
+        guard.sts = sts;
+        guard.loaded_at = Some(loaded.loaded_at);
+        guard.active = Some(loaded.active);
+        guard.n_cache.clear();
         guard.last_failed_at = None;
         guard.last_error = None;
         Ok(sts)
     }
 
-    fn load_solver_locked(&self, http: &dyn HttpClient) -> Result<LoadedSolver> {
-        let player_url = resolve_player_url(http)?;
+    fn load_solver_locked(
+        &self,
+        http: &dyn HttpClient,
+        cached_url: Option<&str>,
+    ) -> Result<LoadedSolver> {
+        let player_url = match cached_url {
+            Some(u) if !u.is_empty() => u.to_string(),
+            _ => resolve_player_url(http)?,
+        };
         rusttube_core::rt_info!("decipher", "fetching player base.js url={}", player_url);
         let req = HttpRequest::get(&player_url)
             .with_header(
@@ -313,8 +404,8 @@ impl PlayerDecipherer {
                 MAX_BASE_JS_BYTES
             )));
         }
-        let base_js = resp.text()?;
-        build_solver_from_source(&player_url, &base_js)
+        let base_js = resp.into_text()?;
+        build_solver_from_source(&player_url, base_js)
     }
 
     /// Batch-solves `n` and `sig` challenges in a single QuickJS-NG call.
@@ -327,21 +418,25 @@ impl PlayerDecipherer {
         if n_inputs.is_empty() && sig_inputs.is_empty() {
             return Ok((HashMap::new(), HashMap::new()));
         }
-        self.ensure_ready(http)?;
 
         let mut guard = self
             .state
             .lock()
             .map_err(|_| Error::Api("decipherer mutex poisoned".into()))?;
-        let solver = guard
-            .solver
-            .as_mut()
-            .ok_or_else(|| Error::Api("decipherer not initialized".into()))?;
+
+        let expired = match guard.loaded_at {
+            Some(t) => t.elapsed() >= Duration::from_secs(PLAYER_TTL_SECS),
+            None => true,
+        };
+        if expired {
+            guard.active = None;
+            guard.n_cache.clear();
+        }
 
         let mut n_out = HashMap::new();
         let mut n_missing = Vec::new();
         for n in n_inputs {
-            if let Some(cached) = solver.n_cache.get(n) {
+            if let Some(cached) = guard.n_cache.get(n) {
                 n_out.insert(n.clone(), cached.clone());
             } else if !n_missing.contains(n) {
                 n_missing.push(n.clone());
@@ -351,12 +446,24 @@ impl PlayerDecipherer {
             return Ok((n_out, HashMap::new()));
         }
 
-        let (solved_n, solved_sig) = solve_batch_in_solver(solver, &n_missing, sig_inputs)?;
+        if guard.active.is_none() {
+            self.reload_locked(&mut guard, http)?;
+        }
+
+        let (solved_n, solved_sig) = {
+            let active = guard
+                .active
+                .as_mut()
+                .ok_or_else(|| Error::Api("decipherer not initialized".into()))?;
+            let res = solve_batch_in_runtime(active, &n_missing, sig_inputs)?;
+            active.last_used_at = Instant::now();
+            res
+        };
         for (k, v) in solved_n {
-            if solver.n_cache.len() > 256 {
-                solver.n_cache.clear();
+            if guard.n_cache.len() > 256 {
+                guard.n_cache.clear();
             }
-            solver.n_cache.insert(k.clone(), v.clone());
+            guard.n_cache.insert(k.clone(), v.clone());
             n_out.insert(k, v);
         }
         Ok((n_out, solved_sig))
@@ -467,7 +574,7 @@ impl PlayerDecipherer {
     }
 }
 
-fn build_solver_from_source(player_url: &str, base_js: &str) -> Result<LoadedSolver> {
+fn build_solver_from_source(player_url: &str, base_js: String) -> Result<LoadedSolver> {
     if base_js.len() > MAX_BASE_JS_BYTES {
         return Err(Error::Api(format!(
             "base.js exceeds size limit ({}B > {}B)",
@@ -475,12 +582,12 @@ fn build_solver_from_source(player_url: &str, base_js: &str) -> Result<LoadedSol
             MAX_BASE_JS_BYTES
         )));
     }
-    let sts = extract_signature_timestamp(base_js);
+    let sts = extract_signature_timestamp(&base_js);
     let t0 = Instant::now();
 
     // Primary fast path: locate the `alr` URL factory directly in Rust (<1 ms) and run
     // `base.js` natively in QuickJS-NG C bytecode compiler (~12 MB RAM, <2 s on ARMv7).
-    if let Some(factory_name) = extract_alr_factory_name(base_js) {
+    let fallback_base_js = if let Some(factory_name) = extract_alr_factory_name(&base_js) {
         rusttube_core::rt_info!(
             "decipher",
             "downloaded base.js ({}B) sts={:?} factory={} — compiling directly in QuickJS-NG",
@@ -497,21 +604,25 @@ fn build_solver_from_source(player_url: &str, base_js: &str) -> Result<LoadedSol
                     factory_name,
                     sts
                 );
+                let now = Instant::now();
                 return Ok(LoadedSolver {
-                    _player_url: player_url.to_string(),
+                    player_url: player_url.to_string(),
                     sts,
-                    loaded_at: Instant::now(),
-                    mode: SolverMode::DirectAlr,
-                    runtime,
-                    n_cache: HashMap::new(),
+                    loaded_at: now,
+                    active: ActiveRuntime {
+                        mode: SolverMode::DirectAlr,
+                        runtime,
+                        last_used_at: now,
+                    },
                 });
             }
-            Err(e) => {
+            Err((e, recovered_js)) => {
                 rusttube_core::rt_warn!(
                     "decipher",
                     "direct QuickJS-NG solver failed ({}), falling back to yt-dlp-ejs",
                     e
                 );
+                recovered_js
             }
         }
     } else {
@@ -520,31 +631,47 @@ fn build_solver_from_source(player_url: &str, base_js: &str) -> Result<LoadedSol
             "alr URL factory not found in base.js ({}B) — falling back to yt-dlp-ejs",
             base_js.len()
         );
-    }
+        base_js
+    };
 
     // Fallback path: yt-dlp-ejs (meriyah + astring + yt.solver.core.js)
-    let runtime = init_ejs_fallback_runtime(base_js)?;
+    let runtime = init_ejs_fallback_runtime(&fallback_base_js)?;
+    drop(fallback_base_js);
     rusttube_core::rt_info!(
         "decipher",
         "QuickJS-NG yt-dlp-ejs fallback ready in {}ms (sts={:?})",
         t0.elapsed().as_millis(),
         sts
     );
+    let now = Instant::now();
     Ok(LoadedSolver {
-        _player_url: player_url.to_string(),
+        player_url: player_url.to_string(),
         sts,
-        loaded_at: Instant::now(),
-        mode: SolverMode::EjsFallback,
-        runtime,
-        n_cache: HashMap::new(),
+        loaded_at: now,
+        active: ActiveRuntime {
+            mode: SolverMode::EjsFallback,
+            runtime,
+            last_used_at: now,
+        },
     })
 }
 
-fn init_direct_alr_runtime(base_js: &str, factory_name: &str) -> Result<QuickJsRuntime> {
-    let close_idx = base_js
+fn init_direct_alr_runtime(
+    base_js: String,
+    factory_name: &str,
+) -> std::result::Result<QuickJsRuntime, (Error, String)> {
+    let close_idx = match base_js
         .rfind("})(_yt_player);")
         .or_else(|| base_js.rfind("})(_yt_player)"))
-        .ok_or_else(|| Error::Api("base.js missing })(_yt_player) IIFE footer".into()))?;
+    {
+        Some(idx) => idx,
+        None => {
+            return Err((
+                Error::Api("base.js missing })(_yt_player) IIFE footer".into()),
+                base_js,
+            ));
+        }
+    };
 
     let hook = format!(
         r#";globalThis.__rt_solve = function(nList, sigList) {{
@@ -578,44 +705,70 @@ fn init_direct_alr_runtime(base_js: &str, factory_name: &str) -> Result<QuickJsR
         fn_name = factory_name
     );
 
-    let mut patched = String::with_capacity(BROWSER_PRELUDE.len() + base_js.len() + hook.len() + 16);
-    patched.push_str(BROWSER_PRELUDE);
-    patched.push_str(&base_js[..close_idx]);
-    patched.push_str(&hook);
-    patched.push_str(&base_js[close_idx..]);
+    let prelude_len = BROWSER_PRELUDE.len();
+    let hook_len = hook.len();
+    let mut patched = Vec::with_capacity(prelude_len + base_js.len() + hook_len + 1);
+    patched.extend_from_slice(BROWSER_PRELUDE.as_bytes());
+    patched.extend_from_slice(&base_js.as_bytes()[..close_idx]);
+    patched.extend_from_slice(hook.as_bytes());
+    patched.extend_from_slice(&base_js.as_bytes()[close_idx..]);
+    patched.push(0);
+    // Drop owned base_js BEFORE booting QuickJS-NG and running rt_js_eval_str to avoid
+    // holding duplicate multi-MB copies in RAM on 1 GB webOS TVs.
+    drop(base_js);
 
-    let runtime = QuickJsRuntime::new(FAST_MEM_LIMIT, JS_STACK_LIMIT)?;
-    runtime.eval(&patched, 20_000)?;
-    drop(patched);
+    let recover_base_js = |buf: Vec<u8>| -> String {
+        let content_end = buf.len().saturating_sub(1);
+        let head_start = prelude_len.min(content_end);
+        let head_end = (prelude_len + close_idx).min(content_end);
+        let tail_start = (prelude_len + close_idx + hook_len).min(content_end);
+        let mut out = Vec::with_capacity(
+            head_end.saturating_sub(head_start) + content_end.saturating_sub(tail_start),
+        );
+        out.extend_from_slice(&buf[head_start..head_end]);
+        out.extend_from_slice(&buf[tail_start..content_end]);
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    let runtime = match QuickJsRuntime::new(FAST_MEM_LIMIT, JS_STACK_LIMIT) {
+        Ok(rt) => rt,
+        Err(e) => return Err((e, recover_base_js(patched))),
+    };
+    if let Err(e) = runtime.eval_cstr_bytes(&patched, 20_000) {
+        return Err((e, recover_base_js(patched)));
+    }
 
     // Self-test both `n` and `sig` transformation immediately so broken extraction is caught right away.
-    let probe = runtime.eval(
+    let probe = match runtime.eval(
         r#"globalThis.__rt_solve(["abc1234567890123"], ["test_sig_1234567890123456789012345678901234567890"])"#,
         5_000,
-    )?;
-    let parsed = JsonValue::parse(&probe)?;
+    ) {
+        Ok(p) => p,
+        Err(e) => return Err((e, recover_base_js(patched))),
+    };
+    let parsed = match JsonValue::parse(&probe) {
+        Ok(p) => p,
+        Err(e) => return Err((e, recover_base_js(patched))),
+    };
     let n_solved = parsed
         .path(&["n", "abc1234567890123"])
         .and_then(JsonValue::as_str)
         .unwrap_or("");
     if n_solved.is_empty() || n_solved == "abc1234567890123" {
-        return Err(Error::Api(format!(
-            "direct solver self-test failed: n did not transform (got '{}')",
-            n_solved
-        )));
+        return Err((
+            Error::Api(format!(
+                "direct solver self-test failed: n did not transform (got '{}')",
+                n_solved
+            )),
+            recover_base_js(patched),
+        ));
     }
+    drop(patched);
+    runtime.run_gc();
     Ok(runtime)
 }
 
-fn init_ejs_fallback_runtime(base_js: &str) -> Result<QuickJsRuntime> {
-    let runtime = QuickJsRuntime::new(FALLBACK_MEM_LIMIT, JS_STACK_LIMIT)?;
-    runtime.eval(EJS_POLYFILL, 10_000)?;
-    runtime.eval(EJS_MERIYAH, 15_000)?;
-    runtime.eval(EJS_ASTRING, 10_000)?;
-    runtime.eval(EJS_SOLVER_CORE, 10_000)?;
-
-    runtime.set_global_str("__rt_player_src", base_js)?;
-    let init_script = r#"
+const EJS_FALLBACK_INIT_SCRIPT: &str = r#"
 (function() {
   var out = jsc({
     type: "player",
@@ -627,18 +780,9 @@ fn init_ejs_fallback_runtime(base_js: &str) -> Result<QuickJsRuntime> {
     throw new Error("yt-dlp-ejs preprocess failed: " + (out && out.error ? out.error : "unknown"));
   }
   var solverFactory = new Function("_result", out.preprocessed_player);
+  var resultObj = {};
+  solverFactory(resultObj);
   globalThis.__rt_ejs_solve = function(nList, sigList) {
-    var reqs = [];
-    if (nList.length > 0) reqs.push({ type: "n", challenges: nList });
-    if (sigList.length > 0) reqs.push({ type: "sig", challenges: sigList });
-    var res = jsc({
-      type: "preprocessed",
-      preprocessed_player: "",
-      requests: reqs,
-      _cached_factory: solverFactory
-    });
-    var resultObj = {};
-    solverFactory(resultObj);
     var nOut = {}, sigOut = {};
     if (resultObj.n) {
       for (var i = 0; i < nList.length; i++) {
@@ -655,14 +799,24 @@ fn init_ejs_fallback_runtime(base_js: &str) -> Result<QuickJsRuntime> {
   return "OK";
 })();
 "#;
-    let res = runtime.eval(init_script, 60_000);
+
+fn init_ejs_fallback_runtime(base_js: &str) -> Result<QuickJsRuntime> {
+    let runtime = QuickJsRuntime::new(FALLBACK_MEM_LIMIT, JS_STACK_LIMIT)?;
+    runtime.eval(EJS_POLYFILL, 10_000)?;
+    runtime.eval(EJS_MERIYAH, 15_000)?;
+    runtime.eval(EJS_ASTRING, 10_000)?;
+    runtime.eval(EJS_SOLVER_CORE, 10_000)?;
+
+    runtime.set_global_str("__rt_player_src", base_js)?;
+    let res = runtime.eval(EJS_FALLBACK_INIT_SCRIPT, 60_000);
     runtime.clear_global("__rt_player_src");
     res?;
+    runtime.run_gc();
     Ok(runtime)
 }
 
-fn solve_batch_in_solver(
-    solver: &LoadedSolver,
+fn solve_batch_in_runtime(
+    solver: &ActiveRuntime,
     n_inputs: &[String],
     sig_inputs: &[String],
 ) -> Result<(HashMap<String, String>, HashMap<String, String>)> {
@@ -694,6 +848,7 @@ fn solve_batch_in_solver(
     let raw = solver.runtime.eval(fn_call, 10_000);
     solver.runtime.clear_global("__rt_n_in");
     solver.runtime.clear_global("__rt_sig_in");
+    solver.runtime.run_gc();
     let raw = raw?;
 
     let parsed = JsonValue::parse(&raw)?;
@@ -810,7 +965,7 @@ pub fn resolve_player_url(http: &dyn HttpClient) -> Result<String> {
         .with_timeout_ms(8_000);
     if let Ok(resp) = http.execute(&iframe_req) {
         if resp.status >= 200 && resp.status < 300 {
-            if let Ok(body) = resp.text() {
+            if let Ok(body) = resp.into_text() {
                 if let Some(player_id) = extract_player_id_from_iframe_api(&body) {
                     return Ok(format!(
                         "{}/s/player/{}/player_ias.vflset/en_US/base.js",
@@ -829,7 +984,7 @@ pub fn resolve_player_url(http: &dyn HttpClient) -> Result<String> {
         )
         .with_timeout_ms(10_000);
     let resp = http.execute(&tv_req)?;
-    let body = resp.text()?;
+    let body = resp.into_text()?;
     if let Some(raw_url) = extract_js_url_from_html(&body) {
         return Ok(normalize_player_url(&raw_url));
     }
@@ -1123,6 +1278,54 @@ mod tests {
         for h in handles {
             h.join().expect("worker thread join");
         }
+    }
+
+    #[test]
+    fn test_eval_cstr_bytes_and_gc_and_ejs_fallback_script_clean() {
+        let rt = QuickJsRuntime::new(16 * 1024 * 1024, JS_STACK_LIMIT).expect("QuickJS init");
+        let buf = b"var a = 21; a * 2 ";
+        assert_eq!(rt.eval_cstr_bytes(buf, 2000).unwrap(), "42");
+        rt.run_gc();
+        // Missing NUL must be rejected
+        assert!(rt.eval_cstr_bytes(b"1+1", 2000).is_err());
+        // Dead jsc({type:"preprocessed"}) call must be gone and resultObj initialized once
+        assert!(!EJS_FALLBACK_INIT_SCRIPT.contains(r#"type: "preprocessed""#));
+        assert!(EJS_FALLBACK_INIT_SCRIPT.contains("var resultObj = {};
+  solverFactory(resultObj);"));
+    }
+
+    #[test]
+    fn test_idle_runtime_eviction_preserves_sts_and_n_cache() {
+        let dec = PlayerDecipherer::new();
+        {
+            let mut g = dec.state.lock().unwrap();
+            let rt = QuickJsRuntime::new(16 * 1024 * 1024, JS_STACK_LIMIT).unwrap();
+            g.player_url = Some("https://www.youtube.com/s/player/deadbeef/base.js".to_string());
+            g.sts = Some(20451);
+            g.loaded_at = Some(Instant::now());
+            g.n_cache.insert("in_n".to_string(), "out_n".to_string());
+            g.active = Some(ActiveRuntime {
+                mode: SolverMode::DirectAlr,
+                runtime: rt,
+                last_used_at: Instant::now() - Duration::from_secs(200),
+            });
+        }
+        assert!(dec.evict_idle_runtime());
+        assert!(!dec.evict_idle_runtime());
+        {
+            let g = dec.state.lock().unwrap();
+            assert!(g.active.is_none());
+            assert_eq!(g.sts, Some(20451));
+            assert_eq!(g.n_cache.get("in_n").map(|s| s.as_str()), Some("out_n"));
+        }
+        // Cached `n` must be served without rebooting QuickJS or touching HTTP
+        let mock = rusttube_core::http::MockHttpClient::new();
+        let (n_map, sig_map) = dec
+            .solve_batch(&mock, &[String::from("in_n")], &[])
+            .expect("cached n should succeed without HTTP");
+        assert_eq!(n_map.get("in_n").map(|s| s.as_str()), Some("out_n"));
+        assert!(sig_map.is_empty());
+        assert!(dec.state.lock().unwrap().active.is_none());
     }
 }
 

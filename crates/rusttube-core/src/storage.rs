@@ -1,12 +1,19 @@
 //! Persistent local user data storage for LG webOS 3.5:
 //! Watch History (with resume timestamps), Watch Later, Liked Videos,
 //! Local Subscriptions, Search History, and Multi-Account OAuth2 Tokens.
+//!
+//! All routine UI-thread saves go through `AsyncDiskWriter` (single persistent
+//! background thread with path-level coalescing and ~1.5s debounce) so `fsync()`
+//! never stalls the Wayland/GLES2 UI loop on slow eMMC. Synchronous `flush_sync()`
+//! is reserved for app exit.
 
 use crate::json::JsonValue;
 use crate::models::{AuthTokens, VideoItem};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct WatchHistoryEntry {
@@ -97,8 +104,7 @@ impl UserStore {
         s
     }
 
-    pub fn save(&self) {
-        let _ = fs::create_dir_all(&self.dir);
+    pub fn serialize_json(&self) -> String {
         let hist_json = JsonValue::Array(self.history.iter().take(60).map(|h| {
             let mut fields = video_to_fields(&h.video);
             fields.push(("position_secs", JsonValue::Number(h.position_secs)));
@@ -129,11 +135,20 @@ impl UserStore {
             self.hidden_video_ids.iter().take(500).map(|id| JsonValue::String(id.clone())).collect(),
         );
         root_fields.push(("hidden_video_ids", hidden_json));
-        let out = JsonValue::object(root_fields).to_json_string();
+        JsonValue::object(root_fields).to_json_string()
+    }
+
+    /// Non-blocking save: enqueues the latest `user_data.json` snapshot to the background
+    /// coalescing `AsyncDiskWriter` (zero `fsync()` on the UI thread).
+    pub fn save(&self) {
+        let out = self.serialize_json();
         let final_path = self.dir.join("user_data.json");
-        if let Err(e) = atomic_write_private(&final_path, out.as_bytes()) {
-            crate::rt_warn!("storage", "atomic_write_private(user_data.json) failed: {}", e);
-        }
+        async_write_private(final_path, out.into_bytes());
+    }
+
+    /// Synchronous flush reserved for application shutdown (`PlatformEvent::Quit` / exit).
+    pub fn flush_sync(&self) {
+        flush_async_writes_sync();
     }
 
     pub fn add_or_update_account(&mut self, tokens: AuthTokens) -> usize {
@@ -369,6 +384,166 @@ fn parse_video_json(e: &JsonValue) -> Option<VideoItem> {
     })
 }
 
+const DEFAULT_DEBOUNCE_MS: u64 = 1500;
+
+struct AsyncWriterInner {
+    pending: HashMap<PathBuf, Vec<u8>>,
+    last_enqueued: Option<Instant>,
+    flush_waiters: Vec<std::sync::mpsc::Sender<()>>,
+    shutdown: bool,
+}
+
+/// Persistent single-thread background disk writer with path-level coalescing and debounce.
+/// Eliminates synchronous `fsync()` stalls on the UI thread while preserving atomic `0600` writes.
+pub struct AsyncDiskWriter {
+    state: Arc<(Mutex<AsyncWriterInner>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncDiskWriter {
+    pub fn new() -> Self {
+        Self::with_debounce(Duration::from_millis(DEFAULT_DEBOUNCE_MS))
+    }
+
+    pub fn with_debounce(debounce: Duration) -> Self {
+        let state = Arc::new((
+            Mutex::new(AsyncWriterInner {
+                pending: HashMap::new(),
+                last_enqueued: None,
+                flush_waiters: Vec::new(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let st = Arc::clone(&state);
+        let handle = std::thread::spawn(move || loop {
+            let (batch, waiters) = {
+                let mut guard = match st.0.lock() {
+                    Ok(g) => g,
+                    Err(_) => break,
+                };
+                loop {
+                    if guard.pending.is_empty() && guard.flush_waiters.is_empty() {
+                        if guard.shutdown {
+                            return;
+                        }
+                        guard = match st.1.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        continue;
+                    }
+                    if guard.flush_waiters.is_empty() && !guard.shutdown {
+                        if let Some(last) = guard.last_enqueued {
+                            let elapsed = last.elapsed();
+                            if elapsed < debounce {
+                                let rem = debounce - elapsed;
+                                guard = match st.1.wait_timeout(guard, rem) {
+                                    Ok((g, _)) => g,
+                                    Err(_) => return,
+                                };
+                                continue;
+                            }
+                        }
+                    }
+                    let mut drained: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(guard.pending.len());
+                    for (k, v) in guard.pending.drain() {
+                        drained.push((k, v));
+                    }
+                    guard.last_enqueued = None;
+                    let waiters = std::mem::take(&mut guard.flush_waiters);
+                    break (drained, waiters);
+                }
+            };
+
+            for (path, bytes) in batch {
+                if let Err(e) = atomic_write_private(&path, &bytes) {
+                    crate::rt_warn!(
+                        "storage",
+                        "async atomic_write_private({}) failed: {}",
+                        path.display(),
+                        e
+                    );
+                }
+            }
+            for tx in waiters {
+                let _ = tx.send(());
+            }
+        });
+        Self {
+            state,
+            worker: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub fn enqueue(&self, path: PathBuf, data: Vec<u8>) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.pending.insert(path, data);
+            guard.last_enqueued = Some(Instant::now());
+            self.state.1.notify_all();
+        }
+    }
+
+    pub fn flush_sync(&self) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let registered = if let Ok(mut guard) = self.state.0.lock() {
+            if guard.shutdown {
+                false
+            } else {
+                guard.flush_waiters.push(tx);
+                self.state.1.notify_all();
+                true
+            }
+        } else {
+            false
+        };
+        if registered {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+}
+
+impl Drop for AsyncDiskWriter {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.shutdown = true;
+            self.state.1.notify_all();
+        }
+        if let Ok(mut w) = self.worker.lock() {
+            if let Some(h) = w.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+static GLOBAL_DISK_WRITER: Mutex<Option<Arc<AsyncDiskWriter>>> = Mutex::new(None);
+
+fn global_disk_writer() -> Option<Arc<AsyncDiskWriter>> {
+    let mut guard = GLOBAL_DISK_WRITER.lock().ok()?;
+    if guard.is_none() {
+        *guard = Some(Arc::new(AsyncDiskWriter::new()));
+    }
+    guard.clone()
+}
+
+/// Enqueues an atomic `0600` write onto the shared background `AsyncDiskWriter`.
+pub fn async_write_private(path: PathBuf, data: Vec<u8>) {
+    if let Some(w) = global_disk_writer() {
+        w.enqueue(path, data);
+    } else if let Err(e) = atomic_write_private(&path, &data) {
+        crate::rt_warn!("storage", "fallback atomic_write_private({}) failed: {}", path.display(), e);
+    }
+}
+
+/// Synchronously flushes all pending writes in the shared `AsyncDiskWriter`.
+/// Intended to be called ONLY on application exit (`PlatformEvent::Quit` / shutdown).
+pub fn flush_async_writes_sync() {
+    let writer = GLOBAL_DISK_WRITER.lock().ok().and_then(|g| g.clone());
+    if let Some(w) = writer {
+        w.flush_sync();
+    }
+}
 
 static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -409,4 +584,50 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_async_disk_writer_coalesce_debounce_and_flush_sync_0600() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusttube_async_writer_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("user_data.json");
+
+        // Use a long debounce to prove flush_sync writes immediately and coalesces snapshots.
+        let writer = AsyncDiskWriter::with_debounce(Duration::from_secs(5));
+        writer.enqueue(path.clone(), b"{\"step\":1}".to_vec());
+        writer.enqueue(path.clone(), b"{\"step\":2}".to_vec());
+        writer.enqueue(path.clone(), b"{\"step\":3,\"ok\":true}".to_vec());
+        assert!(!path.exists(), "write should be debounced before flush_sync");
+
+        writer.flush_sync();
+        let disk = fs::read_to_string(&path).expect("file must exist after flush_sync");
+        assert_eq!(disk, "{\"step\":3,\"ok\":true}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "async_write_private must enforce 0600 permissions");
+        }
+
+        // Also test automatic debounced write without manual flush_sync.
+        let path2 = dir.join("debounced.json");
+        let fast_writer = AsyncDiskWriter::with_debounce(Duration::from_millis(60));
+        fast_writer.enqueue(path2.clone(), b"{\"v\":10}".to_vec());
+        fast_writer.enqueue(path2.clone(), b"{\"v\":20}".to_vec());
+        std::thread::sleep(Duration::from_millis(180));
+        let disk2 = fs::read_to_string(&path2).expect("debounced write should flush automatically");
+        assert_eq!(disk2, "{\"v\":20}");
+
+        drop(writer);
+        drop(fast_writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

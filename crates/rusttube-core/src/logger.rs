@@ -2,16 +2,27 @@
 //!
 //! Writes timestamped structured logs to `<persistent_dir>/rusttube.log` (rotating at 2 MB)
 //! and keeps the latest 500 lines in memory for live viewing/downloading via the Web Remote (`/logs`).
+//! Defaults to `INFO` level (drops `DEBUG` before formatting and without locking `LOGGER`);
+//! set `RUSTTUBE_LOG=debug` to enable verbose debug logging.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_RING_LINES: usize = 500;
+const INFO_FLUSH_BATCH_LINES: u32 = 32;
+
+const LEVEL_DEBUG: u8 = 0;
+const LEVEL_INFO: u8 = 1;
+const LEVEL_WARN: u8 = 2;
+const LEVEL_ERROR: u8 = 3;
+
+static LOG_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_INFO);
 
 struct LoggerState {
     started_at: Instant,
@@ -24,8 +35,47 @@ struct LoggerState {
 
 static LOGGER: Mutex<Option<LoggerState>> = Mutex::new(None);
 
+fn parse_env_log_level() -> u8 {
+    match std::env::var("RUSTTUBE_LOG") {
+        Ok(v) => {
+            let low = v.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "debug" | "trace" => LEVEL_DEBUG,
+                "warn" | "warning" => LEVEL_WARN,
+                "error" => LEVEL_ERROR,
+                _ => LEVEL_INFO,
+            }
+        }
+        Err(_) => LEVEL_INFO,
+    }
+}
+
+#[inline]
+pub fn debug_enabled() -> bool {
+    LOG_LEVEL.load(Ordering::Relaxed) <= LEVEL_DEBUG
+}
+
+pub fn set_debug_enabled(enabled: bool) {
+    LOG_LEVEL.store(
+        if enabled { LEVEL_DEBUG } else { LEVEL_INFO },
+        Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn level_rank(level: &str) -> u8 {
+    match level {
+        "DEBUG" => LEVEL_DEBUG,
+        "INFO" => LEVEL_INFO,
+        "WARN" => LEVEL_WARN,
+        "ERROR" => LEVEL_ERROR,
+        _ => LEVEL_INFO,
+    }
+}
+
 /// Initializes the global logger at `dir/rusttube.log` (rotating existing file if > 2 MB).
 pub fn init(dir: &Path) -> PathBuf {
+    LOG_LEVEL.store(parse_env_log_level(), Ordering::Relaxed);
     let _ = fs::create_dir_all(dir);
     let log_path = dir.join("rusttube.log");
     let old_path = dir.join("rusttube.log.old");
@@ -58,6 +108,9 @@ pub fn init(dir: &Path) -> PathBuf {
 }
 
 pub fn log_line(level: &str, module: &str, msg: &str) {
+    if level_rank(level) < LOG_LEVEL.load(Ordering::Relaxed) {
+        return;
+    }
     let mut guard = match LOGGER.lock() {
         Ok(g) => g,
         Err(_) => return,
@@ -79,7 +132,7 @@ pub fn log_line(level: &str, module: &str, msg: &str) {
             let _ = writeln!(f, "{}", formatted);
             st.written_bytes += (formatted.len() + 1) as u64;
             st.pending_flushes += 1;
-            if level == "ERROR" || level == "WARN" || st.pending_flushes >= 8 {
+            if level == "ERROR" || level == "WARN" || st.pending_flushes >= INFO_FLUSH_BATCH_LINES {
                 let _ = f.flush();
                 st.pending_flushes = 0;
             }
@@ -155,7 +208,9 @@ macro_rules! rt_error {
 #[macro_export]
 macro_rules! rt_debug {
     ($mod:expr, $($arg:tt)*) => {
-        $crate::logger::log_line("DEBUG", $mod, &format!($($arg)*))
+        if $crate::logger::debug_enabled() {
+            $crate::logger::log_line("DEBUG", $mod, &format!($($arg)*));
+        }
     };
 }
 
@@ -174,5 +229,14 @@ mod tests {
         let disk = fs::read_to_string(&path).unwrap_or_default();
         assert!(disk.contains("[INFO][test] hello world"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_debug_filtered_by_default() {
+        set_debug_enabled(false);
+        assert!(!debug_enabled());
+        let mut evaluated = false;
+        crate::rt_debug!("test", "{}", { evaluated = true; "secret" });
+        assert!(!evaluated, "rt_debug! must not format arguments when DEBUG is disabled");
     }
 }

@@ -310,6 +310,10 @@ impl InnerTubeClient {
         }
     }
 
+    pub fn evict_idle_decipherer(&self) -> bool {
+        self.decipherer.evict_idle_runtime()
+    }
+
     pub fn playback_profiles(&self) -> &'static [ClientProfile] {
         if self.is_signed_in() {
             &AUTHED_PLAYBACK_PROFILES

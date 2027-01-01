@@ -163,9 +163,10 @@ fn main() {
     let mut nav = NavigationState::with_splash();
     let splash_start = Instant::now();
     let (msg_tx, msg_rx) = mpsc::channel::<AsyncMsg>();
-    let (thumb_tx, thumb_rx) = mpsc::channel::<(String, RgbaImage)>();
+    let (thumb_tx, thumb_rx) = mpsc::channel::<(String, RgbaImage, bool)>();
     let mut queued_thumbs: HashSet<String> = HashSet::new();
     let thumb_loader = ThumbnailLoader::new(http.clone(), thumb_tx.clone(), data_dir.join("thumb_cache"));
+    let bg_pool = BgTaskPool::new();
 
     for (i, acc) in store.accounts.iter().enumerate() {
         if let Some(ref url) = acc.account_avatar_url {
@@ -342,8 +343,10 @@ fn main() {
     let mut ryd_dislikes_text: Option<String> = None;
     let mut sleep_timer_preset = SleepTimerPreset::Off;
     let mut sleep_timer_deadline: Option<Instant> = None;
-    let sleep_ctrl = rusttube_webos::sleep::WebosSleepController::new();
+    let sleep_ctrl = rusttube_webos::sleep::WebosSleepController::with_backup_dir(data_dir.clone());
+    sleep_ctrl.recover_crash_backup_async();
     let mut last_volume_cap_check = Instant::now();
+    let mut last_decipher_gc_check = Instant::now();
     let mut audio_only = false;
 
     'main_loop: loop {
@@ -516,7 +519,7 @@ fn main() {
                             let http_ryd = http.clone();
                             let vid_ryd = info.video_id.clone();
                             let tx_ryd = msg_tx.clone();
-                            std::thread::spawn(move || {
+                            bg_pool.submit_coalesced("ryd_votes", move || {
                                 if let Ok(v) = rusttube_sponsorblock::ryd_dearrow::fetch_ryd_votes(&http_ryd, &vid_ryd) {
                                     let txt = rusttube_sponsorblock::ryd_dearrow::format_compact_count_ru(v.dislikes);
                                     let _ = tx_ryd.send(AsyncMsg::RydLoaded(vid_ryd, txt));
@@ -528,7 +531,7 @@ fn main() {
                             let http_da = http.clone();
                             let vid_da = info.video_id.clone();
                             let tx_da = msg_tx.clone();
-                            std::thread::spawn(move || {
+                            bg_pool.submit_coalesced("dearrow_branding", move || {
                                 if let Some(b) = rusttube_sponsorblock::ryd_dearrow::fetch_dearrow_branding(&http_da, &vid_da) {
                                     if let Some(title) = b.title {
                                         let _ = tx_da.send(AsyncMsg::DeArrowLoaded(vid_da, title));
@@ -989,7 +992,7 @@ fn main() {
                 AsyncMsg::StoryboardSheetReady(url, img) => {
                     storyboard_inflight.remove(&url);
                     storyboard_failed.remove(&url);
-                    if storyboard_sheets.len() >= 4 {
+                    if storyboard_sheets.len() >= 2 {
                         if let Some(first_k) = storyboard_sheets.keys().next().cloned() {
                             storyboard_sheets.remove(&first_k);
                         }
@@ -1068,9 +1071,9 @@ fn main() {
         let max_uploads = if last_animating { 1 } else { 2 };
         while uploaded_this_frame < max_uploads {
             match thumb_rx.try_recv() {
-                Ok((vid, img)) => {
+                Ok((vid, img, prerounded)) => {
                     if let Some(ref mut gl) = gles {
-                        for evicted_key in gl.upload_image(&vid, &img) {
+                        for evicted_key in gl.upload_image_with_flags(&vid, &img, prerounded) {
                             queued_thumbs.remove(&evicted_key);
                         }
                     }
@@ -1105,7 +1108,7 @@ fn main() {
                 let it = innertube.clone();
                 let tx = msg_tx.clone();
                 let vid = active_video_id.clone();
-                std::thread::spawn(move || {
+                bg_pool.submit_coalesced("live_chat_poll", move || {
                     if let Ok((msgs, next_tok)) = it.fetch_live_chat(&tok) {
                         let _ = tx.send(AsyncMsg::LiveChatLoaded(vid, msgs, next_tok));
                     }
@@ -1143,7 +1146,7 @@ fn main() {
                                 let st = last_watchtime_pos;
                                 let len = w.length_secs;
                                 let rt = playback_started_at.elapsed().as_secs_f64();
-                                std::thread::spawn(move || {
+                                bg_pool.submit(move || {
                                     let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", true);
                                     let _ = done_tx.send(());
                                 });
@@ -1168,7 +1171,7 @@ fn main() {
                                 let st = last_watchtime_pos;
                                 let len = w.length_secs;
                                 let rt = playback_started_at.elapsed().as_secs_f64();
-                                std::thread::spawn(move || {
+                                bg_pool.submit_coalesced("watchtime", move || {
                                     let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", false);
                                 });
                             }
@@ -1716,7 +1719,7 @@ fn main() {
                                     let st = last_watchtime_pos;
                                     let len = w.length_secs;
                                     let rt = playback_started_at.elapsed().as_secs_f64();
-                                    std::thread::spawn(move || {
+                                    bg_pool.submit_coalesced("watchtime", move || {
                                         let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", true);
                                     });
                                 }
@@ -2174,7 +2177,7 @@ fn main() {
                                         let st = last_watchtime_pos;
                                         let len = w.length_secs;
                                         let rt = playback_started_at.elapsed().as_secs_f64();
-                                        std::thread::spawn(move || {
+                                        bg_pool.submit_coalesced("watchtime", move || {
                                             let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", false);
                                         });
                                     }
@@ -2199,7 +2202,7 @@ fn main() {
                                     let st = last_watchtime_pos;
                                     let len = w.length_secs;
                                     let rt = playback_started_at.elapsed().as_secs_f64();
-                                    std::thread::spawn(move || {
+                                    bg_pool.submit_coalesced("watchtime", move || {
                                         let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", false);
                                     });
                                 }
@@ -2379,7 +2382,7 @@ fn main() {
                                     let st = last_watchtime_pos;
                                     let len = w.length_secs;
                                     let rt = playback_started_at.elapsed().as_secs_f64();
-                                    std::thread::spawn(move || {
+                                    bg_pool.submit_coalesced("watchtime", move || {
                                         let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", true);
                                     });
                                 }
@@ -2662,7 +2665,7 @@ fn main() {
                     FocusZone::SearchKeyboard { row, col } => {
                         handle_keyboard_select(
                             &mut nav, &mut search_query, search_filter, row, col,
-                            &mut store, &innertube, &msg_tx,
+                            &mut store, &innertube, &bg_pool, &msg_tx,
                         );
                         continue;
                     }
@@ -3067,7 +3070,7 @@ fn main() {
             && pstate == PlaybackState::Playing
             && pos_secs > 5.0
             && !last_animating
-            && last_progress_save.elapsed() >= Duration::from_secs(10)
+            && last_progress_save.elapsed() >= Duration::from_secs(45)
         {
             save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
             last_progress_save = Instant::now();
@@ -3094,7 +3097,7 @@ fn main() {
                         let st = last_watchtime_pos;
                         let len = w.length_secs;
                         let rt = playback_started_at.elapsed().as_secs_f64();
-                        std::thread::spawn(move || {
+                        bg_pool.submit_coalesced("watchtime", move || {
                             let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "playing", false);
                         });
                     }
@@ -3164,7 +3167,7 @@ fn main() {
                             let st = last_watchtime_pos;
                             let len = info.length_secs;
                             let rt = playback_started_at.elapsed().as_secs_f64();
-                            std::thread::spawn(move || {
+                            bg_pool.submit_coalesced("watchtime", move || {
                                 let _ = it.report_watchtime(&url, &vid_id, &cpn, st, pos_secs, pos_secs, len, rt, "paused", true);
                             });
                         }
@@ -3477,10 +3480,14 @@ fn main() {
         }
         if cfg.sleep_mode.enabled
             && cfg.sleep_mode.volume_cap > 0
-            && last_volume_cap_check.elapsed() >= Duration::from_secs(3)
+            && last_volume_cap_check.elapsed() >= Duration::from_secs(12)
         {
             last_volume_cap_check = Instant::now();
             sleep_ctrl.enforce_volume_cap_async(cfg.sleep_mode.volume_cap);
+        }
+        if last_decipher_gc_check.elapsed() >= Duration::from_secs(30) {
+            last_decipher_gc_check = Instant::now();
+            let _ = innertube.evict_idle_decipherer();
         }
         let sleep_timer_label_owned: Option<String> = {
             let t_str: Option<String> = match sleep_timer_preset {
@@ -3579,7 +3586,8 @@ fn main() {
                                             storyboard_inflight.insert(adj_url.clone());
                                             let http_sb = http.clone();
                                             let tx_sb = msg_tx.clone();
-                                            std::thread::spawn(move || {
+                                            let sb_key = format!("sb:{}", adj_url);
+                                            bg_pool.submit_coalesced(&sb_key, move || {
                                                 let req = rusttube_core::http::HttpRequest::get(&adj_url).with_timeout_ms(5_000);
                                                 let ok_img = http_sb
                                                     .execute(&req)
@@ -3605,7 +3613,8 @@ fn main() {
                                     let http_sb = http.clone();
                                     let url_sb = frame.sheet_url.clone();
                                     let tx_sb = msg_tx.clone();
-                                    std::thread::spawn(move || {
+                                    let sb_key = format!("sb:{}", url_sb);
+                                    bg_pool.submit_coalesced(&sb_key, move || {
                                         let req = rusttube_core::http::HttpRequest::get(&url_sb).with_timeout_ms(5_000);
                                         let ok_img = http_sb
                                             .execute(&req)
@@ -3752,6 +3761,7 @@ fn main() {
             }
         }
     }
+    rusttube_core::storage::flush_async_writes_sync();
     sleep_ctrl.restore_sync();
 }
 

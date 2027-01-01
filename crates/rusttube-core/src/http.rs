@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 static CURL_GLOBAL_INIT_ONCE: Once = Once::new();
 
@@ -25,6 +25,7 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     pub timeout_ms: u64,
     pub max_response_bytes: usize,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl HttpRequest {
@@ -36,6 +37,7 @@ impl HttpRequest {
             body: None,
             timeout_ms: 15_000,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            cancel: None,
         }
     }
     pub fn get_range(url: impl Into<String>, start: u64, end: u64) -> Self {
@@ -49,6 +51,7 @@ impl HttpRequest {
             body: Some(body.into_bytes()),
             timeout_ms: 15_000,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            cancel: None,
         }
     }
     pub fn post_json(url: impl Into<String>, body: String) -> Self {
@@ -59,6 +62,7 @@ impl HttpRequest {
             body: Some(body.into_bytes()),
             timeout_ms: 15_000,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            cancel: None,
         }
     }
     pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -77,6 +81,10 @@ impl HttpRequest {
     }
     pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
         self.max_response_bytes = max_bytes;
+        self
+    }
+    pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 }
@@ -108,6 +116,11 @@ pub struct HttpResponse { pub status: u16, pub body: Vec<u8> }
 impl HttpResponse {
     pub fn text(&self) -> Result<String> {
         String::from_utf8(self.body.clone()).map_err(|e| Error::Network(e.to_string()))
+    }
+
+    /// Consumes the response and converts `body` to `String` without cloning (zero-copy).
+    pub fn into_text(self) -> Result<String> {
+        String::from_utf8(self.body).map_err(|e| Error::Network(e.to_string()))
     }
 }
 
@@ -154,6 +167,9 @@ impl MockHttpClient {
 
 impl HttpClient for MockHttpClient {
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        if req.cancel.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(Error::Network("HTTP request cancelled".into()));
+        }
         for (needle, resp) in self.routes.lock().unwrap().iter() {
             if req.url.contains(needle.as_str()) { return Ok(resp.clone()); }
         }
@@ -197,6 +213,8 @@ struct WriteState {
     buf: Vec<u8>,
     max_bytes: usize,
     overflowed: bool,
+    cancel: *const AtomicBool,
+    cancelled: bool,
 }
 
 unsafe extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, userdata: *mut c_void) -> usize {
@@ -211,12 +229,42 @@ unsafe extern "C" fn curl_write_cb(ptr: *const u8, size: usize, nmemb: usize, us
         return 0;
     }
     let state = &mut *(userdata as *mut WriteState);
+    if !state.cancel.is_null() && (*state.cancel).load(Ordering::Relaxed) {
+        state.cancelled = true;
+        return 0;
+    }
     if state.buf.len().saturating_add(total) > state.max_bytes {
         state.overflowed = true;
         return 0;
     }
     state.buf.extend_from_slice(std::slice::from_raw_parts(ptr, total));
     total
+}
+
+unsafe extern "C" fn curl_xferinfo_cb(
+    clientp: *mut c_void,
+    _dltotal: i64,
+    _dlnow: i64,
+    _ultotal: i64,
+    _ulnow: i64,
+) -> c_int {
+    if !clientp.is_null() && (*(clientp as *const AtomicBool)).load(Ordering::Relaxed) {
+        return 1;
+    }
+    0
+}
+
+unsafe extern "C" fn curl_progress_cb(
+    clientp: *mut c_void,
+    _dltotal: f64,
+    _dlnow: f64,
+    _ultotal: f64,
+    _ulnow: f64,
+) -> c_int {
+    if !clientp.is_null() && (*(clientp as *const AtomicBool)).load(Ordering::Relaxed) {
+        return 1;
+    }
+    0
 }
 
 fn find_ca_bundle() -> Option<CString> {
@@ -353,6 +401,9 @@ impl HttpClient for CurlHttpClient {
     }
 
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        if req.cancel.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(Error::Network("HTTP request cancelled".into()));
+        }
         let t0 = std::time::Instant::now();
         let method_s = match req.method { HttpMethod::Get => "GET", HttpMethod::Post => "POST" };
         let url_log = sanitize_url_for_log(&req.url);
@@ -435,10 +486,24 @@ impl HttpClient for CurlHttpClient {
                     (self.easy_setopt)(curl, 60, body_len);
                 }
             }
+            let cancel_ptr: *const AtomicBool = match req.cancel {
+                Some(ref flag) => Arc::as_ptr(flag),
+                None => std::ptr::null(),
+            };
+            if !cancel_ptr.is_null() {
+                (self.easy_setopt)(curl, 43, 0 as c_long); // CURLOPT_NOPROGRESS = 0
+                (self.easy_setopt)(curl, 10057, cancel_ptr as *const c_void); // CURLOPT_XFERINFODATA / CURLOPT_PROGRESSDATA
+                let rc_xfer = (self.easy_setopt)(curl, 20219, curl_xferinfo_cb as *const c_void); // CURLOPT_XFERINFOFUNCTION
+                if rc_xfer != 0 {
+                    (self.easy_setopt)(curl, 20056, curl_progress_cb as *const c_void); // CURLOPT_PROGRESSFUNCTION fallback
+                }
+            }
             let mut write_state = WriteState {
                 buf: Vec::new(),
                 max_bytes: req.max_response_bytes,
                 overflowed: false,
+                cancel: cancel_ptr,
+                cancelled: false,
             };
             (self.easy_setopt)(curl, 20011, curl_write_cb as *const c_void);
             (self.easy_setopt)(curl, 10001, (&mut write_state as *mut WriteState) as *const c_void);
@@ -458,6 +523,12 @@ impl HttpClient for CurlHttpClient {
                     crate::rt_warn!("http", "{} {} -> HTTP {} ({}B, {}ms) [handle evicted]", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
                 }
                 Ok(HttpResponse { status: status_u16, body: response_body })
+            } else if write_state.cancelled
+                || (code == 42 && !cancel_ptr.is_null() && (*cancel_ptr).load(Ordering::Relaxed))
+            {
+                (self.easy_cleanup)(curl);
+                crate::rt_debug!("http", "{} {} -> cancelled ({}ms)", method_s, url_log, elapsed_ms);
+                Err(Error::Network("HTTP request cancelled".into()))
             } else if write_state.overflowed {
                 (self.easy_cleanup)(curl);
                 crate::rt_warn!("http", "{} {} -> aborted: response exceeded {}B limit ({}ms)", method_s, url_log, req.max_response_bytes, elapsed_ms);
@@ -505,5 +576,71 @@ mod tests {
             .with_header("Accept", "*/*");
         assert_eq!(req.headers.len(), 2);
         assert_eq!(req.headers[0].1, "UA2");
+    }
+
+    #[test]
+    fn test_http_response_into_text_zero_copy() {
+        let resp = HttpResponse { status: 200, body: b"hello rusttube".to_vec() };
+        assert_eq!(resp.into_text().unwrap(), "hello rusttube");
+    }
+
+    #[test]
+    fn test_mock_http_cancel_flag() {
+        let mock = MockHttpClient::new();
+        mock.stub("example.com", 200, b"ok".to_vec());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = HttpRequest::get("https://example.com/a").with_cancel_flag(Arc::clone(&cancel));
+        assert!(mock.execute(&req).is_ok());
+        cancel.store(true, Ordering::Relaxed);
+        let err = mock.execute(&req).unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn test_curl_http_cancel_aborts_stalled_tcp_under_300ms() {
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let client = match CurlHttpClient::try_load() {
+            Ok(c) => c,
+            Err(_) => return, // libcurl not installed on host
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local TcpListener");
+        let addr = listener.local_addr().unwrap();
+        let hold_flag = Arc::new(AtomicBool::new(true));
+        let hold_c = Arc::clone(&hold_flag);
+        let srv = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                while hold_c.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let trigger_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel_trigger.store(true, Ordering::Relaxed);
+        });
+
+        let url = format!("http://{}/stall", addr);
+        let req = HttpRequest::get(url)
+            .with_timeout_ms(10_000)
+            .with_cancel_flag(Arc::clone(&cancel));
+        let t0 = Instant::now();
+        let res = client.execute(&req);
+        let elapsed = t0.elapsed();
+
+        hold_flag.store(false, Ordering::Relaxed);
+        let _ = trigger_thread.join();
+        let _ = srv.join();
+
+        assert!(res.is_err(), "cancelled stalled HTTP request must return Err");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "cancel took too long: {:?} (expected < 300ms)",
+            elapsed
+        );
     }
 }
