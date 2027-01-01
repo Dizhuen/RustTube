@@ -185,6 +185,29 @@ impl HttpClient for MockHttpClient {
 struct PooledHandle(*mut c_void);
 unsafe impl Send for PooledHandle {}
 
+#[repr(C)]
+union CurlMsgData {
+    whatever: *mut c_void,
+    result: c_int,
+}
+
+#[repr(C)]
+struct CurlMsg {
+    msg: c_int,
+    easy_handle: *mut c_void,
+    data: CurlMsgData,
+}
+
+struct CurlMultiApi {
+    init: unsafe extern "C" fn() -> *mut c_void,
+    cleanup: unsafe extern "C" fn(*mut c_void) -> c_int,
+    add_handle: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    remove_handle: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    perform: unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int,
+    wait: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_int, *mut c_int) -> c_int,
+    info_read: unsafe extern "C" fn(*mut c_void, *mut c_int) -> *mut CurlMsg,
+}
+
 pub struct CurlHttpClient {
     _lib: *mut c_void,
     easy_init: unsafe extern "C" fn() -> *mut c_void,
@@ -195,6 +218,7 @@ pub struct CurlHttpClient {
     easy_getinfo: unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int,
     slist_append: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
     slist_free_all: unsafe extern "C" fn(*mut c_void),
+    multi: Option<CurlMultiApi>,
     pool: Mutex<Vec<PooledHandle>>,
     pool_gen: AtomicU64,
     ca_bundle: Option<CString>,
@@ -337,6 +361,31 @@ impl CurlHttpClient {
             } else {
                 Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(reset_ptr))
             };
+            macro_rules! load_opt_sym {
+                ($sym:expr, $ty:ty) => {{
+                    let cs = CString::new($sym).unwrap();
+                    let p = dlsym(handle, cs.as_ptr());
+                    if p.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*mut c_void, $ty>(p))
+                    }
+                }};
+            }
+            let multi = match (
+                load_opt_sym!("curl_multi_init", unsafe extern "C" fn() -> *mut c_void),
+                load_opt_sym!("curl_multi_cleanup", unsafe extern "C" fn(*mut c_void) -> c_int),
+                load_opt_sym!("curl_multi_add_handle", unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int),
+                load_opt_sym!("curl_multi_remove_handle", unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int),
+                load_opt_sym!("curl_multi_perform", unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int),
+                load_opt_sym!("curl_multi_wait", unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_int, *mut c_int) -> c_int),
+                load_opt_sym!("curl_multi_info_read", unsafe extern "C" fn(*mut c_void, *mut c_int) -> *mut CurlMsg),
+            ) {
+                (Some(init), Some(cleanup), Some(add_handle), Some(remove_handle), Some(perform), Some(wait), Some(info_read)) => {
+                    Some(CurlMultiApi { init, cleanup, add_handle, remove_handle, perform, wait, info_read })
+                }
+                _ => None,
+            };
             Ok(Self {
                 _lib: handle,
                 easy_init: load_sym!("curl_easy_init", unsafe extern "C" fn() -> *mut c_void),
@@ -347,6 +396,7 @@ impl CurlHttpClient {
                 easy_getinfo: load_sym!("curl_easy_getinfo", unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int),
                 slist_append: load_sym!("curl_slist_append", unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void),
                 slist_free_all: load_sym!("curl_slist_free_all", unsafe extern "C" fn(*mut c_void)),
+                multi,
                 pool: Mutex::new(Vec::new()),
                 pool_gen: AtomicU64::new(0),
                 ca_bundle: find_ca_bundle(),
@@ -378,6 +428,76 @@ impl CurlHttpClient {
             }
         }
         unsafe { (self.easy_cleanup)(h); }
+    }
+
+    /// Drive a cancellable easy handle via `curl_multi_wait` (30ms poll) so
+    /// cancellation aborts even a 100% stalled TCP socket in < 50ms across all
+    /// libcurl versions (7.28..8.x), instead of waiting for `curl_easy_perform`'s
+    /// 1-second progress callback tick.
+    unsafe fn perform_with_multi(
+        &self,
+        multi: &CurlMultiApi,
+        curl: *mut c_void,
+        cancel_ptr: *const AtomicBool,
+    ) -> c_int {
+        let mh = (multi.init)();
+        if mh.is_null() {
+            return (self.easy_perform)(curl);
+        }
+        if (multi.add_handle)(mh, curl) != 0 {
+            let _ = (multi.cleanup)(mh);
+            return (self.easy_perform)(curl);
+        }
+        let mut cancelled = false;
+        let mut multi_err: c_int = 0;
+        loop {
+            if (*cancel_ptr).load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let mut running: c_int = 0;
+            let mc = (multi.perform)(mh, &mut running);
+            if mc != 0 {
+                multi_err = mc;
+                break;
+            }
+            if running == 0 {
+                break;
+            }
+            if (*cancel_ptr).load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let t_wait = std::time::Instant::now();
+            let mut numfds: c_int = 0;
+            let _ = (multi.wait)(mh, std::ptr::null_mut(), 0, 30, &mut numfds);
+            if numfds == 0 && t_wait.elapsed() < std::time::Duration::from_millis(5) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut code: c_int = if cancelled {
+            42 // CURLE_ABORTED_BY_CALLBACK
+        } else if multi_err != 0 {
+            multi_err
+        } else {
+            0
+        };
+        if !cancelled && multi_err == 0 {
+            let mut msgs_left: c_int = 0;
+            loop {
+                let msg = (multi.info_read)(mh, &mut msgs_left);
+                if msg.is_null() {
+                    break;
+                }
+                if (*msg).msg == 1 {
+                    // CURLMSG_DONE
+                    code = (*msg).data.result;
+                }
+            }
+        }
+        let _ = (multi.remove_handle)(mh, curl);
+        let _ = (multi.cleanup)(mh);
+        code
     }
 }
 
@@ -507,7 +627,15 @@ impl HttpClient for CurlHttpClient {
             };
             (self.easy_setopt)(curl, 20011, curl_write_cb as *const c_void);
             (self.easy_setopt)(curl, 10001, (&mut write_state as *mut WriteState) as *const c_void);
-            let code = (self.easy_perform)(curl);
+            let code = if !cancel_ptr.is_null() {
+                if let Some(ref multi) = self.multi {
+                    self.perform_with_multi(multi, curl, cancel_ptr)
+                } else {
+                    (self.easy_perform)(curl)
+                }
+            } else {
+                (self.easy_perform)(curl)
+            };
             let mut status: c_long = 0;
             let _ = (self.easy_getinfo)(curl, 0x200002, &mut status as *mut c_long);
             if !slist.is_null() { (self.slist_free_all)(slist); }
