@@ -119,6 +119,53 @@ fn extract_byline_channel_id(node: &JsonValue, fields: &[&str]) -> Option<String
     None
 }
 
+fn clean_meta_segment(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(['•', '·', '∙', '|'])
+        .trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn split_clean_meta_parts(raw: &str) -> Vec<String> {
+    raw.split(['•', '·', '∙'])
+        .filter_map(clean_meta_segment)
+        .collect()
+}
+
+fn assign_row_metadata(
+    row_idx: usize,
+    raw_parts: &[String],
+    channel_name: &mut String,
+    views_text: &mut Option<String>,
+    published_text: &mut Option<String>,
+) {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in raw_parts {
+        parts.extend(split_clean_meta_parts(raw));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let mut iter = parts.into_iter();
+    if row_idx == 0 && channel_name.is_empty() {
+        if let Some(ch) = iter.next() {
+            *channel_name = ch;
+        }
+    }
+    for seg in iter {
+        if views_text.is_none() {
+            *views_text = Some(seg);
+        } else if published_text.is_none() {
+            *published_text = Some(seg);
+        }
+    }
+}
+
 fn strip_vl_prefix(pid: &str) -> String {
     if let Some(stripped) = pid.strip_prefix("VL") {
         stripped.to_string()
@@ -438,13 +485,7 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                                 let parts: Vec<String> = items.iter()
                                     .filter_map(|it| it.path(&["lineItemRenderer", "text"]).and_then(JsonValue::yt_text))
                                     .collect();
-                                if idx == 0 && !parts.is_empty() {
-                                    channel_name = parts[0].clone();
-                                    if parts.len() > 1 { views_text = Some(parts[1].clone()); }
-                                } else if !parts.is_empty() {
-                                    if views_text.is_none() { views_text = Some(parts[0].clone()); }
-                                    if parts.len() > 1 { published_text = Some(parts[1].clone()); }
-                                }
+                                assign_row_metadata(idx, &parts, &mut channel_name, &mut views_text, &mut published_text);
                             }
                         }
                     }
@@ -667,9 +708,33 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                             .or_else(|| vr.get("shortBylineText").and_then(JsonValue::yt_text))
                             .unwrap_or_default();
                         let duration_text = vr.get("lengthText").and_then(JsonValue::yt_text);
-                        let views_text = vr.get("shortViewCountText").and_then(JsonValue::yt_text)
-                            .or_else(|| vr.get("viewCountText").and_then(JsonValue::yt_text));
-                        let published_text = vr.get("publishedTimeText").and_then(JsonValue::yt_text);
+                        let mut views_text = vr.get("shortViewCountText").and_then(JsonValue::yt_text)
+                            .or_else(|| vr.get("viewCountText").and_then(JsonValue::yt_text))
+                            .and_then(|t| clean_meta_segment(&t));
+                        let mut published_text = vr.get("publishedTimeText").and_then(JsonValue::yt_text)
+                            .and_then(|t| clean_meta_segment(&t));
+                        // Split combined "views • date" strings if present in views_text
+                        if published_text.is_none() {
+                            if let Some(ref vt) = views_text.clone() {
+                                let split = split_clean_meta_parts(vt);
+                                if split.len() >= 2 {
+                                    views_text = Some(split[0].clone());
+                                    published_text = Some(split[1].clone());
+                                }
+                            }
+                        }
+                        // playlistVideoRenderer often carries views & publish date in videoInfo.runs
+                        if (views_text.is_none() || published_text.is_none()) && vr.get("videoInfo").is_some() {
+                            if let Some(vi) = vr.get("videoInfo").and_then(JsonValue::yt_text) {
+                                for seg in split_clean_meta_parts(&vi) {
+                                    if views_text.is_none() {
+                                        views_text = Some(seg);
+                                    } else if published_text.is_none() {
+                                        published_text = Some(seg);
+                                    }
+                                }
+                            }
+                        }
                         let is_live = (duration_text.is_none() && vr.get("badges").is_some())
                             || duration_text.as_deref().map(|d| d.to_uppercase().contains("LIVE") || d.contains("ЭФИР")).unwrap_or(false);
                         let channel_id = extract_byline_channel_id(vr, &["ownerText", "longBylineText", "shortBylineText"]);
@@ -839,19 +904,7 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                                         }
                                     }
                                 }
-                                if r_idx == 0 && !texts.is_empty() {
-                                    channel_name = texts[0].clone();
-                                    if texts.len() > 1 {
-                                        views_text = Some(texts[1].clone());
-                                    }
-                                } else if !texts.is_empty() {
-                                    if views_text.is_none() {
-                                        views_text = Some(texts[0].clone());
-                                    }
-                                    if texts.len() > 1 && published_text.is_none() {
-                                        published_text = Some(texts[1].clone());
-                                    }
-                                }
+                                assign_row_metadata(r_idx, &texts, &mut channel_name, &mut views_text, &mut published_text);
                             }
                         }
                     }
@@ -2365,4 +2418,143 @@ pub fn parse_reel_watch_sequence(root: &JsonValue) -> (Vec<VideoItem>, Option<St
         })
         .or_else(|| find_continuation_token(root));
     (items, cont)
+}
+
+#[cfg(test)]
+mod p3_2_published_text_tests {
+    use super::*;
+    
+
+    #[test]
+    fn parses_published_text_from_lockup_view_model_variants() {
+        // Variant A: separate metadataParts with literal bullet separator
+        let json_a = r#"{
+            "contents": {
+                "lockupViewModel": {
+                    "contentId": "abc12345678",
+                    "metadata": {
+                        "lockupMetadataViewModel": {
+                            "title": { "content": "Test Video A" },
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        { "metadataParts": [ { "text": { "content": "Tech Channel" } } ] },
+                                        { "metadataParts": [
+                                            { "text": { "content": "120 тыс. просмотров" } },
+                                            { "text": { "content": "•" } },
+                                            { "text": { "content": "2 дня назад" } }
+                                        ] }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let root_a = JsonValue::parse(json_a).unwrap();
+        let mut out_a = Vec::new();
+        collect_videos(&root_a, &mut out_a);
+        assert_eq!(out_a.len(), 1);
+        assert_eq!(out_a[0].channel_name, "Tech Channel");
+        assert_eq!(out_a[0].views_text.as_deref(), Some("120 тыс. просмотров"));
+        assert_eq!(out_a[0].published_text.as_deref(), Some("2 дня назад"));
+
+        // Variant B: combined single string with bullet + 3-row layout
+        let json_b = r#"{
+            "contents": {
+                "lockupViewModel": {
+                    "contentId": "def12345678",
+                    "metadata": {
+                        "lockupMetadataViewModel": {
+                            "title": { "content": "Test Video B" },
+                            "metadata": {
+                                "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                        { "metadataParts": [ { "text": { "content": "News TV" } }, { "text": { "content": "50K views" } } ] },
+                                        { "metadataParts": [ { "text": { "content": "3 hours ago" } } ] }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let root_b = JsonValue::parse(json_b).unwrap();
+        let mut out_b = Vec::new();
+        collect_videos(&root_b, &mut out_b);
+        assert_eq!(out_b.len(), 1);
+        assert_eq!(out_b[0].channel_name, "News TV");
+        assert_eq!(out_b[0].views_text.as_deref(), Some("50K views"));
+        assert_eq!(out_b[0].published_text.as_deref(), Some("3 hours ago"));
+    }
+
+    #[test]
+    fn parses_published_text_from_video_renderer_and_playlist_video_renderer() {
+        let json = r#"{
+            "contents": [
+                {
+                    "videoRenderer": {
+                        "videoId": "vid12345678",
+                        "title": { "simpleText": "Regular Video" },
+                        "ownerText": { "simpleText": "Author 1" },
+                        "shortViewCountText": { "simpleText": "10 тыс. просмотров" },
+                        "publishedTimeText": { "simpleText": "5 часов назад" }
+                    }
+                },
+                {
+                    "playlistVideoRenderer": {
+                        "videoId": "plv12345678",
+                        "title": { "simpleText": "Playlist Video" },
+                        "shortBylineText": { "simpleText": "Author 2" },
+                        "videoInfo": {
+                            "runs": [
+                                { "text": "84 тыс. просмотров" },
+                                { "text": " • " },
+                                { "text": "1 неделю назад" }
+                            ]
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let root = JsonValue::parse(json).unwrap();
+        let mut out = Vec::new();
+        collect_videos(&root, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].views_text.as_deref(), Some("10 тыс. просмотров"));
+        assert_eq!(out[0].published_text.as_deref(), Some("5 часов назад"));
+        assert_eq!(out[1].views_text.as_deref(), Some("84 тыс. просмотров"));
+        assert_eq!(out[1].published_text.as_deref(), Some("1 неделю назад"));
+    }
+
+    #[test]
+    fn parses_published_text_from_tile_renderer_without_bullet_garbage() {
+        let json = r#"{
+            "contents": {
+                "tileRenderer": {
+                    "contentId": "til12345678",
+                    "metadata": {
+                        "tileMetadataRenderer": {
+                            "title": { "simpleText": "Tile Video" },
+                            "lines": [
+                                { "lineRenderer": { "items": [ { "lineItemRenderer": { "text": { "simpleText": "Cinema Channel" } } } ] } },
+                                { "lineRenderer": { "items": [
+                                    { "lineItemRenderer": { "text": { "simpleText": "1,2 млн просмотров • 4 дня назад" } } }
+                                ] } }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let root = JsonValue::parse(json).unwrap();
+        let mut out = Vec::new();
+        collect_videos(&root, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].channel_name, "Cinema Channel");
+        assert_eq!(out[0].views_text.as_deref(), Some("1,2 млн просмотров"));
+        assert_eq!(out[0].published_text.as_deref(), Some("4 дня назад"));
+    }
 }

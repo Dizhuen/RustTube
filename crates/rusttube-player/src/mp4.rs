@@ -384,7 +384,14 @@ pub fn parse_fragment(segment_bytes: &[u8], track: &Mp4TrackInfo) -> Vec<Mp4Samp
                                 let sz = if (flags & 0x200) != 0 && p + 4 <= cb.len() { let v = be32(cb, p); p += 4; v } else { def_sz };
                                 let sflags = if (flags & 0x400) != 0 && p + 4 <= cb.len() { let v = be32(cb, p); p += 4; v } else if i == 0 { first_flags } else { def_flags };
                                 let cts = if (flags & 0x800) != 0 && p + 4 <= cb.len() { let v = be32(cb, p) as i32; p += 4; v } else { 0 };
-                                let is_kf = if !track.is_video { true } else if i == 0 { true } else if (flags & 0x400) != 0 || def_flags != 0 { (sflags & 0x0001_0000) == 0 } else { false };
+                                let depends_on = (sflags >> 24) & 0x03;
+                                let is_kf = if !track.is_video {
+                                    true
+                                } else if i == 0 || (flags & 0x400) != 0 || def_flags != 0 {
+                                    (sflags & 0x0001_0000) == 0 && depends_on != 1
+                                } else {
+                                    false
+                                };
                                 let dts_s = cur_dts as f64 / ts;
                                 let pts_ticks = if cts >= 0 {
                                     cur_dts.saturating_add(cts as u64)

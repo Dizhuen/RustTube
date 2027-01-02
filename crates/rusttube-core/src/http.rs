@@ -220,6 +220,7 @@ pub struct CurlHttpClient {
     slist_free_all: unsafe extern "C" fn(*mut c_void),
     multi: Option<CurlMultiApi>,
     pool: Mutex<Vec<PooledHandle>>,
+    multi_pool: Mutex<Vec<PooledHandle>>,
     pool_gen: AtomicU64,
     ca_bundle: Option<CString>,
 }
@@ -398,6 +399,7 @@ impl CurlHttpClient {
                 slist_free_all: load_sym!("curl_slist_free_all", unsafe extern "C" fn(*mut c_void)),
                 multi,
                 pool: Mutex::new(Vec::new()),
+                multi_pool: Mutex::new(Vec::new()),
                 pool_gen: AtomicU64::new(0),
                 ca_bundle: find_ca_bundle(),
             })
@@ -434,13 +436,35 @@ impl CurlHttpClient {
     /// cancellation aborts even a 100% stalled TCP socket in < 50ms across all
     /// libcurl versions (7.28..8.x), instead of waiting for `curl_easy_perform`'s
     /// 1-second progress callback tick.
+    unsafe fn acquire_multi(&self, multi: &CurlMultiApi) -> (*mut c_void, u64) {
+        let gen = self.pool_gen.load(Ordering::Acquire);
+        if let Ok(mut guard) = self.multi_pool.lock() {
+            if let Some(mh) = guard.pop() {
+                return (mh.0, gen);
+            }
+        }
+        ((multi.init)(), gen)
+    }
+
+    unsafe fn release_multi(&self, multi: &CurlMultiApi, mh: *mut c_void, gen: u64, reusable: bool) {
+        if reusable && self.pool_gen.load(Ordering::Acquire) == gen {
+            if let Ok(mut guard) = self.multi_pool.lock() {
+                if self.pool_gen.load(Ordering::Acquire) == gen && guard.len() < 4 {
+                    guard.push(PooledHandle(mh));
+                    return;
+                }
+            }
+        }
+        let _ = (multi.cleanup)(mh);
+    }
+
     unsafe fn perform_with_multi(
         &self,
         multi: &CurlMultiApi,
         curl: *mut c_void,
         cancel_ptr: *const AtomicBool,
     ) -> c_int {
-        let mh = (multi.init)();
+        let (mh, m_gen) = self.acquire_multi(multi);
         if mh.is_null() {
             return (self.easy_perform)(curl);
         }
@@ -496,7 +520,10 @@ impl CurlHttpClient {
             }
         }
         let _ = (multi.remove_handle)(mh, curl);
-        let _ = (multi.cleanup)(mh);
+        // Keep the CURLM connection/TLS cache alive on clean transfers so consecutive
+        // DASH segment fetches reuse warm HTTP keep-alive TLS sockets on webOS 3.5.
+        let reusable = !cancelled && multi_err == 0 && code == 0;
+        self.release_multi(multi, mh, m_gen, reusable);
         code
     }
 }
@@ -517,7 +544,16 @@ impl HttpClient for CurlHttpClient {
                 dropped += 1;
             }
         }
-        crate::rt_info!("http", "reset_connections: flushed {} pooled curl handles (gen={})", dropped, new_gen);
+        let mut dropped_multi = 0usize;
+        if let Some(ref multi) = self.multi {
+            if let Ok(mut guard) = self.multi_pool.lock() {
+                for mh in guard.drain(..) {
+                    unsafe { let _ = (multi.cleanup)(mh.0); }
+                    dropped_multi += 1;
+                }
+            }
+        }
+        crate::rt_info!("http", "reset_connections: flushed {} easy + {} multi curl handles (gen={})", dropped, dropped_multi, new_gen);
     }
 
     fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
@@ -645,7 +681,11 @@ impl HttpClient for CurlHttpClient {
                 let status_u16 = status as u16;
                 if should_recycle_handle_for_status(status_u16) {
                     self.release_handle(curl, pool_gen);
-                    crate::rt_debug!("http", "{} {} -> {} ({}B, {}ms)", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
+                    if elapsed_ms >= 1500 {
+                        crate::rt_warn!("http", "slow {} {} -> {} ({}B, {}ms)", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
+                    } else {
+                        crate::rt_debug!("http", "{} {} -> {} ({}B, {}ms)", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
+                    }
                 } else {
                     (self.easy_cleanup)(curl);
                     if status_u16 == 428 && req.url.contains("oauth2.googleapis.com/token") {

@@ -852,16 +852,7 @@ pub fn draw_up_next_shelf(
             if !item.channel_name.is_empty() {
                 dl.text_clipped(cx, sub_y, 19.0, mul_a_col(TEXT_SECONDARY, lift), false, &item.channel_name, text_w);
             }
-            let mut stats = String::new();
-            if let Some(ref v) = item.views_text {
-                stats.push_str(v);
-            }
-            if let Some(ref pub_t) = item.published_text {
-                if !stats.is_empty() {
-                    stats.push_str(" • ");
-                }
-                stats.push_str(pub_t);
-            }
+            let stats = crate::format_video_stats(item.views_text.as_deref(), item.published_text.as_deref());
             if !stats.is_empty() {
                 dl.text_clipped(cx, sub_y + 24.0, 18.0, mul_a_col(TEXT_SECONDARY, lift * 0.85), false, stats, text_w);
             }
@@ -946,15 +937,9 @@ pub fn draw_autoplay_countdown(
     iy += 10.0;
     dl.text(info_x, iy, 24.0, TEXT_SECONDARY, true, truncate_str(&next_video.channel_name, 42));
     iy += 36.0;
-    let mut meta_parts: Vec<&str> = Vec::new();
-    if let Some(ref v) = next_video.views_text {
-        if !v.is_empty() { meta_parts.push(v.as_str()); }
-    }
-    if let Some(ref p) = next_video.published_text {
-        if !p.is_empty() { meta_parts.push(p.as_str()); }
-    }
-    if !meta_parts.is_empty() {
-        dl.text(info_x, iy, 20.0, TEXT_MUTED, false, meta_parts.join("  •  "));
+    let stats = crate::format_video_stats(next_video.views_text.as_deref(), next_video.published_text.as_deref());
+    if !stats.is_empty() {
+        dl.text(info_x, iy, 20.0, TEXT_MUTED, false, stats);
     }
 
     // Focusable pill buttons: 0 = Воспроизвести сейчас, 1 = Отмена
@@ -1102,20 +1087,7 @@ pub fn draw_yt_video_card(
         dl.text_clipped(x, sub_y, 18.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
         sub_y += 23.0;
     }
-    let mut stats = String::new();
-    if let Some(ref v) = item.views_text {
-        if !v.is_empty() {
-            stats.push_str(v);
-        }
-    }
-    if let Some(ref p) = item.published_text {
-        if !p.is_empty() {
-            if !stats.is_empty() {
-                stats.push_str(" • ");
-            }
-            stats.push_str(p);
-        }
-    }
+    let stats = crate::format_video_stats(item.views_text.as_deref(), item.published_text.as_deref());
     if !stats.is_empty() {
         dl.text_clipped(x, sub_y, 18.0, TEXT_SECONDARY, false, stats, text_w);
     }

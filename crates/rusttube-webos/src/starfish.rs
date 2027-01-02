@@ -1370,8 +1370,20 @@ fn run_mp4_loop(
     let mut v_thread: Option<JoinHandle<()>> = None;
     let mut a_thread: Option<JoinHandle<()>> = None;
 
+    rusttube_core::rt_info!(
+        "starfish",
+        "mp4 pipeline start: video={}x{}@{}fps {} v_segs={} a_segs={} audio_only={} start={:.2}s",
+        vstream.width,
+        vstream.height,
+        vstream.fps,
+        vstream.codec,
+        v_init.segments.len(),
+        a_init_opt.as_ref().map(|ai| ai.segments.len()).unwrap_or(0),
+        audio_only,
+        start_secs
+    );
     let v_rx = if !audio_only && v_init.is_fragmented && !v_init.segments.is_empty() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(3);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(4);
         let http_v = http.clone();
         let url_v = vstream.url.clone();
         let segs_v = v_init.segments.clone();
@@ -1410,12 +1422,17 @@ fn run_mp4_loop(
                 match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v, &req_cancel) {
                     Ok(seg_bytes) => {
                         if req_cancel.load(Ordering::Acquire) || sidx_v.load(Ordering::Acquire) >= 0 {
+                            rusttube_core::rt_debug!("starfish", "v_worker: aborted seg={} due to seek/cancel (gen={})", idx, cur_gen);
                             continue;
                         }
+                        let seg_idx = idx;
                         idx += 1;
                         let ms = dl_start.elapsed().as_millis().max(1) as u64;
                         let kbps = ((seg_bytes.len() as u64) * 8 / ms).min(u32::MAX as u64) as u32;
                         stop_v.last_kbps.store(kbps, Ordering::Relaxed);
+                        if ms >= 1200 {
+                            rusttube_core::rt_warn!("starfish", "slow video seg={} ({}B, {}ms, {}kbps)", seg_idx, seg_bytes.len(), ms, kbps);
+                        }
                         consecutive_errs = 0;
                         forbidden_retries = 0;
                         let samples = parse_fragment(&seg_bytes, &track_v);
@@ -1554,12 +1571,19 @@ fn run_mp4_loop(
                     }
                     let seg = &segs_a[idx];
                     let req_cancel = cancel_a.current();
+                    let dl_start = Instant::now();
                     match fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a, &req_cancel) {
                         Ok(seg_bytes) => {
                             if req_cancel.load(Ordering::Acquire) || sidx_a.load(Ordering::Acquire) >= 0 {
+                                rusttube_core::rt_debug!("starfish", "a_worker: aborted seg={} due to seek/cancel (gen={})", idx, cur_gen);
                                 continue;
                             }
+                            let seg_idx = idx;
                             idx += 1;
+                            let ms = dl_start.elapsed().as_millis().max(1) as u64;
+                            if ms >= 1200 {
+                                rusttube_core::rt_warn!("starfish", "slow audio seg={} ({}B, {}ms)", seg_idx, seg_bytes.len(), ms);
+                            }
                             consecutive_errs = 0;
                             forbidden_retries = 0;
                             let samples = parse_fragment(&seg_bytes, &track_a);
@@ -1625,6 +1649,8 @@ fn run_mp4_loop(
     let mut applied_speed_x100 = 0u32;
     let mut was_paused = false;
     let mut resetting_since: Option<Instant> = None;
+    let mut consec_buf_full: u32 = 0;
+    let mut last_diag_warn: Option<Instant> = None;
     shared.set_state(PlaybackState::Buffering);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
@@ -1665,6 +1691,7 @@ fn run_mp4_loop(
                 v_queue.clear();
                 a_queue.clear();
                 cur_seek_gen += 1;
+                rusttube_core::rt_debug!("starfish", "mp4 seek_gen={} target={:.2}s", cur_seek_gen, target_s);
                 if !audio_only && v_init.is_fragmented {
                     let idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
                     schedule_segment_seek(&v_seek_cancel, &v_seek_gen, &v_seek_idx, cur_seek_gen, idx);
@@ -1707,7 +1734,7 @@ fn run_mp4_loop(
         }
 
         if let Some(ref rx) = v_rx {
-            while v_queue.len() < 180 {
+            while v_queue.len() < 360 {
                 match rx.try_recv() {
                     Ok((g, pkts, eof)) => {
                         if g == cur_seek_gen {
@@ -1715,12 +1742,16 @@ fn run_mp4_loop(
                             if eof { v_eof = true; }
                         }
                     }
-                    Err(_) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        v_eof = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
             }
         }
         if let Some(ref rx) = a_rx {
-            while a_queue.len() < 320 {
+            while a_queue.len() < 480 {
                 match rx.try_recv() {
                     Ok((g, pkts, eof)) => {
                         if g == cur_seek_gen {
@@ -1728,7 +1759,11 @@ fn run_mp4_loop(
                             if eof { a_eof = true; }
                         }
                     }
-                    Err(_) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        a_eof = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 }
             }
         }
@@ -1853,30 +1888,83 @@ fn run_mp4_loop(
             let feed_limit = clock_secs + if hw_started || audio_only { 6.0 } else { 8.0 };
             let muted = shared.muted.load(Ordering::Relaxed);
             let mut feed_err: Option<String> = None;
-            while let Some(pkt) = a_queue.front() {
-                if pkt.pts_secs > feed_limit { break; }
-                if muted { a_queue.pop_front(); continue; }
-                match s.feed_packet(&pkt.data, pkt.pts_secs, false) {
-                    Ok(true) => { a_queue.pop_front(); }
-                    Ok(false) => break,
-                    Err(e) => { feed_err = Some(e.to_string()); break; }
+            let mut a_full = false;
+            let mut v_full = false;
+            let mut fed_this_tick: u32 = 0;
+            const MAX_PACKETS_PER_TICK: u32 = 128;
+            // Interleave audio & video packets by PTS so Starfish multiqueue never starves
+            // video behind a 6-8s audio burst (which can trigger <=1 FPS stalls on webOS 3.5).
+            while fed_this_tick < MAX_PACKETS_PER_TICK {
+                if muted {
+                    while let Some(pkt) = a_queue.front() {
+                        if pkt.pts_secs <= feed_limit {
+                            a_queue.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let a_pts = if !muted && !a_full {
+                    a_queue.front().filter(|p| p.pts_secs <= feed_limit).map(|p| p.pts_secs)
+                } else {
+                    None
+                };
+                let v_pts = if !v_full {
+                    v_queue.front().filter(|p| p.pts_secs <= feed_limit).map(|p| p.pts_secs)
+                } else {
+                    None
+                };
+                let feed_video = match (a_pts, v_pts) {
+                    (Some(ap), Some(vp)) => vp <= ap,
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                    (None, None) => break,
+                };
+                if feed_video {
+                    if let Some(pkt) = v_queue.front() {
+                        match s.feed_packet(&pkt.data, pkt.pts_secs, true) {
+                            Ok(true) => {
+                                v_queue.pop_front();
+                                fed_this_tick += 1;
+                            }
+                            Ok(false) => { v_full = true; }
+                            Err(e) => { feed_err = Some(e.to_string()); break; }
+                        }
+                    }
+                } else if let Some(pkt) = a_queue.front() {
+                    match s.feed_packet(&pkt.data, pkt.pts_secs, false) {
+                        Ok(true) => {
+                            a_queue.pop_front();
+                            fed_this_tick += 1;
+                        }
+                        Ok(false) => { a_full = true; }
+                        Err(e) => { feed_err = Some(e.to_string()); break; }
+                    }
                 }
             }
             if let Some(e) = feed_err {
                 shared.set_error(e);
                 break;
             }
-            while let Some(pkt) = v_queue.front() {
-                if pkt.pts_secs > feed_limit { break; }
-                match s.feed_packet(&pkt.data, pkt.pts_secs, true) {
-                    Ok(true) => { v_queue.pop_front(); }
-                    Ok(false) => break,
-                    Err(e) => { feed_err = Some(e.to_string()); break; }
+            if (a_full || v_full) && fed_this_tick == 0 && !paused {
+                consec_buf_full = consec_buf_full.saturating_add(1);
+                if consec_buf_full >= 25
+                    && last_diag_warn.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true)
+                {
+                    rusttube_core::rt_warn!(
+                        "starfish",
+                        "repeated BufferFull (ticks={}, a_full={}, v_full={}, clk={:.2}s, vq={}, aq={})",
+                        consec_buf_full,
+                        a_full,
+                        v_full,
+                        clock_secs,
+                        v_queue.len(),
+                        a_queue.len()
+                    );
+                    last_diag_warn = Some(Instant::now());
                 }
-            }
-            if let Some(e) = feed_err {
-                shared.set_error(e);
-                break;
+            } else if fed_this_tick > 0 {
+                consec_buf_full = 0;
             }
 
             let mut is_resetting = s.status.resetting.load(Ordering::Acquire) != 0;
@@ -2954,5 +3042,215 @@ mod p1b_starfish_tests {
             !new_req_cancel.load(Ordering::Acquire),
             "target segment 7 must receive an uncancelled token"
         );
+    }
+
+    #[test]
+    fn test_mp4_pipeline_fetches_segments_0_1_2_3_sequentially_without_skips_or_aborts() {
+        use rusttube_core::http::{HttpClient, HttpRequest, HttpResponse};
+        use rusttube_core::models::{AudioStream, VideoStream};
+        use std::sync::atomic::AtomicUsize;
+
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn make_multi_seg_frag(base_time: u32, sample_dur: u32, sample_data: &[u8]) -> Vec<u8> {
+            let mfhd = mp4_box(b"mfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+            let tfhd = mp4_box(b"tfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+            let mut tfdt_p = vec![0u8; 8];
+            tfdt_p[4..8].copy_from_slice(&base_time.to_be_bytes());
+            let tfdt = mp4_box(b"tfdt", &tfdt_p);
+            let mut trun_p = Vec::new();
+            trun_p.extend_from_slice(&0x0000_0301u32.to_be_bytes());
+            trun_p.extend_from_slice(&1u32.to_be_bytes());
+            trun_p.extend_from_slice(&0i32.to_be_bytes());
+            trun_p.extend_from_slice(&sample_dur.to_be_bytes());
+            trun_p.extend_from_slice(&(sample_data.len() as u32).to_be_bytes());
+            let trun_len = 8 + trun_p.len();
+            let traf_len = 8 + tfhd.len() + tfdt.len() + trun_len;
+            let moof_len = 8 + mfhd.len() + traf_len;
+            let data_offset = (moof_len + 8) as i32;
+            trun_p[8..12].copy_from_slice(&data_offset.to_be_bytes());
+            let trun = mp4_box(b"trun", &trun_p);
+            let mut traf_p = Vec::new();
+            traf_p.extend_from_slice(&tfhd);
+            traf_p.extend_from_slice(&tfdt);
+            traf_p.extend_from_slice(&trun);
+            let traf = mp4_box(b"traf", &traf_p);
+            let mut moof_p = Vec::new();
+            moof_p.extend_from_slice(&mfhd);
+            moof_p.extend_from_slice(&traf);
+            let moof = mp4_box(b"moof", &moof_p);
+            let mdat = mp4_box(b"mdat", sample_data);
+            let mut frag = Vec::new();
+            frag.extend_from_slice(&moof);
+            frag.extend_from_slice(&mdat);
+            frag
+        }
+
+        fn make_multi_seg_init(hdlr_type: &[u8; 4], first_seg_offset: u32, seg_sizes: &[u32], seg_dur: u32) -> Vec<u8> {
+            let total_dur = seg_dur * (seg_sizes.len() as u32);
+            let mut mdhd = vec![0u8; 24];
+            mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+            mdhd[16..20].copy_from_slice(&total_dur.to_be_bytes());
+            let mut hdlr = vec![0u8; 24];
+            hdlr[8..12].copy_from_slice(hdlr_type);
+            let mut mdia_p = Vec::new();
+            mdia_p.extend_from_slice(&mp4_box(b"mdhd", &mdhd));
+            mdia_p.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+            let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mdia_p));
+            let moov = mp4_box(b"moov", &trak);
+
+            let mut sidx_p = Vec::new();
+            sidx_p.extend_from_slice(&0u32.to_be_bytes());
+            sidx_p.extend_from_slice(&1u32.to_be_bytes());
+            sidx_p.extend_from_slice(&1000u32.to_be_bytes());
+            sidx_p.extend_from_slice(&0u32.to_be_bytes());
+            let moov_len = moov.len() as u32;
+            let sidx_total = 8 + 24 + (seg_sizes.len() as u32) * 12;
+            let first_offset = first_seg_offset.saturating_sub(moov_len + sidx_total);
+            sidx_p.extend_from_slice(&first_offset.to_be_bytes());
+            sidx_p.extend_from_slice(&0u16.to_be_bytes());
+            sidx_p.extend_from_slice(&(seg_sizes.len() as u16).to_be_bytes());
+            for &sz in seg_sizes {
+                sidx_p.extend_from_slice(&(sz & 0x7FFF_FFFF).to_be_bytes());
+                sidx_p.extend_from_slice(&seg_dur.to_be_bytes());
+                sidx_p.extend_from_slice(&0u32.to_be_bytes());
+            }
+            let sidx = mp4_box(b"sidx", &sidx_p);
+
+            let mut init = Vec::new();
+            init.extend_from_slice(&moov);
+            init.extend_from_slice(&sidx);
+            init
+        }
+
+        // Build 4 short 40ms segments for both video and audio so the full 0..3 pipeline runs in < 300ms.
+        let seg_dur = 40u32;
+        let v_frags: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| make_multi_seg_frag(i * seg_dur, seg_dur, &[0x00, 0x00, 0x00, 0x02, 0x65, i as u8]))
+            .collect();
+        let a_frags: Vec<Vec<u8>> = (0..4u32)
+            .map(|i| make_multi_seg_frag(i * seg_dur, seg_dur, &[0x21, 0x10, i as u8, 0x55]))
+            .collect();
+        let v_sizes: Vec<u32> = v_frags.iter().map(|f| f.len() as u32).collect();
+        let a_sizes: Vec<u32> = a_frags.iter().map(|f| f.len() as u32).collect();
+        let base_off = 2048u32;
+        let v_init = make_multi_seg_init(b"vide", base_off, &v_sizes, seg_dur);
+        let a_init = make_multi_seg_init(b"soun", base_off, &a_sizes, seg_dur);
+
+        let mut v_offsets = Vec::new();
+        let mut cur = base_off as u64;
+        for &sz in &v_sizes {
+            v_offsets.push((cur, cur + (sz as u64) - 1));
+            cur += sz as u64;
+        }
+        let mut a_offsets = Vec::new();
+        let mut cur = base_off as u64;
+        for &sz in &a_sizes {
+            a_offsets.push((cur, cur + (sz as u64) - 1));
+            cur += sz as u64;
+        }
+
+        struct SeqDashMockHttp {
+            v_init: Vec<u8>,
+            a_init: Vec<u8>,
+            v_frags: Vec<Vec<u8>>,
+            a_frags: Vec<Vec<u8>>,
+            v_offsets: Vec<(u64, u64)>,
+            a_offsets: Vec<(u64, u64)>,
+            v_log: Arc<Mutex<Vec<usize>>>,
+            a_log: Arc<Mutex<Vec<usize>>>,
+            spurious_cancels: Arc<AtomicUsize>,
+        }
+
+        impl HttpClient for SeqDashMockHttp {
+            fn execute(&self, req: &HttpRequest) -> rusttube_core::Result<HttpResponse> {
+                if let Some(ref c) = req.cancel {
+                    if c.load(Ordering::Acquire) {
+                        self.spurious_cancels.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                let range_val = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let is_video = req.url.contains("video.mp4");
+                if range_val.starts_with("bytes=0-") {
+                    return Ok(HttpResponse {
+                        status: 206,
+                        body: if is_video { self.v_init.clone() } else { self.a_init.clone() },
+                    });
+                }
+                let bounds: Option<(u64, u64)> = range_val
+                    .strip_prefix("bytes=")
+                    .and_then(|s| s.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)));
+                let (s, e) = bounds.expect("valid byte range");
+                if is_video {
+                    let idx = self.v_offsets.iter().position(|&r| r == (s, e)).expect("matching video segment");
+                    self.v_log.lock().unwrap().push(idx);
+                    Ok(HttpResponse { status: 206, body: self.v_frags[idx].clone() })
+                } else {
+                    let idx = self.a_offsets.iter().position(|&r| r == (s, e)).expect("matching audio segment");
+                    self.a_log.lock().unwrap().push(idx);
+                    Ok(HttpResponse { status: 206, body: self.a_frags[idx].clone() })
+                }
+            }
+        }
+
+        let v_log = Arc::new(Mutex::new(Vec::new()));
+        let a_log = Arc::new(Mutex::new(Vec::new()));
+        let spurious_cancels = Arc::new(AtomicUsize::new(0));
+        let http: Arc<dyn HttpClient> = Arc::new(SeqDashMockHttp {
+            v_init,
+            a_init,
+            v_frags,
+            a_frags,
+            v_offsets,
+            a_offsets,
+            v_log: Arc::clone(&v_log),
+            a_log: Arc::clone(&a_log),
+            spurious_cancels: Arc::clone(&spurious_cancels),
+        });
+
+        let vstream = VideoStream {
+            itag: 136,
+            url: "https://example.test/video.mp4".to_string(),
+            mime_type: "video/mp4; codecs=\"avc1.64001f\"".to_string(),
+            quality_label: "720p".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: 1_500_000,
+            has_audio: false,
+            codec: "vp09.00.31.08".to_string(),
+            is_hdr: false,
+        };
+        let astream = AudioStream {
+            itag: 140,
+            url: "https://example.test/audio.mp4".to_string(),
+            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+            bitrate: 128_000,
+            codec: "mp4a.40.2".to_string(),
+            language: Some("ru".to_string()),
+            is_default: true,
+        };
+
+        let shared = Arc::new(SharedState::new((0, 0, 1920, 1080)));
+        run_mp4_loop(&http, None, None, "com.rusttube.app", &vstream, Some(&astream), &shared, "TestUA");
+
+        assert_eq!(*v_log.lock().unwrap(), vec![0, 1, 2, 3], "video segments must be fetched strictly once in order 0,1,2,3");
+        assert_eq!(*a_log.lock().unwrap(), vec![0, 1, 2, 3], "audio segments must be fetched strictly once in order 0,1,2,3");
+        assert_eq!(spurious_cancels.load(Ordering::Relaxed), 0, "no spurious SeekCancelToken aborts allowed during sequential playback");
+        assert_eq!(shared.get_state(), PlaybackState::Ended);
+        assert!(shared.last_error.lock().unwrap().is_none());
     }
 }

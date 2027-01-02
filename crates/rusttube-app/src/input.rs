@@ -1487,6 +1487,17 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                         let pos_secs = app.player.position_secs();
                         app.active_panel = PlayerPanel::Chapters;
                         app.panel_idx = info.chapters.iter().rposition(|c| pos_secs >= c.start_secs).unwrap_or(0);
+                        for (i, ch) in info.chapters.iter().enumerate() {
+                            if let Some(ref url) = ch.thumbnail_url {
+                                app.thumb_loader.enqueue_image_url(
+                                    format!("ch:{}:{}", app.active_video_id, i),
+                                    url.clone(),
+                                    160,
+                                    90,
+                                    &mut app.queued_thumbs,
+                                );
+                            }
+                        }
                         return true;
                     }
                 }
@@ -1500,6 +1511,14 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                 if has_related {
                     app.show_up_next = true;
                     app.up_next_idx = 0;
+                    if let Some(ref info) = app.active_watch {
+                        if !info.related_videos.is_empty() {
+                            app.thumb_loader.enqueue_video_items(&info.related_videos, &mut app.queued_thumbs);
+                        }
+                    }
+                    if !app.watch_queue.is_empty() {
+                        app.thumb_loader.enqueue_video_items(&app.watch_queue, &mut app.queued_thumbs);
+                    }
                     return true;
                 }
             }

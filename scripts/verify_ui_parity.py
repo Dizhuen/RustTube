@@ -42,18 +42,18 @@ check("Account Picker focused purple avatar", acc_purple > 20000, f"purple_px={a
 guest_pill = count_color(im, (820, 855, 1100, 915), (0x22, 0x26, 0x2E), tol=15)
 check("Account Picker guest pill button", guest_pill > 8000, f"pill_px={guest_pill}")
 
-# 3. Home collapsed screen parity (1:1 official YouTube TV Cobalt 432x243 grid, no top SearchBar)
+# 3. Home collapsed screen parity (1:1 official YouTube TV Cobalt 544x306 3-per-row grid, no top SearchBar)
 im = Image.open(os.path.join(DIR, "02_home.png"))
 bg_px = im.getpixel((1900, 1060))[:3]
 check("Home #0F0F0F canvas", bg_px == (0x0F, 0x0F, 0x0F), f"rgb={bg_px}")
 top_red = count_color(im, (1680, 40, 1760, 96), (255, 0, 0), tol=25)
 check("Home top-right YouTube SVG badge", top_red > 500, f"red_px={top_red}")
-focus_white = count_color(im, (115, 160, 570, 430), (255, 255, 255), tol=15)
-check("Home focused card 432x243 white ring", focus_white > 3500, f"white_px={focus_white}")
+focus_white = count_color(im, (115, 152, 680, 476), (255, 255, 255), tol=15)
+check("Home focused card 544x306 white ring", focus_white > 4500, f"white_px={focus_white}")
 chips_white = count_color(im, (120, 32, 420, 92), (241, 241, 241), tol=15)
 check("Home top category chips bar (no Search pill)", chips_white > 2000, f"chips_px={chips_white}")
-shelf2_text = count_color(im, (120, 560, 1850, 860), (241, 241, 241), tol=30)
-check("Home second shelf visible (408px Cobalt pitch)", shelf2_text > 3000, f"shelf2_px={shelf2_text}")
+shelf2_text = count_color(im, (120, 610, 1850, 1040), (241, 241, 241), tol=30)
+check("Home second shelf visible (500px Cobalt pitch)", shelf2_text > 3000, f"shelf2_px={shelf2_text}")
 sidebar_icons = count_color(im, (20, 120, 76, 660), (180, 180, 180), tol=90)
 check("Home left collapsed sidebar SVG icons", sidebar_icons > 900, f"icon_px={sidebar_icons}")
 

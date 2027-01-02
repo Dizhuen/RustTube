@@ -924,21 +924,27 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
             filter_hidden_items(&app.store, &mut details.related);
             apply_progress_to_items(&app.store, &mut details.related);
             if !details.related.is_empty() {
-                app.thumb_loader.enqueue_video_items(&details.related, &mut app.queued_thumbs);
+                // Defer decoding 20+ Up Next thumbnails until the Up Next drawer is opened so
+                // 2-core ARMv7 CPU/GPU is not saturated 1-2s into video playback startup.
+                if app.show_up_next {
+                    app.thumb_loader.enqueue_video_items(&details.related, &mut app.queued_thumbs);
+                }
                 if app.watch_queue.is_empty() {
                     app.watch_queue = details.related.clone();
                     app.watch_queue_idx = 0;
                 }
             }
-            for (i, ch) in details.chapters.iter().enumerate() {
-                if let Some(ref url) = ch.thumbnail_url {
-                    app.thumb_loader.enqueue_image_url(
-                        format!("ch:{}:{}", vid, i),
-                        url.clone(),
-                        160,
-                        90,
-                        &mut app.queued_thumbs,
-                    );
+            if app.active_panel == PlayerPanel::Chapters {
+                for (i, ch) in details.chapters.iter().enumerate() {
+                    if let Some(ref url) = ch.thumbnail_url {
+                        app.thumb_loader.enqueue_image_url(
+                            format!("ch:{}:{}", vid, i),
+                            url.clone(),
+                            160,
+                            90,
+                            &mut app.queued_thumbs,
+                        );
+                    }
                 }
             }
             if let Some(ref ctok) = details.comments_token {

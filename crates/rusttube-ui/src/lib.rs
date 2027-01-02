@@ -273,10 +273,25 @@ pub mod theme {
     pub const RAIL_COLLAPSED_W: f32 = 108.0;
     pub const RAIL_EXPANDED_W: f32 = 368.0;
     pub const CONTENT_LEFT: f32 = 124.0;
-    pub const CARD_W: f32 = 432.0;
-    pub const CARD_H: f32 = 243.0;
-    pub const CARD_GAP: f32 = 28.0;
-    pub const SHELF_STEP_Y: f32 = 408.0;
+    pub const CARD_W: f32 = 544.0;
+    pub const CARD_H: f32 = 306.0;
+    pub const CARD_GAP: f32 = 32.0;
+    pub const SHELF_STEP_Y: f32 = 500.0;
+}
+
+/// Safely joins optional view count and publish date with a single `" • "` separator,
+/// stripping empty or separator-only segments so `"• •"`, `"••"`, or trailing `"•"` never appear.
+pub fn format_video_stats(views: Option<&str>, published: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in [views, published].into_iter().flatten() {
+        for piece in raw.split(['•', '·', '∙']) {
+            let clean = piece.trim();
+            if !clean.is_empty() && parts.last().map(|p| p.as_str()) != Some(clean) {
+                parts.push(clean.to_string());
+            }
+        }
+    }
+    parts.join(" • ")
 }
 
 pub mod navigation {
@@ -1746,15 +1761,15 @@ pub mod screens {
                 // Dark YouTube TV skeleton cards while real feed loads
                 dl.text(left, shelf_base_y, 26.0, TEXT_SECONDARY, true, "Загрузка ленты YouTube...");
                 for row in 0..2 {
-                    let sy = shelf_base_y + 42.0 + (row as f32) * SHELF_STEP_Y;
+                    let sy = shelf_base_y + 44.0 + (row as f32) * SHELF_STEP_Y;
                     if sy > LOGICAL_HEIGHT { break; }
                     for col in 0..4 {
                         let x = left + (col as f32) * (CARD_W + CARD_GAP);
                         if x > LOGICAL_WIDTH { break; }
-                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 14.0, [0x1C, 0x1E, 0x24, 0xFF], None);
-                        dl.circle(x + 18.0, sy + CARD_H + 32.0, 18.0, [0x20, 0x22, 0x28, 0xFF]);
-                        dl.rounded_rect(x + 48.0, sy + CARD_H + 16.0, 320.0, 18.0, 6.0, [0x20, 0x22, 0x28, 0xFF], None);
-                        dl.rounded_rect(x + 48.0, sy + CARD_H + 44.0, 200.0, 14.0, 6.0, [0x1A, 0x1C, 0x22, 0xFF], None);
+                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 16.0, [0x1C, 0x1E, 0x24, 0xFF], None);
+                        dl.circle(x + 20.0, sy + CARD_H + 36.0, 20.0, [0x20, 0x22, 0x28, 0xFF]);
+                        dl.rounded_rect(x + 54.0, sy + CARD_H + 18.0, 410.0, 20.0, 6.0, [0x20, 0x22, 0x28, 0xFF], None);
+                        dl.rounded_rect(x + 54.0, sy + CARD_H + 48.0, 250.0, 16.0, 6.0, [0x1A, 0x1C, 0x22, 0xFF], None);
                     }
                 }
             }
@@ -1766,14 +1781,14 @@ pub mod screens {
             let focus_pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
             let sy = shelf_base_y + ((vis_idx as f32) - anim_y_frac) * SHELF_STEP_Y;
             if sy > LOGICAL_HEIGHT { break; }
-            dl.text(left, sy, 30.0, TEXT_PRIMARY, true, &shelf.title);
+            dl.text(left, sy, 32.0, TEXT_PRIMARY, true, &shelf.title);
             let scroll_c = nav.shelf_scroll_x(si);
-            for (vis_c, (ci, item)) in shelf.items.iter().enumerate().skip(scroll_c).take(5).enumerate() {
+            for (vis_c, (ci, item)) in shelf.items.iter().enumerate().skip(scroll_c).take(4).enumerate() {
                 let anim_x_frac = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) { extra.anim.map(|a| a.card_scroll_x - (nav.card_scroll_x as f32)).unwrap_or(0.0) } else { 0.0 };
                 let card_x = left + ((vis_c as f32) - anim_x_frac) * (CARD_W + CARD_GAP);
                 if card_x > LOGICAL_WIDTH { break; }
                 let focused = matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, card: fc } if fs == si && fc == ci);
-                draw_video_card(dl, item, card_x, sy + 42.0, CARD_W, CARD_H, focused, if focused { focus_pop } else { 0.0 }, s.badge_live, s.badge_mix);
+                draw_video_card(dl, item, card_x, sy + 44.0, CARD_W, CARD_H, focused, if focused { focus_pop } else { 0.0 }, s.badge_live, s.badge_mix);
             }
         }
 
@@ -1849,44 +1864,39 @@ pub mod screens {
             dl.rounded_rect(rx, ry, rw, rh, 16.0, [0, 0, 0, 0], Some((4.5, FOCUS_RING)));
         }
 
-        // 1:1 Official YouTube TV metadata: circular channel avatar (r=18px, 36x36) + 2-line 24px bold title
-        let meta_y = y + h + 14.0;
-        let av_r = 18.0_f32;
+        // 1:1 Official YouTube TV metadata: circular channel avatar (r=20px, 40x40) + 2-line 26px bold title
+        let meta_y = y + h + 16.0;
+        let av_r = 20.0_f32;
         let av_cx = x + av_r;
         let av_cy = meta_y + av_r + 2.0;
         let av_seed = item.channel_name.bytes().fold(1usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
         dl.circle(av_cx, av_cy, av_r, account_avatar_color(av_seed, &item.channel_name));
         let av_init = item.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
-        let av_iw = measure_text(&av_init, 17.0, true);
-        dl.text(av_cx - av_iw * 0.5, av_cy - 9.0, 17.0, TEXT_PRIMARY, true, av_init);
+        let av_iw = measure_text(&av_init, 19.0, true);
+        dl.text(av_cx - av_iw * 0.5, av_cy - 10.0, 19.0, TEXT_PRIMARY, true, av_init);
         if item.channel_avatar_url.is_some() {
             if let Some(ref cid) = item.channel_id {
                 dl.image(format!("av:{}", cid), x, meta_y + 2.0, av_r * 2.0, av_r * 2.0, av_r);
             }
         }
 
-        let text_x = x + av_r * 2.0 + 12.0;
-        let text_w = (w - (av_r * 2.0 + 16.0)).max(80.0);
-        let (line1, line2) = wrap_two_lines(&item.title, 24.0, true, text_w);
-        dl.text_clipped(text_x, meta_y, 24.0, TEXT_PRIMARY, true, line1, text_w);
+        let text_x = x + av_r * 2.0 + 14.0;
+        let text_w = (w - (av_r * 2.0 + 18.0)).max(80.0);
+        let (line1, line2) = wrap_two_lines(&item.title, 26.0, true, text_w);
+        dl.text_clipped(text_x, meta_y, 26.0, TEXT_PRIMARY, true, line1, text_w);
         let sub_y = if !line2.is_empty() {
-            dl.text_clipped(text_x, meta_y + 29.0, 24.0, TEXT_PRIMARY, true, line2, text_w);
-            meta_y + 62.0
+            dl.text_clipped(text_x, meta_y + 32.0, 26.0, TEXT_PRIMARY, true, line2, text_w);
+            meta_y + 68.0
         } else {
-            meta_y + 34.0
+            meta_y + 36.0
         };
 
         if !item.channel_name.is_empty() {
-            dl.text_clipped(text_x, sub_y, 19.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
+            dl.text_clipped(text_x, sub_y, 20.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
         }
-        let mut stats = String::new();
-        if let Some(ref v) = item.views_text { stats.push_str(v); }
-        if let Some(ref p) = item.published_text {
-            if !stats.is_empty() { stats.push_str(" • "); }
-            stats.push_str(p);
-        }
+        let stats = crate::format_video_stats(item.views_text.as_deref(), item.published_text.as_deref());
         if !stats.is_empty() {
-            dl.text_clipped(text_x, sub_y + 24.0, 18.0, TEXT_MUTED, false, stats, text_w);
+            dl.text_clipped(text_x, sub_y + 26.0, 19.0, TEXT_MUTED, false, stats, text_w);
         }
     }
 
@@ -3032,10 +3042,16 @@ mod p2_ui_tests {
 
     #[test]
     fn test_cobalt_home_grid_fits_two_full_shelves_and_avatars() {
-        assert_eq!(theme::CARD_W, 432.0);
-        assert_eq!(theme::CARD_H, 243.0);
-        assert_eq!(theme::CARD_GAP, 28.0);
-        assert_eq!(theme::SHELF_STEP_Y, 408.0);
+        assert_eq!(theme::CARD_W, 544.0);
+        assert_eq!(theme::CARD_H, 306.0);
+        assert_eq!(theme::CARD_GAP, 32.0);
+        assert_eq!(theme::SHELF_STEP_Y, 500.0);
+        // 3 full large cards fit on 1920x1080 without overflowing right edge
+        let right_edge_3rd = theme::CONTENT_LEFT + 3.0 * theme::CARD_W + 2.0 * theme::CARD_GAP;
+        assert!(right_edge_3rd <= theme::LOGICAL_WIDTH, "3rd card right edge {} exceeds 1920", right_edge_3rd);
+        // 2nd shelf header & thumbnail start cleanly inside 1080p viewport
+        let shelf2_bottom = 116.0 + theme::SHELF_STEP_Y + 44.0 + theme::CARD_H;
+        assert!(shelf2_bottom <= theme::LOGICAL_HEIGHT);
 
         let mut dl = DrawList::default();
         let nav = NavigationState::default();
@@ -3125,5 +3141,16 @@ mod p2_ui_tests {
                 lbl
             );
         }
+    }
+
+    #[test]
+    fn test_format_video_stats_never_emits_double_or_trailing_bullets() {
+        assert_eq!(format_video_stats(Some("120 тыс. просмотров"), Some("2 дня назад")), "120 тыс. просмотров • 2 дня назад");
+        assert_eq!(format_video_stats(Some("120 тыс. просмотров"), None), "120 тыс. просмотров");
+        assert_eq!(format_video_stats(Some("120 тыс. просмотров"), Some("")), "120 тыс. просмотров");
+        assert_eq!(format_video_stats(Some("120 тыс. просмотров"), Some(" • ")), "120 тыс. просмотров");
+        assert_eq!(format_video_stats(Some("120 тыс. просмотров • "), Some("• 2 дня назад")), "120 тыс. просмотров • 2 дня назад");
+        assert_eq!(format_video_stats(Some("  •  "), Some("   ")), "");
+        assert_eq!(format_video_stats(None, Some("3 часа назад")), "3 часа назад");
     }
 }
