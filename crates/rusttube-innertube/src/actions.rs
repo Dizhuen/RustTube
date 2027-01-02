@@ -1014,11 +1014,13 @@ impl InnerTubeClient {
 
         // Always use ClientProfile::Web for channel header, banner, real tabs, and tab content.
         // Fall back to TvHtml5 only if Web fails or returns an empty placeholder page.
+        let mut from_authed_tv = false;
         let mut page = match self.post("browse", ClientProfile::Web, fields.clone()) {
             Ok(web_root) => {
                 let web_page = parse_channel_page(&web_root, channel_id, clean_params);
                 if web_page.shelves.is_empty() && web_page.title == channel_id {
                     if let Ok(tv_root) = self.post("browse", ClientProfile::TvHtml5, fields) {
+                        from_authed_tv = self.is_signed_in();
                         parse_channel_page(&tv_root, channel_id, clean_params)
                     } else {
                         web_page
@@ -1029,19 +1031,25 @@ impl InnerTubeClient {
             }
             Err(_) => {
                 let tv_root = self.post("browse", ClientProfile::TvHtml5, fields)?;
+                from_authed_tv = self.is_signed_in();
                 parse_channel_page(&tv_root, channel_id, clean_params)
             }
         };
 
+        // Unauthenticated Web responses never confirm subscription status (supports_auth() == false).
+        if !from_authed_tv {
+            page.is_subscribed = None;
+        }
+
         // On initial channel open while signed in, resolve real subscription status via authenticated TvHtml5.
-        if self.is_signed_in() && clean_params.is_none() {
+        if self.is_signed_in() && clean_params.is_none() && !from_authed_tv {
             if let Ok(tv_root) = self.post(
                 "browse",
                 ClientProfile::TvHtml5,
                 vec![("browseId", JsonValue::String(channel_id.into()))],
             ) {
                 if let Some(sub) = find_is_subscribed(&tv_root, 0) {
-                    page.is_subscribed = sub;
+                    page.is_subscribed = Some(sub);
                 }
             }
         }
@@ -1152,12 +1160,12 @@ impl InnerTubeClient {
     }
 
     /// Background account sync: fetches subscribed channels (`FEchannels` / `FEsubscriptions`)
-    /// and Watch Later video IDs (`VLWL`) via authenticated `TVHTML5`.
-    pub fn sync_account_state(&self) -> (HashMap<String, String>, HashSet<String>) {
+    /// and full Watch Later `VideoItem`s (`VLWL`) via authenticated `TVHTML5`.
+    pub fn sync_account_state(&self) -> (HashMap<String, String>, Vec<VideoItem>) {
         let mut subs = HashMap::new();
-        let mut wl_ids = HashSet::new();
+        let mut wl_items = Vec::new();
         if !self.is_signed_in() {
-            return (subs, wl_ids);
+            return (subs, wl_items);
         }
         for bid in ["FEchannels", "FEsubscriptions"] {
             if let Ok(root) = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(bid.into()))]) {
@@ -1172,13 +1180,14 @@ impl InnerTubeClient {
         if let Ok(root) = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String("VLWL".into()))]) {
             let mut items = Vec::new();
             collect_videos(&root, &mut items);
+            let mut seen = HashSet::new();
             for it in items {
-                if it.video_id.len() == 11 {
-                    wl_ids.insert(it.video_id);
+                if it.video_id.len() == 11 && seen.insert(it.video_id.clone()) {
+                    wl_items.push(it);
                 }
             }
         }
-        (subs, wl_ids)
+        (subs, wl_items)
     }
 
     pub fn browse_channel_continuation(&self, token: &str) -> Result<(Vec<VideoItem>, Option<String>)> {

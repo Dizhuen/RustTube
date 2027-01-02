@@ -412,7 +412,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         description: "Популярная астрономия и астрофизика понятным языком — разборы телескопа Джеймс Уэбб и новых открытий.".into(),
         avatar_url: None,
         banner_url: None,
-        is_subscribed: false,
+        is_subscribed: Some(false),
         shelves: ch_shelves,
         tabs: vec![
             ("Главная".into(), "home".into()),
@@ -512,7 +512,50 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     build_frame(&mut dl, &nav_subs, cfg, &feed, "", None, &extra);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("13_subscriptions.png")).unwrap();
 
-    println!("Rendered 14 verification screens to {}", out_dir.display());
+    // 14. Shorts 5-column 9:16 browse grid screen
+    let shorts_grid_items: Vec<VideoItem> = (1..=10)
+        .map(|i| VideoItem {
+            video_id: format!("short_g_{:03}", i),
+            title: format!("Космический факт #{} за 30 секунд #shorts", i),
+            channel_name: "Космос Просто".into(),
+            channel_id: Some("UC_cosmos_prosto".into()),
+            channel_avatar_url: None,
+            thumbnail_url: String::new(),
+            duration_text: Some("SHORTS".into()),
+            duration_secs: Some(45),
+            views_text: Some(format!("{} тыс. просмотров", 120 + i * 35)),
+            published_text: Some("1 день назад".into()),
+            is_live: false,
+            is_short: true,
+            is_mix: false,
+            playlist_id: None,
+            watched_progress: 0.0,
+            badges: vec![],
+            feedback_token: None,
+        })
+        .collect();
+    let shorts_grid_feed = FeedPage {
+        chips: Vec::new(),
+        shelves: vec![Shelf {
+            id: "shorts_feed".into(),
+            title: "Shorts".into(),
+            subtitle: None,
+            items: shorts_grid_items,
+            continuation_token: None,
+        }],
+        subscribed_channels: Vec::new(),
+        continuation_token: None,
+    };
+    let nav_shorts_grid = NavigationState {
+        active_section: NavSection::Shorts,
+        screen: ActiveScreen::Browse(NavSection::Shorts),
+        focus: FocusZone::ShelfCard { shelf: 0, card: 0 },
+        ..NavigationState::default()
+    };
+    build_frame(&mut dl, &nav_shorts_grid, cfg, &shorts_grid_feed, "", None, &extra);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("14_shorts_grid.png")).unwrap();
+
+    println!("Rendered 15 verification screens to {}", out_dir.display());
 }
 
 pub(crate) fn run_self_test(cfg: &AppConfig) {

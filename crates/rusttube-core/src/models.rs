@@ -73,7 +73,7 @@ pub struct ChannelPage {
     pub description: String,
     pub avatar_url: Option<String>,
     pub banner_url: Option<String>,
-    pub is_subscribed: bool,
+    pub is_subscribed: Option<bool>,
     pub shelves: Vec<Shelf>,
     pub tabs: Vec<(String, String)>, // (tab_title, browse_params)
     pub is_grid: bool,

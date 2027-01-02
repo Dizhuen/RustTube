@@ -1131,6 +1131,21 @@ impl SeekCancelToken {
     }
 }
 
+/// Rotates and cancels any in-flight segment request BEFORE publishing the new
+/// seek generation and target segment index so the worker never binds the old
+/// (about-to-be-cancelled) token to the newly requested target segment.
+fn schedule_segment_seek(
+    cancel: &SeekCancelToken,
+    seek_gen: &AtomicU64,
+    seek_idx: &AtomicI64,
+    new_gen: u64,
+    target_idx: usize,
+) {
+    cancel.cancel_and_rotate();
+    seek_gen.store(new_gen, Ordering::Release);
+    seek_idx.store(target_idx as i64, Ordering::Release);
+}
+
 fn apply_stream_headers(req: HttpRequest, ua: &str) -> HttpRequest {
     let req = req.with_header("User-Agent", ua).with_header("Accept", "*/*");
     if ua.starts_with("com.google.ios.") || ua.starts_with("com.google.android.") {
@@ -1390,7 +1405,6 @@ fn run_mp4_loop(
                     continue;
                 }
                 let seg = &segs_v[idx];
-                idx += 1;
                 let req_cancel = cancel_v.current();
                 let dl_start = Instant::now();
                 match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v, &req_cancel) {
@@ -1398,6 +1412,7 @@ fn run_mp4_loop(
                         if req_cancel.load(Ordering::Acquire) || sidx_v.load(Ordering::Acquire) >= 0 {
                             continue;
                         }
+                        idx += 1;
                         let ms = dl_start.elapsed().as_millis().max(1) as u64;
                         let kbps = ((seg_bytes.len() as u64) * 8 / ms).min(u32::MAX as u64) as u32;
                         stop_v.last_kbps.store(kbps, Ordering::Relaxed);
@@ -1423,7 +1438,6 @@ fn run_mp4_loop(
                             forbidden_retries += 1;
                             if forbidden_retries <= 1 {
                                 sleep_interruptible(&stop_v.stop_flag, 250);
-                                idx = idx.saturating_sub(1);
                                 continue;
                             }
                             stop_v.set_error(format!("HTTP {}: срок действия видеопотока истёк", code));
@@ -1450,7 +1464,6 @@ fn run_mp4_loop(
                             _ => 2500,
                         };
                         sleep_interruptible(&stop_v.stop_flag, backoff_ms);
-                        idx = idx.saturating_sub(1);
                     }
                 }
             }
@@ -1540,13 +1553,13 @@ fn run_mp4_loop(
                         continue;
                     }
                     let seg = &segs_a[idx];
-                    idx += 1;
                     let req_cancel = cancel_a.current();
                     match fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a, &req_cancel) {
                         Ok(seg_bytes) => {
                             if req_cancel.load(Ordering::Acquire) || sidx_a.load(Ordering::Acquire) >= 0 {
                                 continue;
                             }
+                            idx += 1;
                             consecutive_errs = 0;
                             forbidden_retries = 0;
                             let samples = parse_fragment(&seg_bytes, &track_a);
@@ -1569,7 +1582,6 @@ fn run_mp4_loop(
                                 forbidden_retries += 1;
                                 if forbidden_retries <= 1 {
                                     sleep_interruptible(&stop_a.stop_flag, 250);
-                                    idx = idx.saturating_sub(1);
                                     continue;
                                 }
                                 stop_a.set_error(format!("HTTP {}: срок действия аудиопотока истёк", code));
@@ -1589,7 +1601,6 @@ fn run_mp4_loop(
                                 _ => 2500,
                             };
                             sleep_interruptible(&stop_a.stop_flag, backoff_ms);
-                            idx = idx.saturating_sub(1);
                         }
                     }
                 }
@@ -1656,9 +1667,7 @@ fn run_mp4_loop(
                 cur_seek_gen += 1;
                 if !audio_only && v_init.is_fragmented {
                     let idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
-                    v_seek_gen.store(cur_seek_gen, Ordering::Release);
-                    v_seek_idx.store(idx as i64, Ordering::Release);
-                    v_seek_cancel.cancel_and_rotate();
+                    schedule_segment_seek(&v_seek_cancel, &v_seek_gen, &v_seek_idx, cur_seek_gen, idx);
                     if let Some(ref rx) = v_rx {
                         while rx.try_recv().is_ok() {}
                     }
@@ -1676,9 +1685,7 @@ fn run_mp4_loop(
                 if let Some(ref ai) = a_init_opt {
                     if ai.is_fragmented {
                         let idx = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
-                        a_seek_gen.store(cur_seek_gen, Ordering::Release);
-                        a_seek_idx.store(idx as i64, Ordering::Release);
-                        a_seek_cancel.cancel_and_rotate();
+                        schedule_segment_seek(&a_seek_cancel, &a_seek_gen, &a_seek_idx, cur_seek_gen, idx);
                         if let Some(ref rx) = a_rx {
                             while rx.try_recv().is_ok() {}
                         }
@@ -2922,5 +2929,30 @@ mod p1b_starfish_tests {
 
         tok.cancel_all();
         assert!(second.load(Ordering::Acquire), "cancel_all must abort current token");
+    }
+
+    #[test]
+    fn test_schedule_segment_seek_rotates_before_store_without_skipping_target() {
+        let cancel = SeekCancelToken::new();
+        let seek_gen = AtomicU64::new(0);
+        let seek_idx = AtomicI64::new(-1);
+
+        let inflight_token = cancel.current();
+        assert!(!inflight_token.load(Ordering::Acquire));
+
+        schedule_segment_seek(&cancel, &seek_gen, &seek_idx, 1, 7);
+
+        // Previous in-flight request is cancelled, while the worker picking up
+        // the newly published seek_idx immediately observes a fresh uncancelled token.
+        assert!(inflight_token.load(Ordering::Acquire));
+        let req_idx = seek_idx.swap(-1, Ordering::AcqRel);
+        assert_eq!(req_idx, 7);
+        let cur_gen = seek_gen.load(Ordering::Acquire);
+        assert_eq!(cur_gen, 1);
+        let new_req_cancel = cancel.current();
+        assert!(
+            !new_req_cancel.load(Ordering::Acquire),
+            "target segment 7 must receive an uncancelled token"
+        );
     }
 }

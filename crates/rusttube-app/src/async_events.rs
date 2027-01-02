@@ -439,18 +439,12 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                     if let Some(ref av) = ch.avatar_url {
                         app.thumb_loader.enqueue_image_url(format!("av:{}", ch.channel_id), av.clone(), 160, 160, &mut app.queued_thumbs);
                     }
-                    if ch.is_subscribed {
-                        if !app.store.is_subscribed(&ch.channel_id) {
-                            app.store.subscribed_channels.insert(ch.channel_id.clone(), ch.title.clone());
-                            app.store.save();
-                        }
-                    } else if app.store.auth_tokens.is_some() {
-                        // Server explicitly confirmed not subscribed on signed-in account: sync removal.
-                        if app.store.subscribed_channels.remove(&ch.channel_id).is_some() {
-                            app.store.save();
-                        }
-                    } else if app.store.is_subscribed(&ch.channel_id) {
-                        ch.is_subscribed = true;
+                    if reconcile_channel_subscription(
+                        &mut app.store,
+                        app.active_channel.as_ref(),
+                        &mut ch,
+                    ) {
+                        app.store.save();
                     }
                     for sh in &mut ch.shelves {
                         filter_hidden_items(&app.store, &mut sh.items);
@@ -1050,43 +1044,14 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                 });
             }
         }
-        AsyncMsg::AccountSynced(subs, wl_ids) => {
+        AsyncMsg::AccountSynced(subs, wl_items) => {
             let mut changed = false;
             if !subs.is_empty() {
                 app.store.subscribed_channels = subs;
                 changed = true;
             }
-            if !wl_ids.is_empty() {
-                let existing: HashSet<String> = app
-                    .store
-                    .watch_later
-                    .iter()
-                    .map(|v| v.video_id.clone())
-                    .collect();
-                for vid in wl_ids {
-                    if !existing.contains(&vid) {
-                        app.store.watch_later.push(VideoItem {
-                            video_id: vid.clone(),
-                            title: vid.clone(),
-                            channel_name: String::new(),
-                            channel_id: None,
-                            channel_avatar_url: None,
-                            thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
-                            duration_text: None,
-                            duration_secs: None,
-                            views_text: None,
-                            published_text: None,
-                            is_live: false,
-                            is_short: false,
-                            is_mix: false,
-                            playlist_id: None,
-                            watched_progress: 0.0,
-                            badges: Vec::new(),
-                            feedback_token: None,
-                        });
-                        changed = true;
-                    }
-                }
+            if !wl_items.is_empty() && merge_watch_later_items(&mut app.store, wl_items) {
+                changed = true;
             }
             if changed {
                 app.store.save();
@@ -1104,24 +1069,14 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                 filter_hidden_items(&app.store, &mut more);
                 apply_progress_to_items(&app.store, &mut more);
                 app.thumb_loader.enqueue_video_items(&more, &mut app.queued_thumbs);
-                app.shorts_continuation = next_tok;
-                let mut existing: HashSet<String> = app
-                    .shorts_items
-                    .iter()
-                    .map(|v| v.video_id.clone())
-                    .collect();
-                for it in more {
-                    if existing.insert(it.video_id.clone()) {
-                        if app.nav.active_section == NavSection::Shorts {
-                            if let Some(sh) = app.feed.shelves.first_mut() {
-                                if !sh.items.iter().any(|x| x.video_id == it.video_id) {
-                                    sh.items.push(it.clone());
-                                }
-                            }
-                        }
-                        app.shorts_items.push(it);
-                    }
-                }
+                apply_shorts_continuation_items(
+                    &mut app.shorts_items,
+                    &mut app.shorts_continuation,
+                    &mut app.feed,
+                    app.nav.active_section,
+                    more,
+                    next_tok,
+                );
             }
         }
     }

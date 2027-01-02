@@ -31,7 +31,7 @@ pub(crate) enum AsyncMsg {
     RydLoaded(String, String),
     DeArrowLoaded(String, String),
     WatchDetailsReady(String, rusttube_innertube::NextDetails, Option<String>, Option<String>),
-    AccountSynced(HashMap<String, String>, HashSet<String>),
+    AccountSynced(HashMap<String, String>, Vec<VideoItem>),
     ShortsContinuationLoaded(Result<(Vec<VideoItem>, Option<String>), String>),
 }
 
@@ -203,6 +203,207 @@ pub(crate) fn focused_video_card(
             .or_else(|| watch_queue.get(up_next_idx).cloned()),
         _ => None,
     }
+}
+
+/// Reconciles `ChannelPage::is_subscribed` against `UserStore` and any previously loaded channel.
+/// Returns `true` if `store.subscribed_channels` was modified and should be saved.
+pub(crate) fn reconcile_channel_subscription(
+    store: &mut UserStore,
+    prev_channel: Option<&ChannelPage>,
+    ch: &mut ChannelPage,
+) -> bool {
+    match ch.is_subscribed {
+        Some(true) => {
+            if !store.is_subscribed(&ch.channel_id) {
+                store.subscribed_channels.insert(ch.channel_id.clone(), ch.title.clone());
+                return true;
+            }
+            false
+        }
+        Some(false) => {
+            if store.auth_tokens.is_some() {
+                return store.subscribed_channels.remove(&ch.channel_id).is_some();
+            }
+            if store.is_subscribed(&ch.channel_id) {
+                ch.is_subscribed = Some(true);
+            }
+            false
+        }
+        None => {
+            let prev_sub = prev_channel
+                .filter(|p| p.channel_id == ch.channel_id)
+                .and_then(|p| p.is_subscribed);
+            let local_sub = store.is_subscribed(&ch.channel_id);
+            ch.is_subscribed = Some(prev_sub.unwrap_or(local_sub));
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShortsGridPagination {
+    FetchSequence(String),
+    None,
+}
+
+/// Decides whether scrolling in `Browse(NavSection::Shorts)` should trigger
+/// `/youtubei/v1/reel/reel_watch_sequence` continuation.
+pub(crate) fn select_shorts_grid_pagination(
+    screen: ActiveScreen,
+    shelf: usize,
+    card: usize,
+    shorts_cont_inflight: bool,
+    shorts_continuation: Option<&str>,
+    feed: &FeedPage,
+) -> ShortsGridPagination {
+    if screen != ActiveScreen::Browse(NavSection::Shorts) || shorts_cont_inflight {
+        return ShortsGridPagination::None;
+    }
+    let total = feed.shelves.get(shelf).map(|s| s.items.len()).unwrap_or(0);
+    if total == 0 || card + 5 < total {
+        return ShortsGridPagination::None;
+    }
+    let tok = shorts_continuation
+        .map(str::to_string)
+        .or_else(|| feed.shelves.get(shelf).and_then(|s| s.continuation_token.clone()))
+        .or_else(|| feed.continuation_token.clone());
+    match tok {
+        Some(t) if !t.is_empty() => ShortsGridPagination::FetchSequence(t),
+        _ => ShortsGridPagination::None,
+    }
+}
+
+/// Appends newly fetched Shorts continuation items to both `shorts_items` and
+/// the active `NavSection::Shorts` grid shelf without `video_id` duplicates.
+pub(crate) fn apply_shorts_continuation_items(
+    shorts_items: &mut Vec<VideoItem>,
+    shorts_continuation: &mut Option<String>,
+    feed: &mut FeedPage,
+    active_section: NavSection,
+    more: Vec<VideoItem>,
+    next_tok: Option<String>,
+) {
+    *shorts_continuation = next_tok.clone();
+    if active_section == NavSection::Shorts {
+        feed.continuation_token = next_tok.clone();
+        if let Some(sh) = feed.shelves.first_mut() {
+            sh.continuation_token = next_tok;
+        }
+    }
+    let mut seen_shorts: HashSet<String> = shorts_items
+        .iter()
+        .map(|v| v.video_id.clone())
+        .collect();
+    let mut seen_grid: HashSet<String> = if active_section == NavSection::Shorts {
+        feed.shelves
+            .first()
+            .map(|sh| sh.items.iter().map(|v| v.video_id.clone()).collect())
+            .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
+    for it in more {
+        if active_section == NavSection::Shorts {
+            if let Some(sh) = feed.shelves.first_mut() {
+                if seen_grid.insert(it.video_id.clone()) {
+                    sh.items.push(it.clone());
+                }
+            }
+        }
+        if seen_shorts.insert(it.video_id.clone()) {
+            shorts_items.push(it);
+        }
+    }
+}
+
+/// Synchronizes `shorts_items`, `shorts_idx`, and `shorts_continuation` when opening a Short.
+/// If `item` is already in `shorts_items`, selects its index; otherwise rebuilds `shorts_items`
+/// from the local Shorts context so `shorts_items[shorts_idx]` always matches `item`.
+pub(crate) fn sync_shorts_context(
+    shorts_items: &mut Vec<VideoItem>,
+    shorts_idx: &mut usize,
+    shorts_continuation: &mut Option<String>,
+    item: &VideoItem,
+    shelf_items: Option<&[VideoItem]>,
+    preserve_continuation: bool,
+) {
+    if let Some(pos) = shorts_items.iter().position(|x| x.video_id == item.video_id) {
+        *shorts_idx = pos;
+        return;
+    }
+    let mut context: Vec<VideoItem> = shelf_items
+        .map(|items| {
+            let shorts_only: Vec<VideoItem> = items
+                .iter()
+                .filter(|v| v.is_short || v.video_id == item.video_id)
+                .cloned()
+                .collect();
+            if shorts_only.is_empty() {
+                vec![item.clone()]
+            } else {
+                shorts_only
+            }
+        })
+        .unwrap_or_else(|| vec![item.clone()]);
+    if !context.iter().any(|x| x.video_id == item.video_id) {
+        context.insert(0, item.clone());
+    }
+    *shorts_idx = context
+        .iter()
+        .position(|x| x.video_id == item.video_id)
+        .unwrap_or(0);
+    *shorts_items = context;
+    if !preserve_continuation {
+        *shorts_continuation = None;
+    }
+}
+
+/// Merges full `VideoItem`s from `VLWL` into `store.watch_later` without creating
+/// `title == video_id` stubs and preserving existing rich metadata.
+pub(crate) fn merge_watch_later_items(store: &mut UserStore, synced: Vec<VideoItem>) -> bool {
+    let mut changed = false;
+    for it in synced {
+        if it.video_id.len() != 11 {
+            continue;
+        }
+        if let Some(existing) = store
+            .watch_later
+            .iter_mut()
+            .find(|v| v.video_id == it.video_id)
+        {
+            let existing_is_stub = existing.title.is_empty() || existing.title == existing.video_id;
+            let synced_has_title = !it.title.is_empty() && it.title != it.video_id;
+            if existing_is_stub && synced_has_title {
+                let prev_progress = existing.watched_progress;
+                *existing = it;
+                if prev_progress > existing.watched_progress {
+                    existing.watched_progress = prev_progress;
+                }
+                changed = true;
+            } else {
+                if existing.channel_name.is_empty() && !it.channel_name.is_empty() {
+                    existing.channel_name = it.channel_name;
+                    changed = true;
+                }
+                if existing.thumbnail_url.is_empty() && !it.thumbnail_url.is_empty() {
+                    existing.thumbnail_url = it.thumbnail_url;
+                    changed = true;
+                }
+                if existing.duration_text.is_none() && it.duration_text.is_some() {
+                    existing.duration_text = it.duration_text;
+                    changed = true;
+                }
+                if existing.duration_secs.is_none() && it.duration_secs.is_some() {
+                    existing.duration_secs = it.duration_secs;
+                    changed = true;
+                }
+            }
+        } else {
+            store.watch_later.push(it);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub(crate) fn should_prepend_local_library(signed_in: bool, server_shelves_empty: bool) -> bool {
@@ -452,5 +653,201 @@ mod p2_app_tests {
             "expected local 0.90 to advance progress, got {}",
             items[0].watched_progress
         );
+    }
+
+    fn sample_video(id: &str, title: &str, is_short: bool) -> VideoItem {
+        VideoItem {
+            video_id: id.into(),
+            title: title.into(),
+            channel_name: "Test Channel".into(),
+            channel_id: Some("UCtest123".into()),
+            channel_avatar_url: None,
+            thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id),
+            duration_text: Some(if is_short { "SHORTS" } else { "10:00" }.into()),
+            duration_secs: Some(if is_short { 45 } else { 600 }),
+            views_text: None,
+            published_text: None,
+            is_live: false,
+            is_short,
+            is_mix: false,
+            playlist_id: None,
+            watched_progress: 0.0,
+            badges: Vec::new(),
+            feedback_token: None,
+        }
+    }
+
+    fn sample_channel_page(cid: &str, is_subscribed: Option<bool>) -> ChannelPage {
+        ChannelPage {
+            channel_id: cid.into(),
+            title: "Космос Просто".into(),
+            handle: Some("@cosmos".into()),
+            subscriber_count: None,
+            description: String::new(),
+            avatar_url: None,
+            banner_url: None,
+            is_subscribed,
+            shelves: Vec::new(),
+            tabs: Vec::new(),
+            is_grid: false,
+            continuation_token: None,
+        }
+    }
+
+    #[test]
+    fn test_reconcile_channel_subscription_preserves_on_tab_switch_and_tv_failure() {
+        let mut store = UserStore::default();
+        store.auth_tokens = Some(AuthTokens {
+            access_token: "tok".into(),
+            refresh_token: None,
+            expires_at_unix: 0,
+            account_name: Some("User".into()),
+            account_avatar_url: None,
+            account_handle: None,
+        });
+        store.subscribed_channels.insert("UC_cosmo".into(), "Космос Просто".into());
+
+        // (a) Tab switch returns is_subscribed = None: must preserve active channel + store.
+        let prev = sample_channel_page("UC_cosmo", Some(true));
+        let mut tab_page = sample_channel_page("UC_cosmo", None);
+        let changed = reconcile_channel_subscription(&mut store, Some(&prev), &mut tab_page);
+        assert!(!changed);
+        assert_eq!(tab_page.is_subscribed, Some(true));
+        assert!(store.is_subscribed("UC_cosmo"));
+
+        // (b) Initial open with TvHtml5 error (is_subscribed = None, prev = None): preserves local store.
+        let mut err_page = sample_channel_page("UC_cosmo", None);
+        let changed2 = reconcile_channel_subscription(&mut store, None, &mut err_page);
+        assert!(!changed2);
+        assert_eq!(err_page.is_subscribed, Some(true));
+        assert!(store.is_subscribed("UC_cosmo"));
+
+        // (c) Explicit authenticated TvHtml5 response Some(false): removes from store.
+        let mut unsub_page = sample_channel_page("UC_cosmo", Some(false));
+        let changed3 = reconcile_channel_subscription(&mut store, Some(&prev), &mut unsub_page);
+        assert!(changed3);
+        assert_eq!(unsub_page.is_subscribed, Some(false));
+        assert!(!store.is_subscribed("UC_cosmo"));
+    }
+
+    #[test]
+    fn test_shorts_grid_pagination_route_and_dedup() {
+        let mut feed = FeedPage {
+            chips: Vec::new(),
+            shelves: vec![Shelf {
+                id: "shorts_feed".into(),
+                title: "Shorts".into(),
+                subtitle: None,
+                items: vec![
+                    sample_video("sh000000001", "Short 1", true),
+                    sample_video("sh000000002", "Short 2", true),
+                    sample_video("sh000000003", "Short 3", true),
+                    sample_video("sh000000004", "Short 4", true),
+                    sample_video("sh000000005", "Short 5", true),
+                ],
+                continuation_token: Some("SEQ_TOK_1".into()),
+            }],
+            subscribed_channels: Vec::new(),
+            continuation_token: Some("SEQ_TOK_1".into()),
+        };
+
+        // Must route Browse(NavSection::Shorts) to FetchSequence, NOT Home.
+        assert_eq!(
+            select_shorts_grid_pagination(
+                ActiveScreen::Browse(NavSection::Shorts),
+                0,
+                3,
+                false,
+                Some("SEQ_TOK_1"),
+                &feed
+            ),
+            ShortsGridPagination::FetchSequence("SEQ_TOK_1".into())
+        );
+        assert_eq!(
+            select_shorts_grid_pagination(
+                ActiveScreen::Browse(NavSection::Home),
+                0,
+                3,
+                false,
+                Some("SEQ_TOK_1"),
+                &feed
+            ),
+            ShortsGridPagination::None
+        );
+
+        // Dedup on continuation apply.
+        let mut shorts_items = feed.shelves[0].items.clone();
+        let mut shorts_cont = Some("SEQ_TOK_1".into());
+        apply_shorts_continuation_items(
+            &mut shorts_items,
+            &mut shorts_cont,
+            &mut feed,
+            NavSection::Shorts,
+            vec![
+                sample_video("sh000000005", "Short 5 dup", true),
+                sample_video("sh000000006", "Short 6", true),
+            ],
+            Some("SEQ_TOK_2".into()),
+        );
+        assert_eq!(shorts_items.len(), 6);
+        assert_eq!(feed.shelves[0].items.len(), 6);
+        assert_eq!(shorts_items[5].video_id, "sh000000006");
+        assert_eq!(shorts_cont.as_deref(), Some("SEQ_TOK_2"));
+        assert_eq!(feed.continuation_token.as_deref(), Some("SEQ_TOK_2"));
+        assert_eq!(feed.shelves[0].continuation_token.as_deref(), Some("SEQ_TOK_2"));
+    }
+
+    #[test]
+    fn test_sync_shorts_context_when_opening_short_absent_from_existing_feed() {
+        let mut shorts_items = vec![
+            sample_video("oldShort001", "Old Short 1", true),
+            sample_video("oldShort002", "Old Short 2", true),
+        ];
+        let mut shorts_idx = 0usize;
+        let mut shorts_cont = Some("OLD_SEQ_TOK".into());
+
+        let home_shelf = vec![
+            sample_video("homeShrt001", "Home Short 1", true),
+            sample_video("homeShrt002", "Home Short 2", true),
+            sample_video("homeShrt003", "Home Short 3", true),
+        ];
+        let target = home_shelf[1].clone();
+
+        sync_shorts_context(
+            &mut shorts_items,
+            &mut shorts_idx,
+            &mut shorts_cont,
+            &target,
+            Some(&home_shelf),
+            false,
+        );
+        assert_eq!(shorts_items[shorts_idx].video_id, "homeShrt002");
+        assert_eq!(shorts_idx, 1);
+        assert_eq!(shorts_items.len(), 3);
+        assert_eq!(shorts_cont, None, "incompatible continuation token must be cleared");
+    }
+
+    #[test]
+    fn test_merge_watch_later_items_preserves_metadata_and_upgrades_stubs() {
+        let mut store = UserStore::default();
+        // Existing rich item must keep its metadata.
+        store.watch_later.push(sample_video("richVid0001", "Rich Title", false));
+        // Legacy stub with title == video_id must be upgraded when synced metadata arrives.
+        let mut stub = sample_video("stubVid0002", "stubVid0002", false);
+        stub.channel_name = String::new();
+        store.watch_later.push(stub);
+
+        let synced = vec![
+            sample_video("richVid0001", "Different Title", false),
+            sample_video("stubVid0002", "Upgraded Real Title", false),
+            sample_video("newVid00003", "Brand New Watch Later", false),
+        ];
+        let changed = merge_watch_later_items(&mut store, synced);
+        assert!(changed);
+        assert_eq!(store.watch_later.len(), 3);
+        assert_eq!(store.watch_later[0].title, "Rich Title");
+        assert_eq!(store.watch_later[1].title, "Upgraded Real Title");
+        assert_eq!(store.watch_later[2].title, "Brand New Watch Later");
+        assert_ne!(store.watch_later[2].title, store.watch_later[2].video_id);
     }
 }

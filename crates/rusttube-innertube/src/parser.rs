@@ -535,7 +535,7 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                     let duration_text = pvr.get("lengthText").and_then(JsonValue::yt_text);
                     let thumbnail_url = pvr.get("thumbnail")
                         .and_then(extract_largest_thumb)
-                        .unwrap_or_else(|| format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                        .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
                     let watched_progress = extract_watched_progress(pvr.get("thumbnailOverlays"));
                     let is_live = duration_text.as_deref().map(|d| d.to_uppercase().contains("LIVE") || d.contains("ЭФИР")).unwrap_or(false);
                     push_unique(out, VideoItem {
@@ -2000,8 +2000,7 @@ pub fn parse_channel_page(root: &JsonValue, channel_id: &str, tab_params: Option
 
     let is_subscribed = root
         .get("header")
-        .and_then(|h| find_is_subscribed(h, 0))
-        .unwrap_or(false);
+        .and_then(|h| find_is_subscribed(h, 0));
 
     let mut tabs: Vec<(String, String)> = Vec::new();
     let mut active_tab_title = String::new();

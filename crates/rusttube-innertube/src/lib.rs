@@ -1427,7 +1427,7 @@ mod p1a_innertube_tests {
         assert_eq!(page.description, "Астрономия и наука простыми словами.");
         assert_eq!(page.avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_large.jpg"));
         assert_eq!(page.banner_url.as_deref(), Some("https://yt3.googleusercontent.com/banner_hd.jpg"));
-        assert!(page.is_subscribed);
+        assert_eq!(page.is_subscribed, Some(true));
         assert!(page.is_grid);
         assert_eq!(page.continuation_token.as_deref(), Some("CH_SHORTS_CONT_42"));
         // "Сообщество" must be filtered out; 3 tabs remain (Главная, Shorts, Плейлисты)
@@ -1838,7 +1838,7 @@ mod p3_innertube_tests {
         assert_eq!(ch.avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_web.jpg"));
         assert_eq!(ch.tabs.len(), 2);
         assert_eq!(ch.tabs[1], ("Видео".to_string(), "EgZ2aWRlb3M".to_string()));
-        assert!(ch.is_subscribed, "authed TvHtml5 check should populate is_subscribed=true");
+        assert_eq!(ch.is_subscribed, Some(true), "authed TvHtml5 check should populate is_subscribed=Some(true)");
         let calls = seen_clients.lock().unwrap();
         assert_eq!(calls[0], "WEB", "first channel request must use ClientProfile::Web");
     }
@@ -2103,5 +2103,138 @@ chunk.m3u8
         assert_eq!(items.len(), 2);
         assert!((items[0].watched_progress - 0.64).abs() < 0.01);
         assert!((items[1].watched_progress - 0.42).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_browse_channel_tab_switch_does_not_mark_unsubscribed() {
+        let http: Arc<dyn HttpClient> = Arc::new(ScriptedHttp {
+            handler: Box::new(|req: &HttpRequest| {
+                let body_str = req.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+                assert!(body_str.contains(r#""clientName":"WEB""#), "tab switch must query Web");
+                let web_json = r#"{
+                    "header": {
+                        "c4TabbedHeaderRenderer": {
+                            "title": "Космос Просто",
+                            "subscribeButton": { "subscribeButtonRenderer": { "subscribed": false } }
+                        }
+                    },
+                    "contents": {
+                        "twoColumnBrowseResultsRenderer": {
+                            "tabs": [
+                                { "tabRenderer": { "title": "Видео", "selected": true, "content": { "sectionListRenderer": { "contents": [] } } } }
+                            ]
+                        }
+                    }
+                }"#;
+                Ok(HttpResponse { status: 200, body: web_json.as_bytes().to_vec() })
+            }),
+        });
+        let client = InnerTubeClient::new(http, Language::Ru, "RU");
+        client.set_access_token(Some("ya29.test_token".to_string()));
+        let ch = client.browse_channel("UC_cosmo_99", Some("EgZ2aWRlb3M")).expect("tab browse ok");
+        assert_eq!(ch.is_subscribed, None, "unauthenticated Web tab switch must leave is_subscribed=None");
+    }
+
+    #[test]
+    fn test_browse_channel_tv_error_returns_none_subscription() {
+        let http: Arc<dyn HttpClient> = Arc::new(ScriptedHttp {
+            handler: Box::new(|req: &HttpRequest| {
+                let body_str = req.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+                if body_str.contains(r#""clientName":"WEB""#) {
+                    let web_json = r#"{
+                        "header": {
+                            "c4TabbedHeaderRenderer": {
+                                "title": "Космос Просто",
+                                "subscribeButton": { "subscribeButtonRenderer": { "subscribed": false } }
+                            }
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: web_json.as_bytes().to_vec() })
+                } else {
+                    Err(rusttube_core::error::Error::Api("network timeout".into()))
+                }
+            }),
+        });
+        let client = InnerTubeClient::new(http, Language::Ru, "RU");
+        client.set_access_token(Some("ya29.test_token".to_string()));
+        let ch = client.browse_channel("UC_cosmo_99", None).expect("channel browse ok");
+        assert_eq!(ch.is_subscribed, None, "TvHtml5 failure must leave is_subscribed=None");
+    }
+
+    #[test]
+    fn test_browse_channel_tv_explicit_false_returns_some_false() {
+        let http: Arc<dyn HttpClient> = Arc::new(ScriptedHttp {
+            handler: Box::new(|req: &HttpRequest| {
+                let body_str = req.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+                if body_str.contains(r#""clientName":"WEB""#) {
+                    let web_json = r#"{
+                        "header": { "c4TabbedHeaderRenderer": { "title": "Космос Просто" } }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: web_json.as_bytes().to_vec() })
+                } else {
+                    let tv_json = r#"{
+                        "header": {
+                            "c4TabbedHeaderRenderer": {
+                                "subscribeButton": { "subscribeButtonRenderer": { "subscribed": false } }
+                            }
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: tv_json.as_bytes().to_vec() })
+                }
+            }),
+        });
+        let client = InnerTubeClient::new(http, Language::Ru, "RU");
+        client.set_access_token(Some("ya29.test_token".to_string()));
+        let ch = client.browse_channel("UC_cosmo_99", None).expect("channel browse ok");
+        assert_eq!(ch.is_subscribed, Some(false), "explicit authed TvHtml5 false must return Some(false)");
+    }
+
+    #[test]
+    fn test_playlist_panel_video_renderer_fallback_uses_mqdefault() {
+        let json = r#"{
+            "playlistPanelVideoRenderer": {
+                "videoId": "dQw4w9WgXcQ",
+                "title": { "simpleText": "Regular 16:9 Video" },
+                "longBylineText": { "simpleText": "Channel Name" },
+                "lengthText": { "simpleText": "3:33" }
+            }
+        }"#;
+        let root = JsonValue::parse(json).expect("valid json");
+        let mut out = Vec::new();
+        parser::collect_videos(&root, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].thumbnail_url, "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg");
+    }
+
+    #[test]
+    fn test_sync_account_state_returns_full_watch_later_items() {
+        let http: Arc<dyn HttpClient> = Arc::new(ScriptedHttp {
+            handler: Box::new(|req: &HttpRequest| {
+                let body_str = req.body.as_deref().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+                if body_str.contains(r#""browseId":"VLWL""#) {
+                    let wl_json = r#"{
+                        "contents": {
+                            "videoRenderer": {
+                                "videoId": "abc12345678",
+                                "title": { "simpleText": "Космос в 4K" },
+                                "ownerText": { "simpleText": "Космос Просто" },
+                                "lengthText": { "simpleText": "12:34" },
+                                "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/abc12345678/hqdefault.jpg", "width": 480 }] }
+                            }
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: wl_json.as_bytes().to_vec() })
+                } else {
+                    Ok(HttpResponse { status: 200, body: b"{}".to_vec() })
+                }
+            }),
+        });
+        let client = InnerTubeClient::new(http, Language::Ru, "RU");
+        client.set_access_token(Some("ya29.test_token".to_string()));
+        let (_subs, wl_items) = client.sync_account_state();
+        assert_eq!(wl_items.len(), 1);
+        assert_eq!(wl_items[0].video_id, "abc12345678");
+        assert_eq!(wl_items[0].title, "Космос в 4K");
+        assert_eq!(wl_items[0].channel_name, "Космос Просто");
     }
 }

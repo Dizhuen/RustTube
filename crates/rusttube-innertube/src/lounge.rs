@@ -347,6 +347,46 @@ fn process_event_array(val: &JsonValue, batch: &mut ParsedBindBatch) {
 }
 
 /// Handle to a running background Lounge long-poll listener.
+fn build_bind_handshake_request(
+    screen_id: &str,
+    device_name: &str,
+    token: &str,
+    rid: u64,
+) -> HttpRequest {
+    let url = format!(
+        "{}?device=LOUNGE_SCREEN&id={}&name={}&mdx-version=3&loungeIdToken={}&VER=8&v=2&RID={}&CVER=1",
+        LOUNGE_BIND_URL,
+        url_encode(screen_id),
+        url_encode(device_name),
+        url_encode(token),
+        rid
+    );
+    with_tv_lounge_headers(HttpRequest::post_form(url, "count=0".into()))
+        .with_timeout_ms(12_000)
+}
+
+fn build_bind_stream_request(
+    screen_id: &str,
+    device_name: &str,
+    token: &str,
+    sid: &str,
+    gsessionid: &str,
+    aid: u64,
+) -> HttpRequest {
+    let url = format!(
+        "{}?device=LOUNGE_SCREEN&id={}&name={}&mdx-version=3&loungeIdToken={}&VER=8&v=2&RID=rpc&SID={}&gsessionid={}&AID={}&CI=0&TYPE=xmlhttp",
+        LOUNGE_BIND_URL,
+        url_encode(screen_id),
+        url_encode(device_name),
+        url_encode(token),
+        url_encode(sid),
+        url_encode(gsessionid),
+        aid
+    );
+    with_tv_lounge_headers(HttpRequest::get(url))
+        .with_timeout_ms(25_000)
+}
+
 pub struct LoungeListener {
     stop_flag: Arc<AtomicBool>,
 }
@@ -375,16 +415,7 @@ impl LoungeListener {
             while !stop_bg.load(Ordering::Relaxed) {
                 if sid.is_none() || gsessionid.is_none() {
                     rid += 1;
-                    let url = format!(
-                        "{}?device=LOUNGE_SCREEN&id={}&name={}&mdx-version=3&loungeIdToken={}&VER=8&v=2&RID={}&CVER=1",
-                        LOUNGE_BIND_URL,
-                        url_encode(&screen_id),
-                        url_encode(&device_name),
-                        url_encode(&token),
-                        rid
-                    );
-                    let req = HttpRequest::post_form(url, "count=0".into())
-                    .with_timeout_ms(12_000);
+                    let req = build_bind_handshake_request(&screen_id, &device_name, &token, rid);
                     match http.execute(&req) {
                         Ok(resp) if resp.status == 200 => {
                             let parsed = parse_bind_response(&resp.text().unwrap_or_default());
@@ -425,17 +456,7 @@ impl LoungeListener {
                     Some(g) => g,
                     None => continue,
                 };
-                let url = format!(
-                    "{}?device=LOUNGE_SCREEN&id={}&name={}&mdx-version=3&loungeIdToken={}&VER=8&v=2&RID=rpc&SID={}&gsessionid={}&AID={}&CI=0&TYPE=xmlhttp",
-                    LOUNGE_BIND_URL,
-                    url_encode(&screen_id),
-                    url_encode(&device_name),
-                    url_encode(&token),
-                    url_encode(cur_sid),
-                    url_encode(cur_gsid),
-                    aid
-                );
-                let req = HttpRequest::get(url).with_timeout_ms(25_000);
+                let req = build_bind_stream_request(&screen_id, &device_name, &token, cur_sid, cur_gsid, aid);
                 match http.execute(&req) {
                     Ok(resp) if resp.status == 200 => {
                         let parsed = parse_bind_response(&resp.text().unwrap_or_default());
@@ -534,5 +555,26 @@ mod tests {
         assert_eq!(parsed.commands[1], LoungeCommand::SeekTo(105.0));
         assert_eq!(parsed.commands[2], LoungeCommand::Pause);
         assert_eq!(parsed.commands[3], LoungeCommand::QueueVideo("abc12345678".into()));
+    }
+
+    #[test]
+    fn test_lounge_bind_requests_include_tv_headers() {
+        let post_req = build_bind_handshake_request("scr1", "RustTube TV", "tok1", 10_001);
+        let get_req = build_bind_stream_request("scr1", "RustTube TV", "tok1", "SID1", "GSID1", 3);
+
+        for req in [&post_req, &get_req] {
+            let ua = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("User-Agent")).map(|(_, v)| v.as_str());
+            let origin = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Origin")).map(|(_, v)| v.as_str());
+            let referer = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Referer")).map(|(_, v)| v.as_str());
+            assert_eq!(ua, Some(ClientProfile::TvHtml5.user_agent()));
+            assert_eq!(origin, Some("https://www.youtube.com"));
+            assert_eq!(referer, Some("https://www.youtube.com/tv"));
+        }
+        let ct = post_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(ct, Some("application/x-www-form-urlencoded"));
     }
 }

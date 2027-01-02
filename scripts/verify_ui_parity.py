@@ -144,6 +144,16 @@ subs_shelf = count_color(im, (120, 210, 1850, 620), (241, 241, 241), tol=30)
 check("Subscriptions top channel strip white focus ring", subs_focus_ring > 800, f"ring_px={subs_focus_ring}")
 check("Subscriptions video shelves below channel strip", subs_shelf > 5000, f"shelf_px={subs_shelf}")
 
+# 15. Shorts 5-column 9:16 browse grid parity
+im = Image.open(os.path.join(DIR, "14_shorts_grid.png"))
+check("Shorts grid resolution", im.size == (1920, 1080), f"{im.size}")
+sg_icon_red = count_color(im, (115, 42, 180, 96), (255, 0, 0), tol=30)
+sg_focus_ring = count_color(im, (110, 96, 442, 654), (255, 255, 255), tol=15)
+sg_fifth_col = count_color(im, (1400, 110, 1750, 640), (241, 241, 241), tol=35)
+check("Shorts grid red Shorts header icon", sg_icon_red > 150, f"red_px={sg_icon_red}")
+check("Shorts grid focused 9:16 card white ring", sg_focus_ring > 5000, f"ring_px={sg_focus_ring}")
+check("Shorts grid 5th column card rendered", sg_fifth_col > 400, f"col5_px={sg_fifth_col}")
+
 failed = [c for c in checks if c[0] == "FAIL"]
 print(f"\nVisual Parity Audit: {len(checks) - len(failed)}/{len(checks)} PASSED")
 sys.exit(1 if failed else 0)

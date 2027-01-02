@@ -80,12 +80,12 @@
 - `input.rs` — обработчик событий пульта ДУ `handle_platform_event` (мгновенный 0 мс `OK`, контекстное меню по `Menu`/`Info`/`Green`/`Yellow`, кнопка `8` → субтитры, `0..=7|9` → перемотка, 5-кнопочный стек Shorts).
 - `handlers.rs` — `ThumbnailLoader` (включая круглые аватары `64×64` `av:<cid>` в рамках лимита 96 задач), `BgTaskPool`, вспомогательные функции загрузки.
 - `devmode.rs` — локальный `std`-only HTTP-сервер с QR-кодом для ввода ссылки автопродления LG Developer Mode с телефона и фонового продления сессии.
-- `verify.rs` — генерация **14 эталонных 1080p-экранов** (включая `13_subscriptions.png`) для автоматического аудита UI в CI.
+- `verify.rs` — генерация **15 эталонных 1080p-экранов** (включая `13_subscriptions.png` и `14_shorts_grid.png`) для автоматического аудита UI в CI.
 
 ### Скрипты, упаковка и CI
 - `scripts/gen_font_atlas.py` — генерация расширенного шрифтового атласа Roboto (кириллица + латиница + символы).
 - `scripts/gen_icon_atlas.py` — генерация атласа иконок.
-- `scripts/verify_ui_parity.py` — **42 автоматические пиксельные проверки** визуального паритета по 14 мокапам.
+- `scripts/verify_ui_parity.py` — **46 автоматических пиксельных проверок** визуального паритета по 15 мокапам.
 - `packaging/webos/` — манифесты `appinfo.json` и ресурсы для сборки `.ipk`.
 - `.github/workflows/webos-release.yml` — CI workflow (`test` с `cargo test`, `cargo clippy --workspace --all-targets`, `--self-test`, `verify_ui_parity.py` + `build-webos-ipk`), публикующий артефакты `rusttube-webos-ipk` и `rusttube-ui-mockups`.
 
@@ -103,7 +103,7 @@
 - **Быстрый старт и seek:** `/youtubei/v1/next` и TV tracking вынесены с критического пути в фоновый `WatchDetailsReady`; в `starfish.rs` `a_init` грузится параллельно с `v_init`, а перемотка/SponsorBlock использует per-seek `SeekCancelToken` и in-queue fast-skip.
 
 ### Инвариант №2: Кросс-девайсная история просмотров YouTube (ТВ ↔ Телефон)
-- Медиапотоки берутся из `AndroidVr` (неавторизованного), но для записи в историю аккаунта YouTube **`playbackTracking` ОБЯЗАН быть привязан к авторизованному `TVHTML5` и общему `cpn`**:
+- Медиапотоки выбираются по цепочке профилей Спринта P3 (`AUTHED_PLAYBACK_PROFILES`: `TvDowngraded` → `TvSamsung` → `TvHtml5` → `IosProducer` → `VisionOs` → `WebEmbedded` → `AndroidVr`; гостевой режим — `GUEST_PLAYBACK_PROFILES`), но для записи в историю аккаунта YouTube **`playbackTracking` ОБЯЗАН быть привязан к авторизованному `TVHTML5` и общему `cpn`**:
   1. `fetch_playback` генерирует 16-символьный `cpn` (`generate_cpn`), передаёт его в `player`, сохраняет в `info.tracking_cpn`, и при `self.is_signed_in() && profile != ClientProfile::TvHtml5` делает отдельный авторизованный `ClientProfile::TvHtml5` запрос `/youtubei/v1/player` с тем же `cpn` — перезаписывая **только** `info.playback_url` и `info.watchtime_url` (не трогая `video_streams`, `audio_streams`, `stream_user_agent`).
   2. `report_playback_start` и `report_watchtime` отправляются через `execute_tv_authed_get` (`Authorization: Bearer`, `X-Goog-Visitor-Id`, `X-YouTube-Client-Name`, `X-YouTube-Client-Version`, `Origin`, `Referer`) с автообновлением протухшего OAuth-токена на `401`/`403`.
   3. Параметры `/api/stats/watchtime` добавляются через `append_param_if_missing` (без дублирования ключей): `ver=2`, `cpn`, `docid`, `ns=yt`, `el=leanback`, `c=TVHTML5`, `cver`, `cbr=Cobalt`, монотонный `rt` (реальные секунды с начала просмотра), `st <= et`, `cmt`, `len`, `state`, `muted=0`, `volume=100`, `lact=0`, `final={0|1}`.
@@ -131,6 +131,6 @@
 
 1. **Прямые коммиты в `main`** (предпочтение владельца репозитория — не оставлять незавершённые PR и всегда доводить сборку до зелёного CI).
 2. После каждого изменения обязательно дождаться прохождения workflow **`webOS 3.5 CI & Release`** (`.github/workflows/webos-release.yml`):
-   - Джоб **`test`**: запускает `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `--self-test`, генерацию 14 1080p-мокапов (`verify.rs`) и 42/42 проверок `scripts/verify_ui_parity.py`.
+   - Джоб **`test`**: запускает `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `--self-test`, генерацию 15 1080p-мокапов (`verify.rs`) и 46/46 проверок `scripts/verify_ui_parity.py`.
    - Джоб **`build-webos-ipk`**: кросс-компилирует бинарник под ARMv7 webOS 3.5 (старый `rustc`) и собирает готовый `rusttube-webos-ipk`.
 3. При правке UI, палитры, отступов или шрифтов обязательно проверяй, что все 42 проверки `verify_ui_parity.py` остаются зелёными (или осознанно обновляй эталон, если меняется дизайн по запросу пользователя).

@@ -993,9 +993,9 @@ pub(crate) fn spawn_account_sync(
     let it = innertube.clone();
     let tx = msg_tx.clone();
     std::thread::spawn(move || {
-        let (subs, wl_ids) = it.sync_account_state();
-        if !subs.is_empty() || !wl_ids.is_empty() {
-            let _ = tx.send(AsyncMsg::AccountSynced(subs, wl_ids));
+        let (subs, wl_items) = it.sync_account_state();
+        if !subs.is_empty() || !wl_items.is_empty() {
+            let _ = tx.send(AsyncMsg::AccountSynced(subs, wl_items));
         }
     });
 }

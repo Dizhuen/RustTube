@@ -674,7 +674,7 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
             RemoteKey::Red => {
                 if let Some(ref mut ch) = app.active_channel {
                     let sub = app.store.toggle_subscribe(&ch.channel_id, &ch.title);
-                    ch.is_subscribed = sub;
+                    ch.is_subscribed = Some(sub);
                     let it = app.innertube.clone();
                     let cid = ch.channel_id.clone();
                     std::thread::spawn(move || { let _ = it.toggle_subscribe(&cid, sub); });
@@ -706,7 +706,7 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                     FocusZone::CategoryChips { index: 0 } => {
                         if let Some(ref mut ch) = app.active_channel {
                             let sub = app.store.toggle_subscribe(&ch.channel_id, &ch.title);
-                            ch.is_subscribed = sub;
+                            ch.is_subscribed = Some(sub);
                             let it = app.innertube.clone();
                             let cid = ch.channel_id.clone();
                             std::thread::spawn(move || { let _ = it.toggle_subscribe(&cid, sub); });
@@ -763,12 +763,18 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                                 }
                             }
                             if item.is_short || is_shorts_tab {
-                                app.shorts_items = app.active_channel
+                                let ch_shelf_items = app.active_channel
                                     .as_ref()
                                     .and_then(|c| c.shelves.get(shelf))
-                                    .map(|sh| sh.items.clone())
-                                    .unwrap_or_else(|| vec![item.clone()]);
-                                app.shorts_idx = app.shorts_items.iter().position(|x| x.video_id == item.video_id).unwrap_or(0);
+                                    .map(|sh| sh.items.clone());
+                                sync_shorts_context(
+                                    &mut app.shorts_items,
+                                    &mut app.shorts_idx,
+                                    &mut app.shorts_continuation,
+                                    &item,
+                                    ch_shelf_items.as_deref(),
+                                    false,
+                                );
                                 let _ = app.player.set_video_area(656, 0, 608, 1080);
                                 app.nav.push_screen(ActiveScreen::ShortsPlayer);
                                 app.nav.focus = FocusZone::PlayerControls { button: 0 };
@@ -1791,10 +1797,15 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                         }
                     }
                     if item.is_short || app.nav.active_section == NavSection::Shorts {
-                        if app.shorts_items.is_empty() {
-                            app.shorts_items = app.feed.shelves.get(shelf).map(|s| s.items.clone()).unwrap_or_else(|| vec![item.clone()]);
-                        }
-                        app.shorts_idx = app.shorts_items.iter().position(|x| x.video_id == item.video_id).unwrap_or(0);
+                        let shelf_items = app.feed.shelves.get(shelf).map(|s| s.items.clone());
+                        sync_shorts_context(
+                            &mut app.shorts_items,
+                            &mut app.shorts_idx,
+                            &mut app.shorts_continuation,
+                            &item,
+                            shelf_items.as_deref(),
+                            app.nav.active_section == NavSection::Shorts,
+                        );
                         let _ = app.player.set_video_area(656, 0, 608, 1080);
                         app.nav.push_screen(ActiveScreen::ShortsPlayer);
                         app.nav.focus = FocusZone::PlayerControls { button: 0 };
@@ -1852,6 +1863,31 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                             });
                             return true;
                         }
+                    }
+                    if item.is_short {
+                        let search_items = app.feed.shelves.first().map(|s| s.items.clone());
+                        sync_shorts_context(
+                            &mut app.shorts_items,
+                            &mut app.shorts_idx,
+                            &mut app.shorts_continuation,
+                            &item,
+                            search_items.as_deref(),
+                            false,
+                        );
+                        let _ = app.player.set_video_area(656, 0, 608, 1080);
+                        app.nav.push_screen(ActiveScreen::ShortsPlayer);
+                        app.nav.focus = FocusZone::PlayerControls { button: 0 };
+                        start_video_watch(
+                            &item, false, &mut app.nav, &mut app.active_video_id,
+                            &mut app.active_video_item, &mut app.active_watch, &mut app.player,
+                            &mut app.subtitles_data, &mut app.comments, &mut app.live_chat,
+                            &mut app.live_chat_token, &app.innertube, &app.msg_tx,
+                            &mut app.preloaded_watch, &app.preload_gen,
+                            #[cfg(feature = "sponsorblock")] &app.sb_client,
+                            #[cfg(feature = "sponsorblock")] &mut app.sb_segments,
+                            #[cfg(feature = "sponsorblock")] &app.cfg.sponsorblock,
+                        );
+                        return true;
                     }
                     app.watch_queue.clear();
                     app.watch_queue_idx = 0;
@@ -2161,30 +2197,48 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
         spawn_browse_section(&app.innertube, app.nav.active_section, None, &app.msg_tx);
     }
     if let FocusZone::ShelfCard { shelf, card } = app.nav.focus {
-        if !app.shelf_continuation_inflight.contains(&shelf) {
-            if let Some(s) = app.feed.shelves.get_mut(shelf) {
-                if card + 4 >= s.items.len() {
-                    if let Some(tok) = s.continuation_token.take() {
-                        app.shelf_continuation_inflight.insert(shelf);
-                        let it = app.innertube.clone();
-                        let tx = app.msg_tx.clone();
-                        std::thread::spawn(move || {
-                            let res = it.browse_continuation(&tok).map_err(|e| e.to_string());
-                            let _ = tx.send(AsyncMsg::ShelfContinuationLoaded(shelf, res));
-                        });
+        if app.nav.screen == ActiveScreen::Browse(NavSection::Shorts) {
+            if let ShortsGridPagination::FetchSequence(tok) = select_shorts_grid_pagination(
+                app.nav.screen,
+                shelf,
+                card,
+                app.shorts_cont_inflight,
+                app.shorts_continuation.as_deref(),
+                &app.feed,
+            ) {
+                app.shorts_cont_inflight = true;
+                if let Some(s) = app.feed.shelves.get_mut(shelf) {
+                    s.continuation_token = None;
+                }
+                app.feed.continuation_token = None;
+                spawn_shorts_continuation(&app.innertube, &tok, &app.msg_tx);
+            }
+        } else {
+            if !app.shelf_continuation_inflight.contains(&shelf) {
+                if let Some(s) = app.feed.shelves.get_mut(shelf) {
+                    if card + 4 >= s.items.len() {
+                        if let Some(tok) = s.continuation_token.take() {
+                            app.shelf_continuation_inflight.insert(shelf);
+                            let it = app.innertube.clone();
+                            let tx = app.msg_tx.clone();
+                            std::thread::spawn(move || {
+                                let res = it.browse_continuation(&tok).map_err(|e| e.to_string());
+                                let _ = tx.send(AsyncMsg::ShelfContinuationLoaded(shelf, res));
+                            });
+                        }
                     }
                 }
             }
-        }
-        if !app.continuation_inflight && shelf + 2 >= app.feed.shelves.len() {
-            if let Some(tok) = app.feed.continuation_token.take() {
-                app.continuation_inflight = true;
-                let it = app.innertube.clone();
-                let tx = app.msg_tx.clone();
-                std::thread::spawn(move || {
-                    let res = it.browse_continuation(&tok).map_err(|e| e.to_string());
-                    let _ = tx.send(AsyncMsg::ContinuationLoaded(res));
-                });
+            if !app.continuation_inflight && shelf + 2 >= app.feed.shelves.len() {
+                if let Some(tok) = app.feed.continuation_token.take() {
+                    app.continuation_inflight = true;
+                    let it = app.innertube.clone();
+                    let tx = app.msg_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = it.browse_continuation(&tok).map_err(|e| e.to_string());
+                        let _ = tx.send(AsyncMsg::ContinuationLoaded(res));
+                    });
+                }
             }
         }
     } else if let FocusZone::SearchResult { index } = app.nav.focus {

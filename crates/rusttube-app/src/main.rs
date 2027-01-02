@@ -1166,7 +1166,7 @@ fn main() {
             .unwrap_or(false);
         let is_ch_sub = app.active_channel
             .as_ref()
-            .map(|c| c.is_subscribed || app.store.is_subscribed(&c.channel_id))
+            .map(|c| c.is_subscribed.unwrap_or(false) || app.store.is_subscribed(&c.channel_id))
             .unwrap_or(false);
         let shorts_liked = app.shorts_items
             .get(app.shorts_idx)
