@@ -273,10 +273,10 @@ pub mod theme {
     pub const RAIL_COLLAPSED_W: f32 = 108.0;
     pub const RAIL_EXPANDED_W: f32 = 368.0;
     pub const CONTENT_LEFT: f32 = 124.0;
-    pub const CARD_W: f32 = 540.0;
-    pub const CARD_H: f32 = 304.0;
-    pub const CARD_GAP: f32 = 32.0;
-    pub const SHELF_STEP_Y: f32 = 510.0;
+    pub const CARD_W: f32 = 432.0;
+    pub const CARD_H: f32 = 243.0;
+    pub const CARD_GAP: f32 = 28.0;
+    pub const SHELF_STEP_Y: f32 = 408.0;
 }
 
 pub mod navigation {
@@ -617,7 +617,7 @@ pub mod navigation {
                         self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
                     }
                     RemoteKey::Right if index + 1 < chip_count => self.focus = FocusZone::CategoryChips { index: index + 1 },
-                    RemoteKey::Up if self.screen != ActiveScreen::Channel => self.focus = FocusZone::SearchBar,
+                    RemoteKey::Up => {}
                     RemoteKey::Down if !shelf_counts.is_empty() => {
                         let s0_scroll = self.shelf_scroll_x(0);
                         let s0_len = shelf_counts.first().copied().unwrap_or(0);
@@ -684,8 +684,8 @@ pub mod navigation {
                         self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
                     }
                     RemoteKey::Up => {
+                        // Official YouTube TV has no top SearchBar on Home/Browse
                         self.last_shelf_focus = (shelf, card);
-                        self.focus = FocusZone::SearchBar;
                     }
                     RemoteKey::Down if shelf + 1 < shelf_counts.len() => {
                         let cur_scroll = self.shelf_scroll_x(shelf);
@@ -781,20 +781,20 @@ pub mod navigation {
                 },
                 FocusZone::SearchResult { index } => match key {
                     RemoteKey::Left => {
-                        if index % 2 == 1 {
+                        if index % 3 > 0 {
                             self.focus = FocusZone::SearchResult { index: index - 1 };
                         } else {
                             self.focus = FocusZone::SearchKeyboard { row: 0, col: 7 };
                         }
                     }
-                    RemoteKey::Right if index + 1 < search_results && index % 2 == 0 => {
+                    RemoteKey::Right if index + 1 < search_results && index % 3 < 2 => {
                         self.focus = FocusZone::SearchResult { index: index + 1 };
                     }
-                    RemoteKey::Down if index + 2 < search_results => {
-                        self.focus = FocusZone::SearchResult { index: index + 2 };
+                    RemoteKey::Down if index + 3 < search_results => {
+                        self.focus = FocusZone::SearchResult { index: index + 3 };
                     }
-                    RemoteKey::Up if index >= 2 => {
-                        self.focus = FocusZone::SearchResult { index: index - 2 };
+                    RemoteKey::Up if index >= 3 => {
+                        self.focus = FocusZone::SearchResult { index: index - 3 };
                     }
                     RemoteKey::Back => {
                         self.focus = FocusZone::SearchKeyboard { row: 0, col: 0 };
@@ -1132,6 +1132,10 @@ pub mod screens {
         pub shorts_items: &'a [VideoItem],
         pub shorts_idx: usize,
         pub shorts_liked: bool,
+        pub shorts_disliked: bool,
+        pub shorts_subtitles_on: bool,
+        pub shorts_pos_secs: f64,
+        pub shorts_len_secs: f64,
         pub search_suggestions: &'a [String],
         pub search_filter: SearchFilter,
         pub anim: Option<&'a crate::animation::UiAnimState>,
@@ -1164,6 +1168,10 @@ pub mod screens {
                 shorts_items: &[],
                 shorts_idx: 0,
                 shorts_liked: false,
+                shorts_disliked: false,
+                shorts_subtitles_on: false,
+                shorts_pos_secs: 0.0,
+                shorts_len_secs: 60.0,
                 search_suggestions: &[],
                 search_filter: SearchFilter::All,
                 anim: None,
@@ -1197,14 +1205,62 @@ pub mod screens {
                         FocusZone::ShortsRail { index } => Some(index),
                         _ => None,
                     };
+                    let comments_open = extra
+                        .panel_data
+                        .as_ref()
+                        .map(|p| matches!(p.panel, crate::panels::PlayerPanel::Comments))
+                        .unwrap_or(false);
                     crate::panels::draw_shorts_overlay(
                         dl,
                         item,
                         extra.shorts_idx,
                         extra.shorts_items.len(),
                         extra.shorts_liked,
+                        extra.shorts_disliked,
+                        extra.shorts_subtitles_on,
+                        comments_open,
+                        extra.shorts_pos_secs,
+                        extra.shorts_len_secs,
                         focused_rail,
                     );
+                    if let Some(ref pd) = extra.panel_data {
+                        if pd.panel != crate::panels::PlayerPanel::None {
+                            let slide = extra.anim.map(|a| a.panel_slide).unwrap_or(1.0);
+                            let pop = extra.anim.map(|a| a.panel_focus_pop).unwrap_or(1.0);
+                            if let Some(w) = watch {
+                                crate::panels::draw_player_panel(dl, w.info, cfg, pd, slide, pop);
+                            } else {
+                                let stub = PlaybackInfo {
+                                    video_id: item.video_id.clone(),
+                                    title: item.title.clone(),
+                                    channel_name: item.channel_name.clone(),
+                                    channel_id: item.channel_id.clone(),
+                                    channel_avatar_url: item.channel_avatar_url.clone(),
+                                    description: String::new(),
+                                    length_secs: extra.shorts_len_secs.max(1.0),
+                                    view_count: None,
+                                    like_count_text: None,
+                                    publish_date: None,
+                                    is_live: false,
+                                    live_info: None,
+                                    video_streams: Vec::new(),
+                                    audio_streams: Vec::new(),
+                                    captions: Vec::new(),
+                                    chapters: Vec::new(),
+                                    related_videos: Vec::new(),
+                                    mix_playlist_id: None,
+                                    comments_continuation: None,
+                                    stream_user_agent: String::new(),
+                                    stream_profile: String::new(),
+                                    playback_url: None,
+                                    watchtime_url: None,
+                                    tracking_cpn: String::new(),
+                                    storyboard: None,
+                                };
+                                crate::panels::draw_player_panel(dl, &stub, cfg, pd, slide, pop);
+                            }
+                        }
+                    }
                 }
             }
             ActiveScreen::Channel => {
@@ -1213,6 +1269,11 @@ pub mod screens {
                     crate::panels::draw_channel_screen(dl, ch, nav, extra.channel_tab, extra.is_channel_subscribed, pop);
                 }
                 draw_sidebar(dl, nav, cfg, extra);
+                if extra.context_menu.is_none() && extra.toast_message.is_none() {
+                    let hint = "Меню / Жёлтая — действия с видео";
+                    let hw = measure_text(hint, 16.0, false);
+                    dl.text(LOGICAL_WIDTH - 48.0 - hw, 1046.0, 16.0, TEXT_MUTED, false, hint);
+                }
             }
             ActiveScreen::PlaylistMix => {
                 if let Some(pl) = extra.playlist {
@@ -1517,35 +1578,74 @@ pub mod screens {
         let s = strings(cfg.language);
         let left = extra.anim.map(|a| a.sidebar_w + 28.0).unwrap_or(if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT });
 
-        // Top Search pill (matches official YouTube TV: clean dark slate pill with "Поиск" / "Search")
-        let sb_focused = matches!(nav.focus, FocusZone::SearchBar);
-        let sb_bg = if sb_focused { BG_CHIP_ACTIVE } else { BG_SURFACE };
-        let sb_fg = if sb_focused { TEXT_ON_LIGHT } else { TEXT_SECONDARY };
-        dl.rounded_rect(left, 38.0, 580.0, 60.0, 30.0, sb_bg, if sb_focused { Some((3.5, FOCUS_RING)) } else { None });
-        dl.icon(IconKind::Search, left + 34.0, 68.0, 30.0, sb_fg);
-        dl.text(left + 64.0, 53.0, 29.0, sb_fg, sb_focused, s.search_placeholder);
-
         draw_top_brand(dl);
 
-        let has_chips = !feed.chips.is_empty();
-        if has_chips {
+        let is_subs_strip = nav.active_section == NavSection::Subscriptions && !feed.subscribed_channels.is_empty();
+        let has_chips = !is_subs_strip && !feed.chips.is_empty();
+
+        if is_subs_strip {
+            let channels = &feed.subscribed_channels;
+            let count = channels.len().min(16);
+            let focused_idx = match nav.focus {
+                FocusZone::CategoryChips { index } => Some(index),
+                _ => None,
+            };
+            let step = 114.0_f32;
+            let max_vis = (((1610.0 - left) / step).floor() as usize).max(1);
+            let scroll = focused_idx.map(|fi| fi.saturating_sub(max_vis.saturating_sub(1))).unwrap_or(0);
+            let r = 40.0_f32;
+            let cy = 82.0_f32;
+            for (vis_i, ch) in channels.iter().take(count).skip(scroll).take(max_vis).enumerate() {
+                let abs_i = scroll + vis_i;
+                let cx = left + r + 4.0 + (vis_i as f32) * step;
+                if cx + r > 1620.0 { break; }
+                let focused = focused_idx == Some(abs_i);
+                if focused {
+                    dl.circle(cx, cy, r + 6.0, FOCUS_RING);
+                    dl.circle(cx, cy, r + 2.5, BG_CANVAS);
+                }
+                let col = account_avatar_color(abs_i + 1, &ch.name);
+                dl.circle(cx, cy, r, col);
+                let init = ch.name.chars().next().unwrap_or('Y').to_uppercase().to_string();
+                let iw = measure_text(&init, 32.0, true);
+                dl.text(cx - iw * 0.5, cy - 17.0, 32.0, TEXT_PRIMARY, true, init);
+                if ch.avatar_url.is_some() {
+                    dl.image(format!("av:{}", ch.channel_id), cx - r, cy - r, r * 2.0, r * 2.0, r);
+                }
+                let lbl: String = if ch.name.chars().count() > 14 {
+                    format!("{}…", ch.name.chars().take(13).collect::<String>())
+                } else {
+                    ch.name.clone()
+                };
+                let lw = measure_text(&lbl, 16.0, focused).min(104.0);
+                let fg = if focused { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                dl.text_clipped(cx - lw * 0.5, cy + r + 10.0, 16.0, fg, focused, lbl, 104.0);
+            }
+            dl.rect(left, 162.0, LOGICAL_WIDTH - left - 48.0, 1.0, DIVIDER);
+        } else if has_chips {
             let mut cx = left;
             for (i, chip) in feed.chips.iter().enumerate() {
                 let focused = matches!(nav.focus, FocusZone::CategoryChips { index } if index == i);
                 let active = i == nav.selected_chip || chip.selected;
-                let tw = measure_text(&chip.title, 24.0, focused || active);
-                let w = (tw + 40.0).max(80.0);
-                if cx + w > LOGICAL_WIDTH - 40.0 { break; }
+                let tw = measure_text(&chip.title, 22.0, focused || active);
+                let w = (tw + 38.0).max(76.0);
+                if cx + w > 1610.0 { break; }
                 let bg = if focused || active { BG_CHIP_ACTIVE } else { BG_SURFACE };
                 let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
                 let stroke = if focused { Some((3.0, FOCUS_RING)) } else { None };
-                dl.rounded_rect(cx, 110.0, w, 48.0, 24.0, bg, stroke);
-                dl.text(cx + 22.0, 121.0, 24.0, fg, focused || active, &chip.title);
+                dl.rounded_rect(cx, 44.0, w, 46.0, 23.0, bg, stroke);
+                dl.text(cx + 19.0, 55.0, 22.0, fg, focused || active, &chip.title);
                 cx += w + 12.0;
             }
         }
 
-        let shelf_base_y = if has_chips { 174.0 } else { 128.0 };
+        let shelf_base_y = if is_subs_strip {
+            182.0
+        } else if has_chips {
+            116.0
+        } else {
+            92.0
+        };
 
         if feed.shelves.is_empty() {
             if let Some(err) = extra.feed_error {
@@ -1563,13 +1663,15 @@ pub mod screens {
                 // Dark YouTube TV skeleton cards while real feed loads
                 dl.text(left, shelf_base_y, 26.0, TEXT_SECONDARY, true, "Загрузка ленты YouTube...");
                 for row in 0..2 {
-                    let sy = shelf_base_y + 44.0 + (row as f32) * SHELF_STEP_Y;
+                    let sy = shelf_base_y + 42.0 + (row as f32) * SHELF_STEP_Y;
                     if sy > LOGICAL_HEIGHT { break; }
-                    for col in 0..3 {
+                    for col in 0..4 {
                         let x = left + (col as f32) * (CARD_W + CARD_GAP);
-                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 16.0, [0x1C, 0x1E, 0x24, 0xFF], None);
-                        dl.rounded_rect(x, sy + CARD_H + 18.0, 420.0, 20.0, 6.0, [0x20, 0x22, 0x28, 0xFF], None);
-                        dl.rounded_rect(x, sy + CARD_H + 50.0, 240.0, 15.0, 6.0, [0x1A, 0x1C, 0x22, 0xFF], None);
+                        if x > LOGICAL_WIDTH { break; }
+                        dl.rounded_rect(x, sy, CARD_W, CARD_H, 14.0, [0x1C, 0x1E, 0x24, 0xFF], None);
+                        dl.circle(x + 18.0, sy + CARD_H + 32.0, 18.0, [0x20, 0x22, 0x28, 0xFF]);
+                        dl.rounded_rect(x + 48.0, sy + CARD_H + 16.0, 320.0, 18.0, 6.0, [0x20, 0x22, 0x28, 0xFF], None);
+                        dl.rounded_rect(x + 48.0, sy + CARD_H + 44.0, 200.0, 14.0, 6.0, [0x1A, 0x1C, 0x22, 0xFF], None);
                     }
                 }
             }
@@ -1578,18 +1680,24 @@ pub mod screens {
 
         for (vis_idx, (si, shelf)) in feed.shelves.iter().enumerate().skip(nav.shelf_scroll_y).take(3).enumerate() {
             let anim_y_frac = extra.anim.map(|a| a.shelf_scroll_y - (nav.shelf_scroll_y as f32)).unwrap_or(0.0);
-        let focus_pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
-        let sy = shelf_base_y + ((vis_idx as f32) - anim_y_frac) * SHELF_STEP_Y;
+            let focus_pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
+            let sy = shelf_base_y + ((vis_idx as f32) - anim_y_frac) * SHELF_STEP_Y;
             if sy > LOGICAL_HEIGHT { break; }
-            dl.text(left, sy, 36.0, TEXT_PRIMARY, true, &shelf.title);
+            dl.text(left, sy, 30.0, TEXT_PRIMARY, true, &shelf.title);
             let scroll_c = nav.shelf_scroll_x(si);
-            for (vis_c, (ci, item)) in shelf.items.iter().enumerate().skip(scroll_c).take(4).enumerate() {
+            for (vis_c, (ci, item)) in shelf.items.iter().enumerate().skip(scroll_c).take(5).enumerate() {
                 let anim_x_frac = if matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, .. } if fs == si) { extra.anim.map(|a| a.card_scroll_x - (nav.card_scroll_x as f32)).unwrap_or(0.0) } else { 0.0 };
-            let card_x = left + ((vis_c as f32) - anim_x_frac) * (CARD_W + CARD_GAP);
+                let card_x = left + ((vis_c as f32) - anim_x_frac) * (CARD_W + CARD_GAP);
                 if card_x > LOGICAL_WIDTH { break; }
                 let focused = matches!(nav.focus, FocusZone::ShelfCard { shelf: fs, card: fc } if fs == si && fc == ci);
-                draw_video_card(dl, item, card_x, sy + 48.0, CARD_W, CARD_H, focused, if focused { focus_pop } else { 0.0 }, s.badge_live, s.badge_mix);
+                draw_video_card(dl, item, card_x, sy + 42.0, CARD_W, CARD_H, focused, if focused { focus_pop } else { 0.0 }, s.badge_live, s.badge_mix);
             }
+        }
+
+        if extra.context_menu.is_none() && extra.toast_message.is_none() {
+            let hint = "Меню / Жёлтая — действия с видео";
+            let hw = measure_text(hint, 16.0, false);
+            dl.text(LOGICAL_WIDTH - 48.0 - hw, 1046.0, 16.0, TEXT_MUTED, false, hint);
         }
     }
 
@@ -1637,18 +1745,20 @@ pub mod screens {
         }
 
         if item.is_live {
-            let bw = measure_text(live_lbl, 20.0, true) + 28.0;
-            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 42.0, bw, 30.0, 6.0, YT_LIVE_RED, None);
-            dl.circle(rx + rw - bw - 1.0, ry + rh - 27.0, 4.0, TEXT_PRIMARY);
-            dl.text(rx + rw - bw + 8.0, ry + rh - 37.0, 20.0, TEXT_PRIMARY, true, live_lbl);
+            let bw = measure_text(live_lbl, 17.0, true) + 24.0;
+            dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 36.0, bw, 26.0, 6.0, YT_LIVE_RED, None);
+            dl.circle(rx + rw - bw, ry + rh - 23.0, 3.5, TEXT_PRIMARY);
+            dl.text(rx + rw - bw + 8.0, ry + rh - 32.0, 17.0, TEXT_PRIMARY, true, live_lbl);
         } else if item.is_mix {
-            let bw = measure_text(mix_lbl, 20.0, true) + 20.0;
-            dl.rounded_rect(rx + rw - bw - 12.0, ry + rh - 42.0, bw, 30.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(rx + rw - bw - 2.0, ry + rh - 37.0, 20.0, TEXT_PRIMARY, true, mix_lbl);
+            let bw = measure_text(mix_lbl, 17.0, true) + 18.0;
+            dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 36.0, bw, 26.0, 6.0, BG_BADGE_DURATION, None);
+            dl.text(rx + rw - bw - 1.0, ry + rh - 32.0, 17.0, TEXT_PRIMARY, true, mix_lbl);
         } else if let Some(ref dur) = item.duration_text {
-            let bw = measure_text(dur, 22.0, true) + 20.0;
-            dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 42.0, bw, 32.0, 6.0, BG_BADGE_DURATION, None);
-            dl.text(rx + rw - bw, ry + rh - 37.0, 22.0, TEXT_PRIMARY, true, dur);
+            if !dur.is_empty() {
+                let bw = measure_text(dur, 18.0, true) + 16.0;
+                dl.rounded_rect(rx + rw - bw - 10.0, ry + rh - 36.0, bw, 26.0, 6.0, BG_BADGE_DURATION, None);
+                dl.text(rx + rw - bw - 2.0, ry + rh - 32.0, 18.0, TEXT_PRIMARY, true, dur);
+            }
         }
 
         // Crisp 4.5px pure white focus border (official YouTube TV style)
@@ -1656,20 +1766,35 @@ pub mod screens {
             dl.rounded_rect(rx, ry, rw, rh, 16.0, [0, 0, 0, 0], Some((4.5, FOCUS_RING)));
         }
 
-        // Clean left-aligned metadata under thumbnail (matches official YouTube TV 1:1)
-        let meta_y = y + h + 16.0;
-        let text_w = w - 8.0;
-        let (line1, line2) = wrap_two_lines(&item.title, 31.0, true, text_w);
-        dl.text_clipped(x, meta_y, 31.0, TEXT_PRIMARY, true, line1, text_w);
+        // 1:1 Official YouTube TV metadata: circular channel avatar (r=18px, 36x36) + 2-line 24px bold title
+        let meta_y = y + h + 14.0;
+        let av_r = 18.0_f32;
+        let av_cx = x + av_r;
+        let av_cy = meta_y + av_r + 2.0;
+        let av_seed = item.channel_name.bytes().fold(1usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
+        dl.circle(av_cx, av_cy, av_r, account_avatar_color(av_seed, &item.channel_name));
+        let av_init = item.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
+        let av_iw = measure_text(&av_init, 17.0, true);
+        dl.text(av_cx - av_iw * 0.5, av_cy - 9.0, 17.0, TEXT_PRIMARY, true, av_init);
+        if item.channel_avatar_url.is_some() {
+            if let Some(ref cid) = item.channel_id {
+                dl.image(format!("av:{}", cid), x, meta_y + 2.0, av_r * 2.0, av_r * 2.0, av_r);
+            }
+        }
+
+        let text_x = x + av_r * 2.0 + 12.0;
+        let text_w = (w - (av_r * 2.0 + 16.0)).max(80.0);
+        let (line1, line2) = wrap_two_lines(&item.title, 24.0, true, text_w);
+        dl.text_clipped(text_x, meta_y, 24.0, TEXT_PRIMARY, true, line1, text_w);
         let sub_y = if !line2.is_empty() {
-            dl.text_clipped(x, meta_y + 37.0, 31.0, TEXT_PRIMARY, true, line2, text_w);
-            meta_y + 78.0
+            dl.text_clipped(text_x, meta_y + 29.0, 24.0, TEXT_PRIMARY, true, line2, text_w);
+            meta_y + 62.0
         } else {
-            meta_y + 42.0
+            meta_y + 34.0
         };
 
         if !item.channel_name.is_empty() {
-            dl.text_clipped(x, sub_y, 25.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
+            dl.text_clipped(text_x, sub_y, 19.0, TEXT_SECONDARY, false, &item.channel_name, text_w);
         }
         let mut stats = String::new();
         if let Some(ref v) = item.views_text { stats.push_str(v); }
@@ -1678,7 +1803,7 @@ pub mod screens {
             stats.push_str(p);
         }
         if !stats.is_empty() {
-            dl.text_clipped(x, sub_y + 30.0, 24.0, TEXT_SECONDARY, false, stats, text_w);
+            dl.text_clipped(text_x, sub_y + 24.0, 18.0, TEXT_MUTED, false, stats, text_w);
         }
     }
 
@@ -1843,21 +1968,22 @@ pub mod screens {
         let rx = left + kb_w + 40.0;
         dl.text(rx, 148.0, 26.0, TEXT_PRIMARY, true, "Результаты поиска");
         if let Some(shelf) = feed.shelves.first() {
+            let cols = 3usize;
             let focused_row = match nav.focus {
-                FocusZone::SearchResult { index } => index / 2,
+                FocusZone::SearchResult { index } => index / cols,
                 _ => 0,
             };
             let scroll_row = focused_row.saturating_sub(1);
-            let skip_items = scroll_row * 2;
-            let col_gap = 24.0;
-            let avail_w = (LOGICAL_WIDTH - 48.0 - rx).max(600.0);
-            let sr_w = ((avail_w - col_gap) * 0.5).min(480.0);
+            let skip_items = scroll_row * cols;
+            let col_gap = 20.0;
+            let avail_w = (LOGICAL_WIDTH - 48.0 - rx).max(660.0);
+            let sr_w = ((avail_w - col_gap * 2.0) / 3.0).min(380.0);
             let sr_h = (sr_w * 9.0 / 16.0).round();
-            let row_step = sr_h + 162.0;
-            for (vis_i, item) in shelf.items.iter().skip(skip_items).take(4).enumerate() {
+            let row_step = sr_h + 136.0;
+            for (vis_i, item) in shelf.items.iter().skip(skip_items).take(6).enumerate() {
                 let abs_i = skip_items + vis_i;
-                let col_i = vis_i % 2;
-                let row_i = vis_i / 2;
+                let col_i = vis_i % cols;
+                let row_i = vis_i / cols;
                 let cx = rx + (col_i as f32) * (sr_w + col_gap);
                 let cy = 196.0 + (row_i as f32) * row_step;
                 let focused = matches!(nav.focus, FocusZone::SearchResult { index } if index == abs_i);
@@ -2796,5 +2922,123 @@ mod p1b_ui_tests {
             measure_text(&l2, 32.0, true),
             max_w
         );
+    }
+}
+
+#[cfg(test)]
+mod p2_ui_tests {
+    use super::*;
+    use crate::navigation::{FocusZone, NavigationState, RemoteKey};
+    use crate::renderer::{DrawCmd, DrawList};
+    use rusttube_core::models::{FeedPage, NavSection, Shelf, SubscribedChannel, VideoItem};
+
+    #[test]
+    fn test_home_has_no_searchbar_and_up_stays_on_chips_or_shelf0() {
+        let mut nav = NavigationState::default();
+        // With chips: Up from shelf 0 goes to CategoryChips, second Up stays on CategoryChips
+        nav.handle_key(RemoteKey::Up, 3, &[4, 4], 0);
+        assert_eq!(nav.focus, FocusZone::CategoryChips { index: 0 });
+        nav.handle_key(RemoteKey::Up, 3, &[4, 4], 0);
+        assert_eq!(nav.focus, FocusZone::CategoryChips { index: 0 });
+
+        // Without chips: Up from shelf 0 stays on shelf 0 (never enters SearchBar)
+        let mut nav2 = NavigationState::default();
+        nav2.handle_key(RemoteKey::Up, 0, &[4, 4], 0);
+        assert_eq!(nav2.focus, FocusZone::ShelfCard { shelf: 0, card: 0 });
+    }
+
+    #[test]
+    fn test_cobalt_home_grid_fits_two_full_shelves_and_avatars() {
+        assert_eq!(theme::CARD_W, 432.0);
+        assert_eq!(theme::CARD_H, 243.0);
+        assert_eq!(theme::CARD_GAP, 28.0);
+        assert_eq!(theme::SHELF_STEP_Y, 408.0);
+
+        let mut dl = DrawList::default();
+        let nav = NavigationState::default();
+        let cfg = AppConfig::default();
+        let mk = |id: &str, cid: &str| VideoItem {
+            video_id: id.into(),
+            title: "Длинное название видео для проверки переноса в две строки на ТВ".into(),
+            channel_name: "Канал Тест".into(),
+            channel_id: Some(cid.into()),
+            channel_avatar_url: Some("https://yt3.ggpht.com/av.jpg".into()),
+            thumbnail_url: "https://i.ytimg.com/vi/x/hqdefault.jpg".into(),
+            duration_text: Some("10:00".into()),
+            duration_secs: Some(600),
+            views_text: Some("100 тыс. просмотров".into()),
+            published_text: Some("1 день назад".into()),
+            is_live: false,
+            is_short: false,
+            is_mix: false,
+            playlist_id: None,
+            watched_progress: 0.0,
+            badges: Vec::new(),
+            feedback_token: None,
+        };
+        let feed = FeedPage {
+            chips: vec![rusttube_core::models::CategoryChip { title: "Все".into(), browse_params: None, selected: true }],
+            shelves: vec![
+                Shelf { id: "s1".into(), title: "Полка 1".into(), subtitle: None, items: vec![mk("v1", "UC1"), mk("v2", "UC2"), mk("v3", "UC3"), mk("v4", "UC4")], continuation_token: None },
+                Shelf { id: "s2".into(), title: "Полка 2".into(), subtitle: None, items: vec![mk("v5", "UC5"), mk("v6", "UC6")], continuation_token: None },
+            ],
+            subscribed_channels: vec![],
+            continuation_token: None,
+        };
+        screens::build_frame(&mut dl, &nav, &cfg, &feed, "", None, &screens::FrameExtra::default());
+        let has_av = dl.commands.iter().any(|c| matches!(c, DrawCmd::Image { key, .. } if key == "av:UC1"));
+        assert!(has_av, "Home video card must draw circular channel avatar av:<cid>");
+        let has_search_pill = dl.commands.iter().any(|c| matches!(c, DrawCmd::Text { text, .. } if text == "Поиск на YouTube"));
+        assert!(!has_search_pill, "Home screen must not draw top SearchBar pill");
+    }
+
+    #[test]
+    fn test_subscriptions_channel_strip_and_shorts_five_buttons() {
+        let mut dl = DrawList::default();
+        let mut nav = NavigationState::default();
+        nav.active_section = NavSection::Subscriptions;
+        nav.screen = navigation::ActiveScreen::Browse(NavSection::Subscriptions);
+        let cfg = AppConfig::default();
+        let feed = FeedPage {
+            chips: vec![],
+            shelves: vec![],
+            subscribed_channels: vec![
+                SubscribedChannel { channel_id: "UC_A".into(), name: "Канал Альфа".into(), avatar_url: Some("https://yt3.ggpht.com/a.jpg".into()) },
+                SubscribedChannel { channel_id: "UC_B".into(), name: "Канал Бета".into(), avatar_url: None },
+            ],
+            continuation_token: None,
+        };
+        screens::build_frame(&mut dl, &nav, &cfg, &feed, "", None, &screens::FrameExtra::default());
+        assert!(dl.commands.iter().any(|c| matches!(c, DrawCmd::Image { key, .. } if key == "av:UC_A")));
+
+        // Shorts 5-button stack + progress bar
+        let mut dl_s = DrawList::default();
+        let item = VideoItem {
+            video_id: "sh1".into(),
+            title: "Короткое видео Shorts".into(),
+            channel_name: "Автор".into(),
+            channel_id: Some("UC_S".into()),
+            channel_avatar_url: Some("https://yt3.ggpht.com/s.jpg".into()),
+            thumbnail_url: String::new(),
+            duration_text: None,
+            duration_secs: Some(60),
+            views_text: Some("120 тыс. просмотров".into()),
+            published_text: None,
+            is_live: false,
+            is_short: true,
+            is_mix: false,
+            playlist_id: None,
+            watched_progress: 0.0,
+            badges: Vec::new(),
+            feedback_token: None,
+        };
+        panels::draw_shorts_overlay(&mut dl_s, &item, 0, 5, true, false, false, false, 15.0, 60.0, Some(2));
+        for lbl in ["Нравится", "Не нравится", "Комментарии", "Субтитры", "Канал"] {
+            assert!(
+                dl_s.commands.iter().any(|c| matches!(c, DrawCmd::Text { text, .. } if text == lbl)),
+                "Shorts overlay missing button label: {}",
+                lbl
+            );
+        }
     }
 }

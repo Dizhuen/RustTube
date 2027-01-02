@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Automated visual parity verification script comparing rendered RustTube 1080p frames
-against official YouTube for TV (Cobalt) design specs (v0.6.0)."""
+against official YouTube for TV (Cobalt) design specs (P2 1:1 parity)."""
 import os, sys
 from PIL import Image
 
@@ -42,16 +42,18 @@ check("Account Picker focused purple avatar", acc_purple > 20000, f"purple_px={a
 guest_pill = count_color(im, (820, 855, 1100, 915), (0x22, 0x26, 0x2E), tol=15)
 check("Account Picker guest pill button", guest_pill > 8000, f"pill_px={guest_pill}")
 
-# 3. Home collapsed screen parity (1:1 official YouTube TV)
+# 3. Home collapsed screen parity (1:1 official YouTube TV Cobalt 432x243 grid, no top SearchBar)
 im = Image.open(os.path.join(DIR, "02_home.png"))
 bg_px = im.getpixel((1900, 1060))[:3]
 check("Home #0F0F0F canvas", bg_px == (0x0F, 0x0F, 0x0F), f"rgb={bg_px}")
 top_red = count_color(im, (1680, 40, 1760, 96), (255, 0, 0), tol=25)
 check("Home top-right YouTube SVG badge", top_red > 500, f"red_px={top_red}")
-focus_white = count_color(im, (115, 165, 675, 485), (255, 255, 255), tol=15)
-check("Home focused card 4.5px white ring", focus_white > 4000, f"white_px={focus_white}")
-search_pill = count_color(im, (124, 40, 684, 96), (0x22, 0x26, 0x2E), tol=12)
-check("Home top Search pill", search_pill > 20000, f"pill_px={search_pill}")
+focus_white = count_color(im, (115, 160, 570, 430), (255, 255, 255), tol=15)
+check("Home focused card 432x243 white ring", focus_white > 3500, f"white_px={focus_white}")
+chips_white = count_color(im, (120, 32, 420, 92), (241, 241, 241), tol=15)
+check("Home top category chips bar (no Search pill)", chips_white > 2000, f"chips_px={chips_white}")
+shelf2_text = count_color(im, (120, 560, 1850, 860), (241, 241, 241), tol=30)
+check("Home second shelf visible (408px Cobalt pitch)", shelf2_text > 3000, f"shelf2_px={shelf2_text}")
 sidebar_icons = count_color(im, (20, 120, 76, 660), (180, 180, 180), tol=90)
 check("Home left collapsed sidebar SVG icons", sidebar_icons > 900, f"icon_px={sidebar_icons}")
 
@@ -113,10 +115,14 @@ check("Channel official Subscribe pill button", chan_sub_btn > 8000, f"btn_px={c
 check("Channel active tab white underline indicator", chan_tab_ind > 250, f"ind_px={chan_tab_ind}")
 check("Channel focused video card white ring", chan_focus_ring > 4000, f"ring_px={chan_focus_ring}")
 
-# 12. Shorts player parity
+# 12. Shorts player parity (1:1 YouTube TV 5-button stack + red progress bar)
 im = Image.open(os.path.join(DIR, "11_shorts.png"))
-shorts_actions = count_color(im, (1740, 440, 1850, 830), (33, 33, 33), tol=18)
-check("Shorts right action buttons column", shorts_actions > 8000, f"actions_px={shorts_actions}")
+shorts_rail_dark = count_color(im, (1290, 420, 1440, 960), (40, 40, 40), tol=20)
+shorts_rail_focus = count_color(im, (1290, 420, 1440, 960), (241, 241, 241), tol=20)
+shorts_red_bar = count_color(im, (650, 1020, 1270, 1075), (255, 0, 0), tol=25)
+check("Shorts 5-button vertical action stack", shorts_rail_dark > 5000, f"rail_px={shorts_rail_dark}")
+check("Shorts focused circular action button", shorts_rail_focus > 4000, f"focus_px={shorts_rail_focus}")
+check("Shorts bottom red 4px progress bar", shorts_red_bar > 500, f"red_px={shorts_red_bar}")
 
 # 13. Playlist screen parity (1:1 YouTube TV Cobalt 2-column layout)
 im = Image.open(os.path.join(DIR, "12_playlist.png"))
@@ -129,6 +135,14 @@ check("Playlist ambient gradient backdrop", pl_ambient > 15000, f"ambient_px={pl
 check("Playlist focused Play All pill button", pl_play_btn > 18000, f"btn_px={pl_play_btn}")
 check("Playlist right column track rows", pl_tracks_text > 5000, f"text_px={pl_tracks_text}")
 check("Playlist track LIVE red badge", pl_live_badge > 800, f"live_px={pl_live_badge}")
+
+# 14. Subscriptions screen parity (top circular channel strip + video shelves)
+im = Image.open(os.path.join(DIR, "13_subscriptions.png"))
+check("Subscriptions resolution", im.size == (1920, 1080), f"{im.size}")
+subs_focus_ring = count_color(im, (115, 36, 250, 160), (255, 255, 255), tol=15)
+subs_shelf = count_color(im, (120, 210, 1850, 620), (241, 241, 241), tol=30)
+check("Subscriptions top channel strip white focus ring", subs_focus_ring > 800, f"ring_px={subs_focus_ring}")
+check("Subscriptions video shelves below channel strip", subs_shelf > 5000, f"shelf_px={subs_shelf}")
 
 failed = [c for c in checks if c[0] == "FAIL"]
 print(f"\nVisual Parity Audit: {len(checks) - len(failed)}/{len(checks)} PASSED")

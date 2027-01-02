@@ -27,6 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Generate Roboto font atlas & official YouTube SVG icon atlas
         run: |
           sudo apt-get update
@@ -34,10 +36,11 @@ jobs:
           mkdir -p assets/icons artifacts_check
           python3 scripts/gen_font_atlas.py
           python3 scripts/gen_icon_atlas.py
-      - name: Run unit tests, self-test, release script tests, and 1080p visual parity audit
+      - name: Run unit tests, clippy, self-test, release script tests, and 1080p visual parity audit
         run: |
           python3 scripts/compute_release_version.py --self-test
           cargo test --workspace
+          cargo clippy --workspace --all-targets
           cargo run --release --bin rusttube -- --self-test
           cargo run --release --bin rusttube -- --render-screens artifacts_check/screens
           python3 scripts/verify_ui_parity.py artifacts_check/screens

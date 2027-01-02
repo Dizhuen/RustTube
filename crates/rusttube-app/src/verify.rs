@@ -3,7 +3,12 @@ use crate::*;
 /// Deterministic fixture strictly for offline CI `--self-test` and `--render-screens` visual parity audit.
 pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
     FeedPage {
-        chips: vec![],
+        chips: vec![
+            rusttube_core::models::CategoryChip { title: "Все".into(), browse_params: None, selected: true },
+            rusttube_core::models::CategoryChip { title: "Игры".into(), browse_params: None, selected: false },
+            rusttube_core::models::CategoryChip { title: "Музыка".into(), browse_params: None, selected: false },
+            rusttube_core::models::CategoryChip { title: "Космос".into(), browse_params: None, selected: false },
+        ],
         shelves: vec![
             Shelf {
                 id: "recommended".into(),
@@ -64,6 +69,24 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                         playlist_id: None,
                         watched_progress: 0.35,
                         badges: vec!["4K".into()], feedback_token: None,
+                    },
+                    VideoItem {
+                        video_id: "vid3b".into(),
+                        title: "Rust на телевизоре LG webOS — нативный клиент 60 FPS".into(),
+                        channel_name: "RustTube Dev".into(),
+                        channel_id: Some("UC_rtdev".into()),
+                        channel_avatar_url: None,
+                        thumbnail_url: String::new(),
+                        duration_text: Some("14:22".into()),
+                        duration_secs: Some(862),
+                        views_text: Some("52 тыс. просмотров".into()),
+                        published_text: Some("3 часа назад".into()),
+                        is_live: false,
+                        is_short: false,
+                        is_mix: false,
+                        playlist_id: None,
+                        watched_progress: 0.0,
+                        badges: vec![], feedback_token: None,
                     },
                 ],
             },
@@ -130,6 +153,12 @@ pub(crate) fn ci_verification_fixture(_cfg: &AppConfig) -> FeedPage {
                 ],
             },
         ],
+        subscribed_channels: vec![
+            rusttube_core::models::SubscribedChannel { channel_id: "UC_cosmos".into(), name: "Космос Просто".into(), avatar_url: None },
+            rusttube_core::models::SubscribedChannel { channel_id: "UC_corridor".into(), name: "Corridor Crew".into(), avatar_url: None },
+            rusttube_core::models::SubscribedChannel { channel_id: "UC_lofi".into(), name: "Lofi Girl".into(), avatar_url: None },
+            rusttube_core::models::SubscribedChannel { channel_id: "UC_banana".into(), name: "Banana".into(), avatar_url: None },
+        ],
         continuation_token: None,
     }
 }
@@ -159,7 +188,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     let extra = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         ..FrameExtra::default()
     };
     let mut dl = DrawList::default();
@@ -273,7 +302,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
         device_code: Some(&dc),
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         ..FrameExtra::default()
     };
     build_frame(&mut dl, &nav_acc, cfg, &feed, "", None, &extra_qr);
@@ -295,7 +324,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         show_up_next: false,
         up_next_idx: 0,
         autoplay_countdown: None,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         buffered_secs: 690.0,
         is_liked: false,
         is_disliked: false,
@@ -306,7 +335,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     let extra_panel = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         panel_data: Some(panel_settings),
         ..FrameExtra::default()
     };
@@ -329,7 +358,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         show_up_next: false,
         up_next_idx: 0,
         autoplay_countdown: None,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         buffered_secs: 690.0,
         is_liked: false,
         is_disliked: false,
@@ -340,7 +369,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     let extra_desc = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         panel_data: Some(panel_desc),
         ..FrameExtra::default()
     };
@@ -394,7 +423,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     let extra_ch = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         channel: Some(&sample_channel),
         channel_tab: 0,
         is_channel_subscribed: false,
@@ -425,7 +454,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     let extra_pl = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         playlist: Some(&sample_playlist),
         playlist_idx: 0,
         playlist_action_focus: Some(0),
@@ -455,19 +484,30 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         watched_progress: 0.0,
         badges: vec![], feedback_token: None,
     }];
+    nav_sh.focus = FocusZone::ShortsRail { index: 2 };
     let extra_sh = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
         accounts: &sample_accounts,
-        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        backend_name: "Starfish HW (H.264/AAC)",
         shorts_items: &sample_shorts,
         shorts_idx: 0,
         shorts_liked: true,
+        shorts_pos_secs: 24.0,
+        shorts_len_secs: 58.0,
         ..FrameExtra::default()
     };
     build_frame(&mut dl, &nav_sh, cfg, &feed, "", None, &extra_sh);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("11_shorts.png")).unwrap();
 
-    println!("Rendered 13 verification screens to {}", out_dir.display());
+    // 13. Subscriptions screen with top horizontal channel strip
+    let mut nav_subs = NavigationState::default();
+    nav_subs.active_section = NavSection::Subscriptions;
+    nav_subs.screen = ActiveScreen::Browse(NavSection::Subscriptions);
+    nav_subs.focus = FocusZone::CategoryChips { index: 0 };
+    build_frame(&mut dl, &nav_subs, cfg, &feed, "", None, &extra);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("13_subscriptions.png")).unwrap();
+
+    println!("Rendered 14 verification screens to {}", out_dir.display());
 }
 
 pub(crate) fn run_self_test(cfg: &AppConfig) {

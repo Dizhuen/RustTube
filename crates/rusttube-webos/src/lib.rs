@@ -2,7 +2,6 @@
 //! (pre-baked 9-slice circle/corner atlas eliminating Mali-450 SDF sqrt(), 1 glBufferData/frame,
 //! branchless shaders, frustum culling, GL state cache, SVG icon atlas, Roboto font atlas) & Magic Remote keymap.
 
-pub mod ndl;
 pub mod starfish;
 use rusttube_core::cache::ByteBoundedLru;
 use rusttube_core::error::{Error, Result};
@@ -23,13 +22,23 @@ pub mod keymap {
     pub const WEBOS_KEY_EXIT: i32 = 1001;
     pub fn is_exit_keycode(sym: i32, webos_runtime: bool) -> bool { sym == WEBOS_KEY_EXIT || sym == 0x4000_010F || sym == 0x4000_010D || (webos_runtime && sym == 27) }
     pub fn is_exit_scancode(scancode: i32, webos_runtime: bool) -> bool { scancode == WEBOS_KEY_EXIT || (webos_runtime && scancode == 41) }
+    pub fn is_webos_key_event_abi(raw: &[u8; 64], webos_abi: bool) -> bool {
+        if webos_abi {
+            return true;
+        }
+        let state_valid = raw[16] == 0 || raw[16] == 1;
+        let pad_zero = raw[18] == 0 && raw[19] == 0;
+        let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
+        let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        state_valid && pad_zero && (sym_webos != 0 || (raw[16] == 1 && sc_webos != 0))
+    }
+
     pub fn decode_sdl_keydown_event(raw: &[u8; 64], webos_abi: bool) -> Option<crate::PlatformEvent> {
         let sc_webos = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
         let sym_webos = i32::from_ne_bytes([raw[24], raw[25], raw[26], raw[27]]);
         let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
         let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
-        let looks_like_webos_abi = raw[16] == 1 && raw[18] == 0 && raw[19] == 0;
-        let is_webos = webos_abi || looks_like_webos_abi;
+        let is_webos = is_webos_key_event_abi(raw, webos_abi);
         if is_webos {
             if is_exit_keycode(sym_webos, is_webos) || is_exit_scancode(sc_webos, is_webos) {
                 return Some(crate::PlatformEvent::Quit);
@@ -109,8 +118,7 @@ pub mod keymap {
         let sc_std = i32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
         let sym_std = i32::from_ne_bytes([raw[20], raw[21], raw[22], raw[23]]);
 
-        let looks_like_webos_abi = (raw[16] == 1 || raw[16] == 0) && raw[18] == 0 && raw[19] == 0 && (raw[24] != 0 || raw[20] != 0);
-        if webos_abi || looks_like_webos_abi {
+        if is_webos_key_event_abi(raw, webos_abi) {
             if let Some(k) = map_sdl_keycode(sym_webos).or_else(|| map_sdl_scancode(sc_webos)) {
                 return Some((k, raw[17] != 0));
             }
@@ -1411,5 +1419,41 @@ mod p0_webos_tests {
         let mut raw2 = [0u8; 64];
         raw2[20..24].copy_from_slice(&0x4000_010Fi32.to_ne_bytes());
         assert_eq!(keymap::decode_sdl_keydown_event(&raw2, false), Some(PlatformEvent::Quit));
+    }
+
+    #[test]
+    fn test_is_webos_key_event_abi_unified_keydown_keyup() {
+        use super::keymap::*;
+        use rusttube_ui::navigation::RemoteKey;
+
+        // webOS ABI: KeyDown (state=1 at byte 16) and KeyUp (state=0 at byte 16)
+        let mut raw_webos_down = [0u8; 64];
+        raw_webos_down[16] = 1;
+        raw_webos_down[20..24].copy_from_slice(&40i32.to_ne_bytes());
+        raw_webos_down[24..28].copy_from_slice(&13i32.to_ne_bytes());
+        let mut raw_webos_up = raw_webos_down;
+        raw_webos_up[16] = 0;
+
+        assert!(is_webos_key_event_abi(&raw_webos_down, true));
+        assert!(is_webos_key_event_abi(&raw_webos_up, true));
+        assert!(is_webos_key_event_abi(&raw_webos_down, false));
+        assert!(is_webos_key_event_abi(&raw_webos_up, false));
+        assert_eq!(decode_sdl_keydown_event(&raw_webos_down, false), Some(PlatformEvent::Key(RemoteKey::Select)));
+        assert_eq!(decode_sdl_keydown(&raw_webos_up, false), Some(RemoteKey::Select));
+        assert_eq!(decode_sdl_keydown_event(&raw_webos_down, true), Some(PlatformEvent::Key(RemoteKey::Select)));
+        assert_eq!(decode_sdl_keydown(&raw_webos_up, true), Some(RemoteKey::Select));
+
+        // Standard SDL ABI: KeyDown (state=1 at byte 12) and KeyUp (state=0 at byte 12)
+        let mut raw_std_down = [0u8; 64];
+        raw_std_down[12] = 1;
+        raw_std_down[16..20].copy_from_slice(&40i32.to_ne_bytes());
+        raw_std_down[20..24].copy_from_slice(&13i32.to_ne_bytes());
+        let mut raw_std_up = raw_std_down;
+        raw_std_up[12] = 0;
+
+        assert!(!is_webos_key_event_abi(&raw_std_down, false));
+        assert!(!is_webos_key_event_abi(&raw_std_up, false));
+        assert_eq!(decode_sdl_keydown_event(&raw_std_down, false), Some(PlatformEvent::Key(RemoteKey::Select)));
+        assert_eq!(decode_sdl_keydown(&raw_std_up, false), Some(RemoteKey::Select));
     }
 }

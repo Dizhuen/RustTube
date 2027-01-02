@@ -710,7 +710,10 @@ impl ThumbnailLoader {
 
     pub(crate) fn enqueue_video_items(&self, items: &[VideoItem], queued: &mut HashSet<String>) {
         let mut jobs = Vec::new();
-        for item in items {
+        for (idx, item) in items.iter().enumerate() {
+            if jobs.len() >= 96 {
+                break;
+            }
             if !item.thumbnail_url.is_empty() && queued.insert(item.video_id.clone()) {
                 jobs.push(ThumbJob {
                     key: item.video_id.clone(),
@@ -719,6 +722,20 @@ impl ThumbnailLoader {
                     max_h: 180,
                     corner_radius: Some(10.0),
                 });
+            }
+            if idx < 12 && jobs.len() < 96 {
+                if let (Some(ref cid), Some(ref av_url)) = (&item.channel_id, &item.channel_avatar_url) {
+                    let av_key = format!("av:{}", cid);
+                    if !av_url.is_empty() && queued.insert(av_key.clone()) {
+                        jobs.push(ThumbJob {
+                            key: av_key,
+                            url: av_url.clone(),
+                            max_w: 64,
+                            max_h: 64,
+                            corner_radius: Some(32.0),
+                        });
+                    }
+                }
             }
         }
         if jobs.is_empty() {
@@ -751,7 +768,24 @@ impl ThumbnailLoader {
             }
         }
         let mut jobs = Vec::with_capacity(ordered.len().min(96));
-        for item in ordered {
+        for ch in feed.subscribed_channels.iter().take(16) {
+            if jobs.len() >= 96 {
+                break;
+            }
+            if let Some(ref av_url) = ch.avatar_url {
+                let av_key = format!("av:{}", ch.channel_id);
+                if !av_url.is_empty() && queued.insert(av_key.clone()) {
+                    jobs.push(ThumbJob {
+                        key: av_key,
+                        url: av_url.clone(),
+                        max_w: 64,
+                        max_h: 64,
+                        corner_radius: Some(32.0),
+                    });
+                }
+            }
+        }
+        for (idx, item) in ordered.into_iter().enumerate() {
             if jobs.len() >= 96 {
                 break;
             }
@@ -763,6 +797,20 @@ impl ThumbnailLoader {
                     max_h: 180,
                     corner_radius: Some(10.0),
                 });
+            }
+            if idx < 12 && jobs.len() < 96 {
+                if let (Some(ref cid), Some(ref av_url)) = (&item.channel_id, &item.channel_avatar_url) {
+                    let av_key = format!("av:{}", cid);
+                    if !av_url.is_empty() && queued.insert(av_key.clone()) {
+                        jobs.push(ThumbJob {
+                            key: av_key,
+                            url: av_url.clone(),
+                            max_w: 64,
+                            max_h: 64,
+                            corner_radius: Some(32.0),
+                        });
+                    }
+                }
             }
         }
         if jobs.is_empty() {

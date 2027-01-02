@@ -883,6 +883,36 @@ impl InnerTubeClient {
         Err(Error::Api(format!("No search results for {}", query)))
     }
 
+    pub fn search_continuation(&self, token: &str) -> Result<FeedPage> {
+        let order = if self.is_signed_in() {
+            [ClientProfile::TvHtml5, ClientProfile::Web]
+        } else {
+            [ClientProfile::Web, ClientProfile::TvHtml5]
+        };
+        for profile in order {
+            if let Ok(root) = self.post("search", profile, vec![("continuation", JsonValue::String(token.into()))]) {
+                let mut feed = parse_feed_page(&root);
+                if feed.shelves.is_empty() {
+                    let mut loose = Vec::new();
+                    collect_videos(&root, &mut loose);
+                    if !loose.is_empty() {
+                        feed.shelves.push(Shelf {
+                            id: "search_continuation".into(),
+                            title: String::new(),
+                            subtitle: None,
+                            items: loose,
+                            continuation_token: None,
+                        });
+                    }
+                }
+                if !feed.shelves.is_empty() {
+                    return Ok(feed);
+                }
+            }
+        }
+        Err(Error::Api("No search continuation results".into()))
+    }
+
     pub fn browse_continuation(&self, token: &str) -> Result<FeedPage> {
         let root = self.post("browse", ClientProfile::TvHtml5, vec![("continuation", JsonValue::String(token.into()))])
             .or_else(|_| self.post("browse", ClientProfile::Web, vec![("continuation", JsonValue::String(token.into()))]))?;

@@ -10,10 +10,9 @@ name = "rusttube"
 path = "src/main.rs"
 
 [features]
-default = ["sponsorblock", "subtitles", "webos-ndl"]
+default = ["sponsorblock", "subtitles"]
 sponsorblock = ["dep:rusttube-sponsorblock"]
 subtitles = ["dep:rusttube-subtitles"]
-webos-ndl = []
 
 [dependencies]
 rusttube-core = { path = "../rusttube-core" }

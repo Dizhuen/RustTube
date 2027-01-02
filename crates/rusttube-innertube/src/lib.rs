@@ -616,7 +616,7 @@ impl InnerTubeClient {
                 }
             }
             if !shelves.is_empty() {
-                return Ok(FeedPage { chips: Vec::new(), shelves, continuation_token: None });
+                return Ok(FeedPage { chips: Vec::new(), shelves, continuation_token: None, subscribed_channels: Vec::new() });
             }
         }
 
@@ -668,7 +668,7 @@ impl InnerTubeClient {
 
         // Subscriptions & Library for guests gracefully return empty FeedPage
         if matches!(section, NavSection::Subscriptions | NavSection::Library) && !self.is_signed_in() {
-            return Ok(FeedPage { chips: Vec::new(), shelves: Vec::new(), continuation_token: None });
+            return Ok(FeedPage { chips: Vec::new(), shelves: Vec::new(), continuation_token: None, subscribed_channels: Vec::new() });
         }
 
         // Anonymous guest Home / Topic hub fallback using real public YouTube channels (.Web profile)
@@ -695,7 +695,7 @@ impl InnerTubeClient {
                 }
             }
             if !shelves.is_empty() {
-                return Ok(FeedPage { chips: Vec::new(), shelves, continuation_token: None });
+                return Ok(FeedPage { chips: Vec::new(), shelves, continuation_token: None, subscribed_channels: Vec::new() });
             }
         }
 
@@ -1581,5 +1581,168 @@ mod p1b_innertube_tests {
         }"#;
         let root2 = JsonValue::parse(no_chat_json).expect("valid JSON");
         assert_eq!(find_live_chat_token_in_next(&root2), None);
+    }
+}
+
+#[cfg(test)]
+mod p2_innertube_tests {
+    use super::*;
+    use rusttube_core::http::{HttpClient, HttpRequest, HttpResponse};
+    use std::sync::{Arc, Mutex};
+
+    struct MockSearchContHttp {
+        last_body: Arc<Mutex<String>>,
+    }
+
+    impl HttpClient for MockSearchContHttp {
+        fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+            if let Some(ref b) = req.body {
+                if let Ok(mut g) = self.last_body.lock() {
+                    *g = String::from_utf8_lossy(b).into_owned();
+                }
+            }
+            let body = r#"{
+                "onResponseReceivedCommands": [
+                    {
+                        "appendContinuationItemsAction": {
+                            "continuationItems": [
+                                {
+                                    "videoRenderer": {
+                                        "videoId": "contVid0001",
+                                        "title": { "simpleText": "Результат пагинации 1" },
+                                        "ownerText": { "runs": [{ "text": "Канал Поиска", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCsearch001" } } }] },
+                                        "channelThumbnailSupportedRenderers": {
+                                            "channelThumbnailWithLinkRenderer": {
+                                                "thumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/av_search1.jpg" }] }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "continuationItemRenderer": {
+                                        "continuationEndpoint": {
+                                            "continuationCommand": { "token": "NEXT_SEARCH_PAGE_TOKEN_2" }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }"#;
+            Ok(HttpResponse {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn test_search_continuation_returns_next_page_and_token() {
+        let last_body = Arc::new(Mutex::new(String::new()));
+        let client = InnerTubeClient::new(
+            Arc::new(MockSearchContHttp { last_body: last_body.clone() }),
+            rusttube_core::i18n::Language::Ru,
+            "RU",
+        );
+        let page = client.search_continuation("TOKEN_PAGE_1").expect("search_continuation ok");
+        assert_eq!(page.shelves.len(), 1);
+        assert_eq!(page.shelves[0].items.len(), 1);
+        assert_eq!(page.shelves[0].items[0].video_id, "contVid0001");
+        assert_eq!(page.shelves[0].items[0].channel_avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_search1.jpg"));
+        assert_eq!(page.continuation_token.as_deref(), Some("NEXT_SEARCH_PAGE_TOKEN_2"));
+        let sent = last_body.lock().unwrap().clone();
+        assert!(sent.contains("TOKEN_PAGE_1"), "request body must include continuation token: {}", sent);
+    }
+
+    #[test]
+    fn test_extract_channel_avatar_url_all_renderers_and_subscriptions() {
+        let json = r#"{
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        {
+                            "shelfRenderer": {
+                                "title": { "simpleText": "Подписки" },
+                                "headerRenderer": {
+                                    "shelfHeaderRenderer": {
+                                        "avatarLockup": {
+                                            "avatarLockupRenderer": {
+                                                "title": { "simpleText": "Космос Просто" },
+                                                "thumbnail": { "thumbnails": [{ "url": "//yt3.ggpht.com/av_cosmos.jpg" }] },
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "UCcosmos001" } }
+                                            }
+                                        }
+                                    }
+                                },
+                                "content": {
+                                    "horizontalListRenderer": {
+                                        "items": [
+                                            {
+                                                "tileRenderer": {
+                                                    "contentId": "tileVid0001",
+                                                    "header": {
+                                                        "tileHeaderRenderer": {
+                                                            "thumbnail": { "thumbnails": [{ "url": "https://i.ytimg.com/vi/tileVid0001/mqdefault.jpg" }] },
+                                                            "channelThumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/av_tile.jpg" }] }
+                                                        }
+                                                    },
+                                                    "metadata": {
+                                                        "tileMetadataRenderer": {
+                                                            "title": { "simpleText": "Tile Video" },
+                                                            "lines": [{ "lineRenderer": { "items": [{ "lineItemRenderer": { "text": { "runs": [{ "text": "TileCh", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCtile001" } } }] } } }] } }]
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            {
+                                                "gridVideoRenderer": {
+                                                    "videoId": "gridVid0002",
+                                                    "title": { "simpleText": "Grid Video" },
+                                                    "shortBylineText": { "runs": [{ "text": "GridCh", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCgrid002" } } }] },
+                                                    "channelThumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/av_grid.jpg" }] }
+                                                }
+                                            },
+                                            {
+                                                "lockupViewModel": {
+                                                    "contentId": "lockVid0003",
+                                                    "metadata": {
+                                                        "lockupMetadataViewModel": {
+                                                            "title": { "content": "Lockup Video" },
+                                                            "image": {
+                                                                "decoratedAvatarViewModel": {
+                                                                    "avatar": { "avatarViewModel": { "image": { "sources": [{ "url": "https://yt3.ggpht.com/av_lockup.jpg" }] } } },
+                                                                    "rendererContext": { "commandContext": { "onTap": { "innertubeCommand": { "browseEndpoint": { "browseId": "UClock003" } } } } }
+                                                                }
+                                                            },
+                                                            "metadata": {
+                                                                "contentMetadataViewModel": {
+                                                                    "metadataRows": [{ "metadataParts": [{ "text": { "content": "LockCh" } }] }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let root = JsonValue::parse(json).expect("valid JSON");
+        let page = parser::parse_feed_page(&root);
+        assert_eq!(page.shelves.len(), 1);
+        let items = &page.shelves[0].items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].channel_avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_tile.jpg"));
+        assert_eq!(items[1].channel_avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_grid.jpg"));
+        assert_eq!(items[2].channel_avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_lockup.jpg"));
+        assert!(page.subscribed_channels.iter().any(|c| c.channel_id == "UCcosmos001" && c.avatar_url.as_deref() == Some("https://yt3.ggpht.com/av_cosmos.jpg")));
+        assert!(page.subscribed_channels.iter().any(|c| c.channel_id == "UCtile001"));
+        assert!(page.subscribed_channels.iter().any(|c| c.channel_id == "UClock003"));
     }
 }

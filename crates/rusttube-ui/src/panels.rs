@@ -327,18 +327,24 @@ pub fn draw_player_panel(
                 dl.text(px + 36.0, start_y + 20.0, 21.0, TEXT_SECONDARY, false, "Загрузка комментариев или комментарии отключены...");
             } else {
                 let scroll = pd.selected_idx.min(pd.comments.len().saturating_sub(1));
-                for (row, c) in pd.comments.iter().skip(scroll).take(6).enumerate() {
-                    let y = start_y + row as f32 * 142.0;
+                let mut cur_y = start_y;
+                for (row, c) in pd.comments.iter().skip(scroll).take(7).enumerate() {
+                    if cur_y > LOGICAL_HEIGHT - 80.0 {
+                        break;
+                    }
                     let focused = scroll + row == pd.selected_idx;
+                    let max_lines = if focused { 5 } else { 3 };
+                    let lines = wrap_lines_ellipsis(&c.text, 44, max_lines);
+                    let card_h = (58.0 + (lines.len().max(1) as f32) * 24.0).max(114.0);
                     let bg = if focused { BG_SURFACE_ELEVATED } else { BG_SURFACE };
                     let stroke = if focused { Some((2.0, FOCUS_RING)) } else { None };
-                    dl.rounded_rect(px + 28.0, y, pw - 56.0, 128.0, 12.0, bg, stroke);
+                    dl.rounded_rect(px + 28.0, cur_y, pw - 56.0, card_h, 12.0, bg, stroke);
                     let meta = format!("{} • {} • {}", truncate_str(&c.author, 24), c.published_text, c.likes_text);
-                    dl.text(px + 44.0, y + 16.0, 18.0, TEXT_SECONDARY, true, meta);
-                    let lines = wrap_lines_ellipsis(&c.text, 44, 3);
+                    dl.text(px + 44.0, cur_y + 16.0, 18.0, TEXT_SECONDARY, true, meta);
                     for (li, line) in lines.iter().enumerate() {
-                        dl.text(px + 44.0, y + 44.0 + li as f32 * 24.0, 19.0, TEXT_PRIMARY, false, line);
+                        dl.text(px + 44.0, cur_y + 44.0 + li as f32 * 24.0, 19.0, TEXT_PRIMARY, false, line);
                     }
+                    cur_y += card_h + 14.0;
                 }
             }
         }
@@ -1551,43 +1557,98 @@ pub fn draw_playlist_screen(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_shorts_overlay(
     dl: &mut DrawList,
     item: &VideoItem,
     idx: usize,
     total: usize,
     is_liked: bool,
+    is_disliked: bool,
+    subtitles_on: bool,
+    comments_open: bool,
+    pos_secs: f64,
+    len_secs: f64,
     focused_rail: Option<usize>,
 ) {
-    dl.gradient_rect(0.0, 780.0, LOGICAL_WIDTH, 300.0, 0.0, [0, 0, 0, 0], [0, 0, 0, 225]);
-    dl.rounded_rect(96.0, 846.0, 118.0, 34.0, 8.0, YT_RED, None);
-    dl.text(114.0, 853.0, 19.0, TEXT_PRIMARY, true, "SHORTS");
-    let hint = if focused_rail.is_some() {
-        "Влево — назад к видео  •  OK — выбрать"
+    // Subtle dark vignette at bottom (keeps 9:16 video plane x=656..1264 transparent above)
+    dl.gradient_rect(0.0, 740.0, LOGICAL_WIDTH, 340.0, 0.0, [0, 0, 0, 0], [0, 0, 0, 220]);
+
+    // Bottom-center thin red progress bar directly under 9:16 video plane (x=656, w=608, h=4)
+    let bar_x = 656.0_f32;
+    let bar_w = 608.0_f32;
+    let bar_y = 1068.0_f32;
+    let frac = if len_secs > 0.1 { (pos_secs / len_secs).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    dl.rounded_rect(bar_x, bar_y, bar_w, 4.0, 2.0, [0xFF, 0xFF, 0xFF, 0x45], None);
+    if frac > 0.005 {
+        dl.rounded_rect(bar_x, bar_y, (bar_w * frac).max(6.0), 4.0, 2.0, YT_RED, None);
+    }
+
+    // Bottom-left metadata column (x = 64..620, cleanly outside 9:16 video plane)
+    let lx = 64.0_f32;
+    let lw = 556.0_f32;
+    dl.rounded_rect(lx, 766.0, 112.0, 32.0, 8.0, YT_RED, None);
+    dl.text(lx + 16.0, 773.0, 18.0, TEXT_PRIMARY, true, "SHORTS");
+    dl.text(lx + 128.0, 773.0, 19.0, TEXT_SECONDARY, false, format!("{} / {}", idx + 1, total.max(1)));
+
+    // Circular channel avatar (r=22px) + channel name
+    let av_r = 22.0_f32;
+    let av_y = 816.0_f32;
+    let av_cx = lx + av_r;
+    let av_cy = av_y + av_r;
+    dl.circle(av_cx, av_cy, av_r, YT_RED);
+    let init = item.channel_name.chars().next().unwrap_or('Y').to_uppercase().to_string();
+    let iw = measure_text(&init, 20.0, true);
+    dl.text(av_cx - iw * 0.5, av_cy - 11.0, 20.0, TEXT_PRIMARY, true, init);
+    if item.channel_avatar_url.is_some() {
+        if let Some(ref cid) = item.channel_id {
+            dl.image(format!("av:{}", cid), lx, av_y, av_r * 2.0, av_r * 2.0, av_r);
+        }
+    }
+    dl.text_clipped(lx + av_r * 2.0 + 14.0, av_y + 10.0, 23.0, TEXT_PRIMARY, true, &item.channel_name, lw - 60.0);
+
+    // 2-line wrapped title + views + navigation hint
+    let (l1, l2) = wrap_two_lines_panel(&item.title, 26.0, true, lw);
+    dl.text_clipped(lx, 876.0, 26.0, TEXT_PRIMARY, true, &l1, lw);
+    let meta_y = if !l2.is_empty() {
+        dl.text_clipped(lx, 908.0, 26.0, TEXT_PRIMARY, true, &l2, lw);
+        948.0
     } else {
-        "Вверх/Вниз — переключить  •  Вправо — меню"
+        916.0
     };
-    dl.text(230.0, 853.0, 20.0, TEXT_SECONDARY, false, format!("{} / {}  •  {}", idx + 1, total.max(1), hint));
-    dl.text(96.0, 898.0, 30.0, TEXT_PRIMARY, true, truncate_str(&item.title, 62));
-    dl.text(96.0, 946.0, 22.0, TEXT_SECONDARY, false, &item.channel_name);
-    let ax = 1796.0;
-    let neutral_bg = [0x21, 0x21, 0x21, 200];
-    let actions = [
-        (IconKind::ThumbUp, is_liked),
-        (IconKind::ThumbDown, false),
-        (IconKind::Subtitles, false),
-        (IconKind::User, false),
+    if let Some(ref v) = item.views_text {
+        dl.text_clipped(lx, meta_y, 19.0, TEXT_SECONDARY, false, v, lw);
+    }
+    let hint = if focused_rail.is_some() {
+        "Влево — к видео  •  OK — выбрать"
+    } else {
+        "▲▼ переключить  •  ► действия"
+    };
+    dl.text_clipped(lx, 1024.0, 17.0, TEXT_MUTED, false, hint, lw);
+
+    // Right vertical stack of 5 circular YouTube TV buttons with labels
+    let ax = 1352.0_f32;
+    let neutral_bg = [0x21, 0x21, 0x21, 210];
+    let actions: [(IconKind, &str, bool); 5] = [
+        (IconKind::ThumbUp, "Нравится", is_liked),
+        (IconKind::ThumbDown, "Не нравится", is_disliked),
+        (IconKind::Playlist, "Комментарии", comments_open),
+        (IconKind::Subtitles, "Субтитры", subtitles_on),
+        (IconKind::User, "Канал", false),
     ];
-    for (i, (icon, active)) in actions.iter().enumerate() {
-        let ay = 492.0 + (i as f32) * 96.0;
+    for (i, &(icon, label, active)) in actions.iter().enumerate() {
+        let ay = 436.0 + (i as f32) * 114.0;
         let focused = focused_rail == Some(i);
         if focused {
-            dl.rounded_rect(ax - 42.0, ay - 42.0, 84.0, 84.0, 42.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
+            dl.rounded_rect(ax - 38.0, ay - 38.0, 76.0, 76.0, 38.0, [0, 0, 0, 0], Some((4.0, FOCUS_RING)));
         }
-        let bg = if focused { FOCUS_RING } else if *active { BG_CHIP_ACTIVE } else { neutral_bg };
-        let fg = if focused || *active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
-        dl.circle(ax, ay, 36.0, bg);
-        dl.icon(*icon, ax, ay, 30.0, fg);
+        let bg = if focused { FOCUS_RING } else if active { BG_CHIP_ACTIVE } else { neutral_bg };
+        let fg = if focused || active { TEXT_ON_LIGHT } else { TEXT_PRIMARY };
+        dl.circle(ax, ay, 32.0, bg);
+        dl.icon(icon, ax, ay, 28.0, fg);
+        let tw = measure_text(label, 16.0, focused);
+        let lcol = if focused { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        dl.text(ax - tw * 0.5, ay + 39.0, 16.0, lcol, focused, label);
     }
 }
 

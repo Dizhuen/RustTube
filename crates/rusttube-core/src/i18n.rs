@@ -44,7 +44,7 @@ pub const RU: Strings = Strings {
     settings_account: "Аккаунт", settings_sign_in: "Войти через youtube.com/activate",
     settings_language: "Язык интерфейса", settings_quality: "Качество видео по умолчанию",
     settings_sponsorblock: "SponsorBlock (пропуск интеграций)", settings_subtitles: "Субтитры",
-    settings_hw_accel: "Аппаратный декодер webOS (NDL)", settings_about: "О приложении RustTube",
+    settings_hw_accel: "Аппаратный декодер webOS (Starfish HW)", settings_about: "О приложении RustTube",
 };
 
 pub const EN: Strings = Strings {
@@ -61,7 +61,7 @@ pub const EN: Strings = Strings {
     settings_account: "Account", settings_sign_in: "Sign in via youtube.com/activate",
     settings_language: "Language", settings_quality: "Default video quality",
     settings_sponsorblock: "SponsorBlock", settings_subtitles: "Captions",
-    settings_hw_accel: "webOS Hardware Decoder (NDL)", settings_about: "About RustTube",
+    settings_hw_accel: "webOS Hardware Decoder (Starfish HW)", settings_about: "About RustTube",
 };
 
 pub fn strings(lang: Language) -> &'static Strings {

@@ -8,7 +8,8 @@ use rusttube_core::i18n::Language;
 use rusttube_core::json::JsonValue;
 use rusttube_core::models::{
     AudioStream, CaptionTrack, CategoryChip, ChannelPage, Chapter, CommentItem, FeedPage,
-    LiveBroadcastInfo, LiveChatMessage, PlaybackInfo, Playlist, Shelf, StoryboardSpec, VideoItem,
+    LiveBroadcastInfo, LiveChatMessage, PlaybackInfo, Playlist, Shelf, StoryboardSpec,
+    SubscribedChannel, VideoItem,
     VideoStream,
 };
 
@@ -61,6 +62,9 @@ fn extract_channel_avatar(node: &JsonValue) -> Option<String> {
         .or_else(|| node.path(&["decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
         .or_else(|| node.path(&["avatar", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
         .or_else(|| node.path(&["image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
+        .or_else(|| node.path(&["avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
+        .or_else(|| node.path(&["avatar"]).and_then(extract_largest_thumb))
+        .or_else(|| node.path(&["image"]).and_then(extract_largest_thumb))
 }
 
 fn extract_watched_progress(overlays: Option<&JsonValue>) -> f32 {
@@ -121,9 +125,100 @@ pub(crate) fn ensure_default_chips(feed: &mut FeedPage, lang: Language) {
     }
 }
 
+fn push_subscribed_channel(
+    out: &mut Vec<SubscribedChannel>,
+    channel_id: String,
+    name: String,
+    avatar_url: Option<String>,
+) {
+    if !channel_id.starts_with("UC") || name.trim().is_empty() {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|c| c.channel_id == channel_id) {
+        if existing.avatar_url.is_none() && avatar_url.is_some() {
+            existing.avatar_url = avatar_url;
+        }
+        return;
+    }
+    if out.len() < 24 {
+        out.push(SubscribedChannel { channel_id, name, avatar_url });
+    }
+}
+
+fn collect_subscribed_channels_depth(node: &JsonValue, out: &mut Vec<SubscribedChannel>, depth: usize) {
+    if depth >= MAX_WALK_DEPTH || out.len() >= 24 {
+        return;
+    }
+    match node {
+        JsonValue::Object(map) => {
+            if ad_filter::is_ad_node(node) {
+                return;
+            }
+            for key in ["channelRenderer", "gridChannelRenderer"] {
+                if let Some(cr) = map.get(key) {
+                    if let Some(cid) = cr.get("channelId").and_then(JsonValue::as_str) {
+                        let name = cr.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
+                        let av = cr.get("thumbnail").and_then(extract_largest_thumb);
+                        push_subscribed_channel(out, cid.to_string(), name, av);
+                    }
+                }
+            }
+            for key in ["avatarLockupRenderer", "avatarLockup"] {
+                if let Some(al) = map.get(key) {
+                    let cid = al
+                        .path(&["navigationEndpoint", "browseEndpoint", "browseId"])
+                        .or_else(|| al.path(&["onSelectCommand", "browseEndpoint", "browseId"]))
+                        .or_else(|| al.path(&["endpoint", "browseEndpoint", "browseId"]))
+                        .and_then(JsonValue::as_str)
+                        .filter(|id| id.starts_with("UC"));
+                    if let Some(cid) = cid {
+                        let name = al.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
+                        let av = al
+                            .get("thumbnail")
+                            .and_then(extract_largest_thumb)
+                            .or_else(|| extract_channel_avatar(al));
+                        push_subscribed_channel(out, cid.to_string(), name, av);
+                    }
+                }
+            }
+            if let Some(tile) = map.get("tileRenderer") {
+                if let Some(cid) = tile
+                    .path(&["onSelectCommand", "browseEndpoint", "browseId"])
+                    .and_then(JsonValue::as_str)
+                    .filter(|id| id.starts_with("UC"))
+                {
+                    let name = tile
+                        .path(&["metadata", "tileMetadataRenderer", "title"])
+                        .and_then(JsonValue::yt_text)
+                        .unwrap_or_default();
+                    let av = tile
+                        .path(&["header", "tileHeaderRenderer", "thumbnail"])
+                        .and_then(extract_largest_thumb)
+                        .or_else(|| tile.path(&["header", "tileHeaderRenderer"]).and_then(extract_channel_avatar));
+                    push_subscribed_channel(out, cid.to_string(), name, av);
+                }
+            }
+            for v in map.values() {
+                collect_subscribed_channels_depth(v, out, depth + 1);
+            }
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                collect_subscribed_channels_depth(item, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
     if root.get("error").is_some() {
-        return FeedPage { chips: Vec::new(), shelves: Vec::new(), continuation_token: None };
+        return FeedPage {
+            chips: Vec::new(),
+            shelves: Vec::new(),
+            continuation_token: None,
+            subscribed_channels: Vec::new(),
+        };
     }
     let container = ["continuationContents", "contents", "onResponseReceivedActions", "onResponseReceivedEndpoints", "onResponseReceivedCommands"]
         .iter()
@@ -154,8 +249,22 @@ pub fn parse_feed_page(root: &JsonValue) -> FeedPage {
             }
         }
     }
+    let mut subscribed_channels = Vec::new();
+    collect_subscribed_channels_depth(container, &mut subscribed_channels, 0);
+    for sh in &shelves {
+        for it in &sh.items {
+            if let Some(ref cid) = it.channel_id {
+                push_subscribed_channel(
+                    &mut subscribed_channels,
+                    cid.clone(),
+                    it.channel_name.clone(),
+                    it.channel_avatar_url.clone(),
+                );
+            }
+        }
+    }
     let continuation_token = find_section_continuation(root).or_else(|| find_continuation_token(root));
-    FeedPage { chips, shelves, continuation_token }
+    FeedPage { chips, shelves, continuation_token, subscribed_channels }
 }
 
 fn collect_chips(node: &JsonValue, out: &mut Vec<CategoryChip>) {
@@ -321,7 +430,8 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                     let channel_avatar_url = tile
                         .path(&["header", "tileHeaderRenderer"])
                         .and_then(extract_channel_avatar)
-                        .or_else(|| meta.and_then(extract_channel_avatar));
+                        .or_else(|| meta.and_then(extract_channel_avatar))
+                        .or_else(|| extract_channel_avatar(tile));
                     let channel_id = tile
                         .path(&["onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items"])
                         .and_then(JsonValue::as_array)

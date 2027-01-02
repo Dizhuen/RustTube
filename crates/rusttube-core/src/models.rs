@@ -38,10 +38,18 @@ pub struct Shelf {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SubscribedChannel {
+    pub channel_id: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct FeedPage {
     pub chips: Vec<CategoryChip>,
     pub shelves: Vec<Shelf>,
     pub continuation_token: Option<String>,
+    pub subscribed_channels: Vec<SubscribedChannel>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
