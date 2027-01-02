@@ -91,26 +91,25 @@ pub(crate) fn apply_progress_to_items(store: &UserStore, items: &mut [VideoItem]
     for item in items {
         let p = store.watched_progress(&item.video_id);
         if p > 0.0 {
-            item.watched_progress = p;
+            item.watched_progress = item.watched_progress.max(p);
             continue;
         }
-        if item.watched_progress <= 0.0 {
-            let pos = store.resume_position(&item.video_id);
-            if pos > 5.0 {
-                let duration = item
-                    .duration_secs
-                    .or_else(|| {
-                        store
-                            .history
-                            .iter()
-                            .find(|h| h.video.video_id == item.video_id)
-                            .and_then(|h| h.video.duration_secs)
-                    })
-                    .map(|d| d as f64)
-                    .unwrap_or(0.0);
-                if duration > 0.0 {
-                    item.watched_progress = (pos / duration).clamp(0.02, 1.0) as f32;
-                }
+        let pos = store.resume_position(&item.video_id);
+        if pos > 5.0 {
+            let duration = item
+                .duration_secs
+                .or_else(|| {
+                    store
+                        .history
+                        .iter()
+                        .find(|h| h.video.video_id == item.video_id)
+                        .and_then(|h| h.video.duration_secs)
+                })
+                .map(|d| d as f64)
+                .unwrap_or(0.0);
+            if duration > 0.0 {
+                let est = (pos / duration).clamp(0.02, 1.0) as f32;
+                item.watched_progress = item.watched_progress.max(est);
             }
         }
     }
@@ -385,6 +384,9 @@ pub(crate) fn start_video_watch(
         playback_url: None,
         watchtime_url: None,
         tracking_cpn: String::new(), storyboard: None,
+            is_liked: None,
+            is_disliked: None,
+            is_subscribed: None,
     });
     if push_watch_screen && nav.screen != ActiveScreen::Watch {
         nav.push_screen(ActiveScreen::Watch);
@@ -955,4 +957,59 @@ impl Drop for BgTaskPool {
             let _ = h.join();
         }
     }
+}
+
+pub(crate) fn spawn_watch_details_hydration(
+    innertube: &Arc<InnerTubeClient>,
+    vid: &str,
+    cpn: &str,
+    stream_profile: &str,
+    has_tracking_urls: bool,
+    msg_tx: &mpsc::Sender<AsyncMsg>,
+) {
+    let it = innertube.clone();
+    let v = vid.to_string();
+    let c = cpn.to_string();
+    let need_tv_tracking = it.is_signed_in() && (stream_profile != "TVHTML5" || !has_tracking_urls);
+    let tx = msg_tx.clone();
+    std::thread::spawn(move || {
+        let details = it.fetch_next_details(&v, None).ok().unwrap_or_default();
+        let (tv_pb, tv_wt) = if need_tv_tracking {
+            it.fetch_tv_tracking_urls(&v, &c)
+        } else {
+            (None, None)
+        };
+        let _ = tx.send(AsyncMsg::WatchDetailsReady(v, details, tv_pb, tv_wt));
+    });
+}
+
+pub(crate) fn spawn_account_sync(
+    innertube: &Arc<InnerTubeClient>,
+    msg_tx: &mpsc::Sender<AsyncMsg>,
+) {
+    if !innertube.is_signed_in() {
+        return;
+    }
+    let it = innertube.clone();
+    let tx = msg_tx.clone();
+    std::thread::spawn(move || {
+        let (subs, wl_ids) = it.sync_account_state();
+        if !subs.is_empty() || !wl_ids.is_empty() {
+            let _ = tx.send(AsyncMsg::AccountSynced(subs, wl_ids));
+        }
+    });
+}
+
+pub(crate) fn spawn_shorts_continuation(
+    innertube: &Arc<InnerTubeClient>,
+    token: &str,
+    msg_tx: &mpsc::Sender<AsyncMsg>,
+) {
+    let it = innertube.clone();
+    let tok = token.to_string();
+    let tx = msg_tx.clone();
+    std::thread::spawn(move || {
+        let res = it.fetch_shorts_continuation(&tok).map_err(|e| e.to_string());
+        let _ = tx.send(AsyncMsg::ShortsContinuationLoaded(res));
+    });
 }

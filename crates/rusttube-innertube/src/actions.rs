@@ -1,6 +1,7 @@
 //! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings, and account info.
 
-use crate::{ad_filter, parse_browse_playlist, parse_channel_page, parse_next_playlist, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, find_live_chat_token_in_next, collect_primary_info, parse_feed_page};
+use crate::{ad_filter, parse_browse_playlist, parse_channel_page, parse_next_playlist, parse_player_response, parse_reel_watch_sequence, collect_shorts_with_params, collect_subscribed_channels_all, find_is_subscribed, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, find_live_chat_token_in_next, collect_primary_info, parse_feed_page};
+use std::collections::{HashMap, HashSet};
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -127,7 +128,15 @@ impl InnerTubeClient {
         append_param_if_missing(&mut url, "rt", "0.000");
         append_param_if_missing(&mut url, "muted", "0");
         append_param_if_missing(&mut url, "volume", "100");
-        let _ = self.execute_tv_authed_get(&url);
+        match self.execute_tv_authed_get(&url) {
+            Ok(resp) if resp.status >= 200 && resp.status < 300 => {}
+            Ok(resp) => {
+                rusttube_core::rt_warn!("tracking", "report_playback_start video_id={} HTTP {}", video_id, resp.status);
+            }
+            Err(e) => {
+                rusttube_core::rt_warn!("tracking", "report_playback_start video_id={} err={}", video_id, e);
+            }
+        }
         Ok(())
     }
 
@@ -156,7 +165,15 @@ impl InnerTubeClient {
         append_param_if_missing(&mut url, "volume", "100");
         append_param_if_missing(&mut url, "lact", "0");
         append_param_if_missing(&mut url, "final", if is_final { "1" } else { "0" });
-        let _ = self.execute_tv_authed_get(&url);
+        match self.execute_tv_authed_get(&url) {
+            Ok(resp) if resp.status >= 200 && resp.status < 300 => {}
+            Ok(resp) => {
+                rusttube_core::rt_warn!("tracking", "report_watchtime video_id={} state={} HTTP {}", video_id, state, resp.status);
+            }
+            Err(e) => {
+                rusttube_core::rt_warn!("tracking", "report_watchtime video_id={} state={} err={}", video_id, state, e);
+            }
+        }
         Ok(())
     }
     pub fn search(&self, query: &str) -> Result<FeedPage> {
@@ -191,10 +208,9 @@ impl InnerTubeClient {
     }
 
     fn probe_url_range(&self, url: &str, profile: ClientProfile) -> ProbeOutcome {
-        // Probe a real 64 KB window with profile-accurate stream headers and verify non-empty body
-        // because YouTube CDN may allow 1-byte probes while returning 403 on real chunks.
+        // Probe a lightweight 16 KB window with profile-accurate stream headers and verify non-empty body.
         let mut probe = HttpRequest::get(url)
-            .with_header("Range", "bytes=0-65535")
+            .with_header("Range", "bytes=0-16383")
             .with_header("User-Agent", profile.user_agent())
             .with_header("Accept", "*/*")
             .with_timeout_ms(5000);
@@ -235,87 +251,81 @@ impl InnerTubeClient {
             Some(v) => v,
             None => return ProbeOutcome::Ok,
         };
-        let v_res = self.probe_url_range(&v.url, profile);
-        if v_res != ProbeOutcome::Ok {
-            return v_res;
-        }
-        if !v.has_audio {
-            let target_audio = info
-                .audio_streams
-                .iter()
-                .filter(|a| {
-                    a.codec.starts_with("mp4a")
-                        || a.mime_type.contains("mp4a")
-                        || a.itag == 140
-                        || a.itag == 139
-                })
-                .max_by_key(|a| (if a.is_default { 10_000_000 } else { 0 }) + a.bitrate)
-                .or_else(|| info.audio_streams.first());
-            if let Some(a) = target_audio {
-                let a_res = self.probe_url_range(&a.url, profile);
-                if a_res != ProbeOutcome::Ok {
-                    return a_res;
-                }
-            }
-        }
-        ProbeOutcome::Ok
+        self.probe_url_range(&v.url, profile)
     }
 
-    fn hydrate_playback_info(
-        &self,
-        video_id: &str,
-        cpn: &str,
-        profile: ClientProfile,
-        info: &mut PlaybackInfo,
-    ) {
-        if let Ok(next) = self.fetch_next_details(video_id, info.mix_playlist_id.as_deref()) {
-            info.related_videos = next.related;
-            if !next.chapters.is_empty() {
-                info.chapters = next.chapters;
-            }
-            info.comments_continuation = next.comments_token;
-            if info.view_count.is_none() { info.view_count = next.view_count; }
-            if info.like_count_text.is_none() { info.like_count_text = next.like_count_text; }
-            if info.publish_date.is_none() { info.publish_date = next.publish_date; }
-            if info.channel_avatar_url.is_none() { info.channel_avatar_url = next.channel_avatar_url; }
-            if let Some(desc) = next.description {
-                if info.description.trim().is_empty() || desc.len() > info.description.len() {
-                    info.description = desc;
-                    if info.chapters.is_empty() {
-                        info.chapters = crate::parser::parse_chapters_from_description(&info.description);
+    /// Fetches authenticated `TVHTML5` playback/watchtime tracking URLs bound to `cpn`
+    /// so YouTube consistently records history even when streams came from `TvDowngraded`,
+    /// `TvSamsung`, `IosProducer`, or other non-`TvHtml5` profiles.
+    pub fn fetch_tv_tracking_urls(&self, video_id: &str, cpn: &str) -> (Option<String>, Option<String>) {
+        if !self.is_signed_in() {
+            return (None, None);
+        }
+        if let Ok(tv_root) = self.post(
+            "player",
+            ClientProfile::TvHtml5,
+            vec![
+                ("videoId", JsonValue::String(video_id.into())),
+                ("cpn", JsonValue::String(cpn.into())),
+                ("contentCheckOk", JsonValue::Bool(true)),
+                ("racyCheckOk", JsonValue::Bool(true)),
+            ],
+        ) {
+            let pb = tv_root
+                .path(&["playbackTracking", "videostatsPlaybackUrl", "baseUrl"])
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            let wt = tv_root
+                .path(&["playbackTracking", "videostatsWatchtimeUrl", "baseUrl"])
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            return (pb, wt);
+        }
+        (None, None)
+    }
+
+    /// Queries HLS-capable YouTube profiles for a live stream's `hlsManifestUrl`
+    /// when a TV profile returned DASH-only live streams (which lack `sidx` and fail Starfish MP4).
+    fn fetch_live_hls_manifest(&self, video_id: &str) -> Option<(String, ClientProfile)> {
+        let hls_profiles = [
+            ClientProfile::IosProducer,
+            ClientProfile::VisionOs,
+            ClientProfile::Ios,
+            ClientProfile::TvHtml5,
+        ];
+        for hls_prof in hls_profiles {
+            let playback_ctx = JsonValue::object(vec![(
+                "contentPlaybackContext",
+                JsonValue::object(vec![(
+                    "html5Preference",
+                    JsonValue::String("HTML5_PREF_WANTS".into()),
+                )]),
+            )]);
+            let fields = vec![
+                ("videoId", JsonValue::String(video_id.into())),
+                ("contentCheckOk", JsonValue::Bool(true)),
+                ("racyCheckOk", JsonValue::Bool(true)),
+                ("playbackContext", playback_ctx),
+            ];
+            if let Ok(root) = self.post("player", hls_prof, fields) {
+                if let Some(hls_url) = root
+                    .path(&["streamingData", "hlsManifestUrl"])
+                    .and_then(JsonValue::as_str)
+                    .filter(|u| !u.is_empty())
+                {
+                    if self.probe_url_range(hls_url, hls_prof) == ProbeOutcome::Ok {
+                        rusttube_core::rt_info!(
+                            "innertube",
+                            "live HLS fallback OK for video_id={} via {}",
+                            video_id,
+                            hls_prof.profile_key()
+                        );
+                        return Some((hls_url.to_string(), hls_prof));
                     }
                 }
             }
-            if let (Some(tok), Some(li)) = (next.live_chat_token, info.live_info.as_mut()) {
-                li.live_chat_continuation = Some(tok);
-            }
         }
-        info.tracking_cpn = cpn.to_string();
-        if self.is_signed_in() && !profile.supports_auth() {
-            if let Ok(tv_root) = self.post(
-                "player",
-                ClientProfile::TvHtml5,
-                vec![
-                    ("videoId", JsonValue::String(video_id.into())),
-                    ("cpn", JsonValue::String(cpn.into())),
-                    ("contentCheckOk", JsonValue::Bool(true)),
-                    ("racyCheckOk", JsonValue::Bool(true)),
-                ],
-            ) {
-                if let Some(u) = tv_root
-                    .path(&["playbackTracking", "videostatsPlaybackUrl", "baseUrl"])
-                    .and_then(JsonValue::as_str)
-                {
-                    info.playback_url = Some(u.to_string());
-                }
-                if let Some(u) = tv_root
-                    .path(&["playbackTracking", "videostatsWatchtimeUrl", "baseUrl"])
-                    .and_then(JsonValue::as_str)
-                {
-                    info.watchtime_url = Some(u.to_string());
-                }
-            }
-        }
+        None
     }
 
     pub fn fetch_playback(&self, video_id: &str) -> Result<PlaybackInfo> {
@@ -454,6 +464,36 @@ impl InnerTubeClient {
                 info.stream_user_agent = profile.user_agent().to_string();
                 info.stream_profile = profile.profile_key().to_string();
 
+                if info.is_live && !has_hls {
+                    rusttube_core::rt_warn!(
+                        "innertube",
+                        "live video_id={} via {} has no HLS manifest (DASH-only v={}) — querying HLS profiles",
+                        video_id,
+                        profile.profile_key(),
+                        info.video_streams.len()
+                    );
+                    if let Some((hls_url, hls_prof)) = self.fetch_live_hls_manifest(video_id) {
+                        info.live_info = Some(rusttube_core::models::LiveBroadcastInfo {
+                            is_live_now: true,
+                            concurrent_viewers: info.live_info.as_ref().and_then(|l| l.concurrent_viewers.clone()),
+                            hls_manifest_url: Some(hls_url),
+                            dash_manifest_url: None,
+                            live_chat_continuation: info.live_info.as_ref().and_then(|l| l.live_chat_continuation.clone()),
+                            is_low_latency: false,
+                        });
+                        info.stream_user_agent = hls_prof.user_agent().to_string();
+                        info.stream_profile = hls_prof.profile_key().to_string();
+                        info.video_streams.clear();
+                        info.audio_streams.clear();
+                        return Ok((cpn, info));
+                    }
+                    return Err((
+                        None,
+                        Error::Api(format!("{}: прямой эфир без HLS-манифеста", profile.profile_key())),
+                        None,
+                    ));
+                }
+
                 if info.is_live && has_hls {
                     if let Some(hls_url) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_deref()) {
                         match self.probe_url_range(hls_url, profile) {
@@ -464,6 +504,8 @@ impl InnerTubeClient {
                                     video_id,
                                     profile.profile_key()
                                 );
+                                info.video_streams.clear();
+                                info.audio_streams.clear();
                                 return Ok((cpn, info));
                             }
                             ProbeOutcome::Forbidden(code) => {
@@ -670,7 +712,7 @@ impl InnerTubeClient {
                     if is_cancelled() {
                         return Err(Error::Api("preload cancelled".into()));
                     }
-                    self.hydrate_playback_info(video_id, &cpn, profile, &mut info);
+                    info.tracking_cpn = cpn;
                     return Ok(info);
                 }
                 Err((_, err, _)) => {
@@ -711,7 +753,7 @@ impl InnerTubeClient {
             match self.try_playback_profile(video_id, profile, "pass=0") {
                 Ok((cpn, mut info)) => {
                     self.set_active_playback_profile_idx(prof_idx);
-                    self.hydrate_playback_info(video_id, &cpn, profile, &mut info);
+                    info.tracking_cpn = cpn;
                     return Ok(info);
                 }
                 Err((forbidden_code, err, fb)) => {
@@ -760,7 +802,7 @@ impl InnerTubeClient {
                     if let Some(idx) = profiles.iter().position(|&p| p == retry_prof) {
                         self.set_active_playback_profile_idx(idx);
                     }
-                    self.hydrate_playback_info(video_id, &cpn, retry_prof, &mut info);
+                    info.tracking_cpn = cpn;
                     return Ok(info);
                 }
                 Err((_, err, fb)) => {
@@ -781,7 +823,7 @@ impl InnerTubeClient {
                 video_id,
                 profile.profile_key()
             );
-            self.hydrate_playback_info(video_id, &cpn, profile, &mut fallback);
+            fallback.tracking_cpn = cpn;
             return Ok(fallback);
         }
         rusttube_core::rt_error!("innertube", "all profiles failed for video_id={}: {}", video_id, last_err);
@@ -806,17 +848,61 @@ impl InnerTubeClient {
         if let Some(pid) = playlist_id {
             fields.push(("playlistId", JsonValue::String(pid.into())));
         }
+        let parse_next = |root: &JsonValue| -> NextDetails {
+            let mut related = Vec::new();
+            collect_videos(root, &mut related);
+            related.retain(|v| v.video_id != video_id);
+            let mut chapters = Vec::new();
+            collect_chapters(root, &mut chapters);
+            let comments_token = find_continuation_for(root, "comment");
+            let live_chat_token = find_live_chat_token_in_next(root);
+            let pi = collect_primary_info(root);
+            NextDetails {
+                related,
+                chapters,
+                comments_token,
+                live_chat_token,
+                view_count: pi.view_count,
+                like_count_text: pi.like_count_text,
+                publish_date: pi.publish_date,
+                description: pi.description,
+                channel_avatar_url: pi.channel_avatar_url,
+                is_liked: pi.is_liked,
+                is_disliked: pi.is_disliked,
+                is_subscribed: pi.is_subscribed,
+            }
+        };
+
+        if self.is_signed_in() {
+            let tv_res = self.post("next", ClientProfile::TvHtml5, fields.clone());
+            let web_res = self.post("next", ClientProfile::Web, fields);
+            match (tv_res, web_res) {
+                (Ok(tv_root), Ok(web_root)) => {
+                    let tv = parse_next(&tv_root);
+                    let mut web = parse_next(&web_root);
+                    if tv.is_liked.is_some() { web.is_liked = tv.is_liked; }
+                    if tv.is_disliked.is_some() { web.is_disliked = tv.is_disliked; }
+                    if tv.is_subscribed.is_some() { web.is_subscribed = tv.is_subscribed; }
+                    if web.related.is_empty() { web.related = tv.related; }
+                    if web.chapters.is_empty() { web.chapters = tv.chapters; }
+                    if web.comments_token.is_none() { web.comments_token = tv.comments_token; }
+                    if web.live_chat_token.is_none() { web.live_chat_token = tv.live_chat_token; }
+                    if web.view_count.is_none() { web.view_count = tv.view_count; }
+                    if web.like_count_text.is_none() { web.like_count_text = tv.like_count_text; }
+                    if web.publish_date.is_none() { web.publish_date = tv.publish_date; }
+                    if web.description.is_none() { web.description = tv.description; }
+                    if web.channel_avatar_url.is_none() { web.channel_avatar_url = tv.channel_avatar_url; }
+                    return Ok(web);
+                }
+                (Ok(tv_root), Err(_)) => return Ok(parse_next(&tv_root)),
+                (Err(_), Ok(web_root)) => return Ok(parse_next(&web_root)),
+                (Err(e), Err(_)) => return Err(e),
+            }
+        }
+
         let root = self.post("next", ClientProfile::Web, fields)
             .or_else(|_| self.post("next", ClientProfile::TvHtml5, vec![("videoId", JsonValue::String(video_id.into()))]))?;
-        let mut related = Vec::new();
-        collect_videos(&root, &mut related);
-        related.retain(|v| v.video_id != video_id);
-        let mut chapters = Vec::new();
-        collect_chapters(&root, &mut chapters);
-        let comments_token = find_continuation_for(&root, "comment");
-        let live_chat_token = find_live_chat_token_in_next(&root);
-        let (view_count, like_count_text, publish_date, description, channel_avatar_url) = collect_primary_info(&root);
-        Ok(NextDetails { related, chapters, comments_token, live_chat_token, view_count, like_count_text, publish_date, description, channel_avatar_url })
+        Ok(parse_next(&root))
     }
 
     pub fn fetch_search_suggestions(&self, query: &str) -> Vec<String> {
@@ -921,42 +1007,178 @@ impl InnerTubeClient {
 
     pub fn browse_channel(&self, channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage> {
         let mut fields = vec![("browseId", JsonValue::String(channel_id.into()))];
-        if let Some(p) = tab_params {
-            if !p.is_empty() {
-                fields.push(("params", JsonValue::String(p.into())));
-            }
-        }
-        if self.is_signed_in() {
-            let mut tv_sub = false;
-            if let Ok(tv_root) = self.post("browse", ClientProfile::TvHtml5, fields.clone()) {
-                let tv_page = parse_channel_page(&tv_root, channel_id, tab_params);
-                tv_sub = tv_page.is_subscribed;
-                if !tv_page.shelves.is_empty() && !tv_page.tabs.is_empty() {
-                    return Ok(tv_page);
-                }
-                if let Ok(web_root) = self.post("browse", ClientProfile::Web, fields) {
-                    let mut web_page = parse_channel_page(&web_root, channel_id, tab_params);
-                    if tv_sub {
-                        web_page.is_subscribed = true;
-                    }
-                    if !web_page.shelves.is_empty() || tv_page.shelves.is_empty() {
-                        return Ok(web_page);
-                    }
-                }
-                return Ok(tv_page);
-            }
-            let web_root = self.post("browse", ClientProfile::Web, fields)?;
-            let mut web_page = parse_channel_page(&web_root, channel_id, tab_params);
-            if tv_sub {
-                web_page.is_subscribed = true;
-            }
-            return Ok(web_page);
+        let clean_params = tab_params.filter(|p| !p.is_empty());
+        if let Some(p) = clean_params {
+            fields.push(("params", JsonValue::String(p.into())));
         }
 
-        let root = self
-            .post("browse", ClientProfile::Web, fields.clone())
-            .or_else(|_| self.post("browse", ClientProfile::TvHtml5, fields))?;
-        Ok(parse_channel_page(&root, channel_id, tab_params))
+        // Always use ClientProfile::Web for channel header, banner, real tabs, and tab content.
+        // Fall back to TvHtml5 only if Web fails or returns an empty placeholder page.
+        let mut page = match self.post("browse", ClientProfile::Web, fields.clone()) {
+            Ok(web_root) => {
+                let web_page = parse_channel_page(&web_root, channel_id, clean_params);
+                if web_page.shelves.is_empty() && web_page.title == channel_id {
+                    if let Ok(tv_root) = self.post("browse", ClientProfile::TvHtml5, fields) {
+                        parse_channel_page(&tv_root, channel_id, clean_params)
+                    } else {
+                        web_page
+                    }
+                } else {
+                    web_page
+                }
+            }
+            Err(_) => {
+                let tv_root = self.post("browse", ClientProfile::TvHtml5, fields)?;
+                parse_channel_page(&tv_root, channel_id, clean_params)
+            }
+        };
+
+        // On initial channel open while signed in, resolve real subscription status via authenticated TvHtml5.
+        if self.is_signed_in() && clean_params.is_none() {
+            if let Ok(tv_root) = self.post(
+                "browse",
+                ClientProfile::TvHtml5,
+                vec![("browseId", JsonValue::String(channel_id.into()))],
+            ) {
+                if let Some(sub) = find_is_subscribed(&tv_root, 0) {
+                    page.is_subscribed = sub;
+                }
+            }
+        }
+
+        Ok(page)
+    }
+
+    /// Personalized Shorts feed:
+    /// 1. Harvests Shorts seeds from `FEwhat_to_watch` Shorts shelves.
+    /// 2. Calls native `POST /youtubei/v1/reel/reel_watch_sequence` for personalized Shorts + continuation.
+    /// 3. Falls back to `#shorts` search only if both return 0 items.
+    pub fn fetch_shorts_feed(&self) -> Result<FeedPage> {
+        let primary = if self.is_signed_in() { ClientProfile::TvHtml5 } else { ClientProfile::Web };
+        let secondary = if primary == ClientProfile::TvHtml5 { ClientProfile::Web } else { ClientProfile::TvHtml5 };
+
+        let mut seeds: Vec<(VideoItem, Option<String>)> = Vec::new();
+        for prof in [primary, secondary] {
+            if let Ok(root) = self.post("browse", prof, vec![("browseId", JsonValue::String("FEwhat_to_watch".into()))]) {
+                let found = collect_shorts_with_params(&root);
+                if !found.is_empty() {
+                    seeds = found;
+                    break;
+                }
+            }
+        }
+
+        let mut seq_fields = Vec::new();
+        if let Some((first_item, first_params)) = seeds.first() {
+            if let Some(ref sp) = first_params {
+                seq_fields.push(("sequenceParams", JsonValue::String(sp.clone())));
+            } else {
+                seq_fields.push(("videoId", JsonValue::String(first_item.video_id.clone())));
+                seq_fields.push(("inputType", JsonValue::String("REEL_WATCH_INPUT_TYPE_SEEDLESS".into())));
+            }
+        } else {
+            seq_fields.push(("inputType", JsonValue::String("REEL_WATCH_INPUT_TYPE_SEEDLESS".into())));
+        }
+
+        let mut seq_items = Vec::new();
+        let mut seq_cont = None;
+        for prof in [primary, secondary] {
+            if let Ok(root) = self.post("reel/reel_watch_sequence", prof, seq_fields.clone()) {
+                let (parsed, cont) = parse_reel_watch_sequence(&root);
+                if !parsed.is_empty() || cont.is_some() {
+                    seq_items = parsed;
+                    seq_cont = cont;
+                    break;
+                }
+            }
+        }
+
+        let mut merged: Vec<VideoItem> = Vec::new();
+        for (mut item, _) in seeds {
+            item.is_short = true;
+            if item.thumbnail_url.is_empty() && item.video_id.len() == 11 {
+                item.thumbnail_url = format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), item.video_id);
+            }
+            if !merged.iter().any(|x| x.video_id == item.video_id) {
+                merged.push(item);
+            }
+        }
+        for mut item in seq_items {
+            item.is_short = true;
+            if !merged.iter().any(|x| x.video_id == item.video_id) {
+                merged.push(item);
+            }
+        }
+
+        if merged.is_empty() {
+            if let Ok(mut feed) = self.search("#shorts") {
+                for sh in &mut feed.shelves {
+                    for it in &mut sh.items {
+                        it.is_short = true;
+                    }
+                }
+                return Ok(feed);
+            }
+            return Err(Error::Api("Не удалось загрузить ленту Shorts".into()));
+        }
+
+        Ok(FeedPage {
+            chips: Vec::new(),
+            shelves: vec![Shelf {
+                id: "shorts_feed".into(),
+                title: "Shorts".into(),
+                subtitle: None,
+                items: merged,
+                continuation_token: seq_cont.clone(),
+            }],
+            continuation_token: seq_cont,
+            subscribed_channels: Vec::new(),
+        })
+    }
+
+    pub fn fetch_shorts_continuation(&self, token: &str) -> Result<(Vec<VideoItem>, Option<String>)> {
+        let primary = if self.is_signed_in() { ClientProfile::TvHtml5 } else { ClientProfile::Web };
+        let secondary = if primary == ClientProfile::TvHtml5 { ClientProfile::Web } else { ClientProfile::TvHtml5 };
+        let fields = vec![("sequenceParams", JsonValue::String(token.into()))];
+        for prof in [primary, secondary] {
+            if let Ok(root) = self.post("reel/reel_watch_sequence", prof, fields.clone()) {
+                let (items, next_tok) = parse_reel_watch_sequence(&root);
+                if !items.is_empty() {
+                    return Ok((items, next_tok));
+                }
+            }
+        }
+        Err(Error::Api("Не удалось подгрузить следующие Shorts".into()))
+    }
+
+    /// Background account sync: fetches subscribed channels (`FEchannels` / `FEsubscriptions`)
+    /// and Watch Later video IDs (`VLWL`) via authenticated `TVHTML5`.
+    pub fn sync_account_state(&self) -> (HashMap<String, String>, HashSet<String>) {
+        let mut subs = HashMap::new();
+        let mut wl_ids = HashSet::new();
+        if !self.is_signed_in() {
+            return (subs, wl_ids);
+        }
+        for bid in ["FEchannels", "FEsubscriptions"] {
+            if let Ok(root) = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(bid.into()))]) {
+                for ch in collect_subscribed_channels_all(&root) {
+                    subs.entry(ch.channel_id).or_insert(ch.name);
+                }
+                if !subs.is_empty() {
+                    break;
+                }
+            }
+        }
+        if let Ok(root) = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String("VLWL".into()))]) {
+            let mut items = Vec::new();
+            collect_videos(&root, &mut items);
+            for it in items {
+                if it.video_id.len() == 11 {
+                    wl_ids.insert(it.video_id);
+                }
+            }
+        }
+        (subs, wl_ids)
     }
 
     pub fn browse_channel_continuation(&self, token: &str) -> Result<(Vec<VideoItem>, Option<String>)> {

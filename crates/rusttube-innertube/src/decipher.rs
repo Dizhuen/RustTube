@@ -27,7 +27,7 @@ const EJS_ASTRING: &str = include_str!("../vendor/ejs/astring-1.9.0.min.js");
 const EJS_SOLVER_CORE: &str = include_str!("../vendor/ejs/yt.solver.core.js");
 
 const PLAYER_TTL_SECS: u64 = 6 * 3600;
-const RUNTIME_IDLE_TTL_SECS: u64 = 180;
+const RUNTIME_IDLE_TTL_SECS: u64 = 1800;
 const FAILURE_COOLDOWN_SECS: u64 = 5;
 const MAX_BASE_JS_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_arch = "arm")]
@@ -216,6 +216,7 @@ struct DecipherState {
     n_cache: HashMap<String, String>,
     last_failed_at: Option<Instant>,
     last_error: Option<String>,
+    cache_dir: Option<std::path::PathBuf>,
 }
 
 pub struct PlayerDecipherer {
@@ -239,7 +240,14 @@ impl PlayerDecipherer {
                 n_cache: HashMap::new(),
                 last_failed_at: None,
                 last_error: None,
+                cache_dir: None,
             }),
+        }
+    }
+
+    pub fn set_cache_dir(&self, dir: std::path::PathBuf) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cache_dir = Some(dir);
         }
     }
 
@@ -275,7 +283,7 @@ impl PlayerDecipherer {
         false
     }
 
-    /// Drops the idle QuickJS-NG runtime after `RUNTIME_IDLE_TTL_SECS` (180s) to free ~12-28 MB
+    /// Drops the idle QuickJS-NG runtime after `RUNTIME_IDLE_TTL_SECS` (1800s) to free ~12-28 MB
     /// of RAM on webOS 3.5 while preserving cached `sts` and `n_cache` entries.
     pub fn evict_idle_runtime(&self) -> bool {
         self.evict_idle_runtime_with_ttl(Duration::from_secs(RUNTIME_IDLE_TTL_SECS))
@@ -333,7 +341,8 @@ impl PlayerDecipherer {
         }
 
         let prev_url = guard.player_url.clone();
-        match self.load_solver_locked(http, prev_url.as_deref()) {
+        let cache_dir = guard.cache_dir.clone();
+        match self.load_solver_locked(http, prev_url.as_deref(), cache_dir.as_deref()) {
             Ok(loaded) => {
                 let sts = loaded.sts;
                 let url_changed = guard.player_url.as_deref() != Some(loaded.player_url.as_str());
@@ -379,11 +388,33 @@ impl PlayerDecipherer {
         &self,
         http: &dyn HttpClient,
         cached_url: Option<&str>,
+        cache_dir: Option<&std::path::Path>,
     ) -> Result<LoadedSolver> {
         let player_url = match cached_url {
             Some(u) if !u.is_empty() => u.to_string(),
             _ => resolve_player_url(http)?,
         };
+        if let Some(dir) = cache_dir {
+            let pdir = dir.join("player_cache");
+            let url_path = pdir.join("url.txt");
+            let js_path = pdir.join("base.js");
+            if let Ok(disk_url) = std::fs::read_to_string(&url_path) {
+                if disk_url.trim() == player_url {
+                    if let Ok(disk_js) = std::fs::read_to_string(&js_path) {
+                        if disk_js.len() >= 10_000 && disk_js.len() <= MAX_BASE_JS_BYTES {
+                            rusttube_core::rt_info!(
+                                "decipher",
+                                "loaded cached player base.js from disk ({} bytes)",
+                                disk_js.len()
+                            );
+                            if let Ok(loaded) = build_solver_from_source(&player_url, disk_js) {
+                                return Ok(loaded);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         rusttube_core::rt_info!("decipher", "fetching player base.js url={}", player_url);
         let req = HttpRequest::get(&player_url)
             .with_header(
@@ -405,6 +436,13 @@ impl PlayerDecipherer {
             )));
         }
         let base_js = resp.into_text()?;
+        if let Some(dir) = cache_dir {
+            let pdir = dir.join("player_cache");
+            if std::fs::create_dir_all(&pdir).is_ok() {
+                let _ = std::fs::write(pdir.join("base.js"), base_js.as_bytes());
+                let _ = std::fs::write(pdir.join("url.txt"), player_url.as_bytes());
+            }
+        }
         build_solver_from_source(&player_url, base_js)
     }
 
@@ -1327,7 +1365,7 @@ mod tests {
             g.active = Some(ActiveRuntime {
                 mode: SolverMode::DirectAlr,
                 runtime: rt,
-                last_used_at: Instant::now() - Duration::from_secs(200),
+                last_used_at: Instant::now() - Duration::from_secs(RUNTIME_IDLE_TTL_SECS + 10),
             });
         }
         assert!(dec.evict_idle_runtime());
@@ -1357,7 +1395,7 @@ mod tests {
             g.active = Some(ActiveRuntime {
                 mode: SolverMode::DirectAlr,
                 runtime: rt,
-                last_used_at: Instant::now() - Duration::from_secs(200),
+                last_used_at: Instant::now() - Duration::from_secs(RUNTIME_IDLE_TTL_SECS + 10),
             });
             // While mutex is held (e.g. background base.js fetch/compile), eviction must return
             // `false` immediately without blocking the UI thread.

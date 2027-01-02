@@ -80,6 +80,18 @@ fn extract_watched_progress(overlays: Option<&JsonValue>) -> f32 {
                 ov.path(&["thumbnailOverlayProgressBarViewModel", "startPercent"])
                     .and_then(JsonValue::as_f64)
             })
+            .or_else(|| {
+                ov.path(&["thumbnailOverlayProgressBarViewModel", "percentDurationWatched"])
+                    .and_then(JsonValue::as_f64)
+            })
+            .or_else(|| {
+                ov.path(&["thumbnailBottomOverlayViewModel", "progressBar", "thumbnailOverlayProgressBarViewModel", "startPercent"])
+                    .and_then(JsonValue::as_f64)
+            })
+            .or_else(|| {
+                ov.path(&["thumbnailBottomOverlayViewModel", "progressBar", "thumbnailOverlayProgressBarViewModel", "percentDurationWatched"])
+                    .and_then(JsonValue::as_f64)
+            })
         {
             return (pct as f32 / 100.0).clamp(0.0, 1.0);
         }
@@ -125,11 +137,12 @@ pub(crate) fn ensure_default_chips(feed: &mut FeedPage, lang: Language) {
     }
 }
 
-fn push_subscribed_channel(
+fn push_subscribed_channel_cap(
     out: &mut Vec<SubscribedChannel>,
     channel_id: String,
     name: String,
     avatar_url: Option<String>,
+    cap: usize,
 ) {
     if !channel_id.starts_with("UC") || name.trim().is_empty() {
         return;
@@ -140,13 +153,32 @@ fn push_subscribed_channel(
         }
         return;
     }
-    if out.len() < 24 {
+    if out.len() < cap {
         out.push(SubscribedChannel { channel_id, name, avatar_url });
     }
 }
 
+fn push_subscribed_channel(
+    out: &mut Vec<SubscribedChannel>,
+    channel_id: String,
+    name: String,
+    avatar_url: Option<String>,
+) {
+    push_subscribed_channel_cap(out, channel_id, name, avatar_url, 24);
+}
+
+pub(crate) fn collect_subscribed_channels_all(node: &JsonValue) -> Vec<SubscribedChannel> {
+    let mut out = Vec::new();
+    collect_subscribed_channels_depth_cap(node, &mut out, 0, 250);
+    out
+}
+
 fn collect_subscribed_channels_depth(node: &JsonValue, out: &mut Vec<SubscribedChannel>, depth: usize) {
-    if depth >= MAX_WALK_DEPTH || out.len() >= 24 {
+    collect_subscribed_channels_depth_cap(node, out, depth, 24);
+}
+
+fn collect_subscribed_channels_depth_cap(node: &JsonValue, out: &mut Vec<SubscribedChannel>, depth: usize, cap: usize) {
+    if depth >= MAX_WALK_DEPTH || out.len() >= cap {
         return;
     }
     match node {
@@ -159,7 +191,7 @@ fn collect_subscribed_channels_depth(node: &JsonValue, out: &mut Vec<SubscribedC
                     if let Some(cid) = cr.get("channelId").and_then(JsonValue::as_str) {
                         let name = cr.get("title").and_then(JsonValue::yt_text).unwrap_or_default();
                         let av = cr.get("thumbnail").and_then(extract_largest_thumb);
-                        push_subscribed_channel(out, cid.to_string(), name, av);
+                        push_subscribed_channel_cap(out, cid.to_string(), name, av, cap);
                     }
                 }
             }
@@ -177,7 +209,7 @@ fn collect_subscribed_channels_depth(node: &JsonValue, out: &mut Vec<SubscribedC
                             .get("thumbnail")
                             .and_then(extract_largest_thumb)
                             .or_else(|| extract_channel_avatar(al));
-                        push_subscribed_channel(out, cid.to_string(), name, av);
+                        push_subscribed_channel_cap(out, cid.to_string(), name, av, cap);
                     }
                 }
             }
@@ -195,16 +227,16 @@ fn collect_subscribed_channels_depth(node: &JsonValue, out: &mut Vec<SubscribedC
                         .path(&["header", "tileHeaderRenderer", "thumbnail"])
                         .and_then(extract_largest_thumb)
                         .or_else(|| tile.path(&["header", "tileHeaderRenderer"]).and_then(extract_channel_avatar));
-                    push_subscribed_channel(out, cid.to_string(), name, av);
+                    push_subscribed_channel_cap(out, cid.to_string(), name, av, cap);
                 }
             }
             for v in map.values() {
-                collect_subscribed_channels_depth(v, out, depth + 1);
+                collect_subscribed_channels_depth_cap(v, out, depth + 1, cap);
             }
         }
         JsonValue::Array(arr) => {
             for item in arr {
-                collect_subscribed_channels_depth(item, out, depth + 1);
+                collect_subscribed_channels_depth_cap(item, out, depth + 1, cap);
             }
         }
         _ => {}
@@ -375,10 +407,16 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                             .filter(|b| b.starts_with("VL") || b.starts_with("PL") || b.starts_with("OLAK"))
                     })
                     .map(strip_vl_prefix);
+                let reel_vid = tile
+                    .path(&["onSelectCommand", "reelWatchEndpoint", "videoId"])
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                let is_reel_tile = reel_vid.is_some();
                 let vid_opt = tile
                     .path(&["onSelectCommand", "watchEndpoint", "videoId"])
                     .and_then(JsonValue::as_str)
                     .map(str::to_string)
+                    .or(reel_vid)
                     .or_else(|| {
                         tile.get("contentId")
                             .and_then(JsonValue::as_str)
@@ -466,15 +504,22 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                         });
                     let feedback_token = extract_feedback_token(tile);
                     let fallback_thumb = if vid.len() == 11 {
-                        format!("{}{}/mqdefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)
+                        if is_reel_tile {
+                            format!("{}{}/oardefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)
+                        } else {
+                            format!("{}{}/mqdefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)
+                        }
                     } else {
                         String::new()
                     };
+                    if is_reel_tile && duration_text.is_none() {
+                        duration_text = Some("SHORTS".into());
+                    }
                     push_unique(out, VideoItem {
                         video_id: vid, title, channel_name, channel_id,
                         channel_avatar_url, thumbnail_url: real_thumb.unwrap_or(fallback_thumb),
-                        duration_text, duration_secs: None, views_text, published_text,
-                        is_live, is_short: false, is_mix, playlist_id, watched_progress, badges: Vec::new(),
+                        duration_text, duration_secs: if is_reel_tile { Some(60) } else { None }, views_text, published_text,
+                        is_live, is_short: is_reel_tile, is_mix, playlist_id, watched_progress, badges: Vec::new(),
                         feedback_token,
                     });
                 }
@@ -490,7 +535,7 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                     let duration_text = pvr.get("lengthText").and_then(JsonValue::yt_text);
                     let thumbnail_url = pvr.get("thumbnail")
                         .and_then(extract_largest_thumb)
-                        .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                        .unwrap_or_else(|| format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
                     let watched_progress = extract_watched_progress(pvr.get("thumbnailOverlays"));
                     let is_live = duration_text.as_deref().map(|d| d.to_uppercase().contains("LIVE") || d.contains("ЭФИР")).unwrap_or(false);
                     push_unique(out, VideoItem {
@@ -650,7 +695,7 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                     let title = reel.get("headline").and_then(JsonValue::yt_text).unwrap_or_else(|| "Shorts".into());
                     let views_text = reel.get("viewCountText").and_then(JsonValue::yt_text);
                     let thumbnail_url = reel.get("thumbnail").and_then(extract_largest_thumb)
-                        .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                        .unwrap_or_else(|| format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
                     push_unique(out, VideoItem {
                         video_id: vid.to_string(), title, channel_name: "Shorts".into(), channel_id: None,
                         channel_avatar_url: None, thumbnail_url,
@@ -1031,6 +1076,9 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
                 .and_then(JsonValue::as_str)
                 .and_then(StoryboardSpec::parse)
         },
+        is_liked: None,
+        is_disliked: None,
+        is_subscribed: None,
     })
 }
 
@@ -1045,6 +1093,21 @@ pub struct NextDetails {
     pub publish_date: Option<String>,
     pub description: Option<String>,
     pub channel_avatar_url: Option<String>,
+    pub is_liked: Option<bool>,
+    pub is_disliked: Option<bool>,
+    pub is_subscribed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PrimaryInfo {
+    pub view_count: Option<u64>,
+    pub like_count_text: Option<String>,
+    pub publish_date: Option<String>,
+    pub description: Option<String>,
+    pub channel_avatar_url: Option<String>,
+    pub is_liked: Option<bool>,
+    pub is_disliked: Option<bool>,
+    pub is_subscribed: Option<bool>,
 }
 
 fn parse_u64_digits(s: &str) -> Option<u64> {
@@ -1052,34 +1115,159 @@ fn parse_u64_digits(s: &str) -> Option<u64> {
     if digits.is_empty() { None } else { digits.parse::<u64>().ok() }
 }
 
-pub(crate) fn collect_primary_info(
-    node: &JsonValue,
-) -> (Option<u64>, Option<String>, Option<String>, Option<String>, Option<String>) {
-    let mut out = (None, None, None, None, None);
+fn apply_like_status_str(status: &str, out: &mut PrimaryInfo) {
+    match status {
+        "LIKE" => {
+            out.is_liked = Some(true);
+            out.is_disliked = Some(false);
+        }
+        "DISLIKE" => {
+            out.is_liked = Some(false);
+            out.is_disliked = Some(true);
+        }
+        "INDIFFERENT" => {
+            if out.is_liked.is_none() {
+                out.is_liked = Some(false);
+            }
+            if out.is_disliked.is_none() {
+                out.is_disliked = Some(false);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn collect_primary_info(node: &JsonValue) -> PrimaryInfo {
+    let mut out = PrimaryInfo::default();
     collect_primary_info_depth(node, &mut out, 0);
     out
 }
 
-fn collect_primary_info_depth(
-    node: &JsonValue,
-    out: &mut (Option<u64>, Option<String>, Option<String>, Option<String>, Option<String>),
-    depth: usize,
-) {
+fn collect_primary_info_depth(node: &JsonValue, out: &mut PrimaryInfo, depth: usize) {
     if depth >= MAX_WALK_DEPTH { return; }
     match node {
         JsonValue::Object(map) => {
+            if let Some(ls) = map.get("likeStatus").and_then(JsonValue::as_str) {
+                apply_like_status_str(ls, out);
+            }
+            if let Some(ls) = node
+                .path(&["likeStatusEntity", "likeStatus"])
+                .and_then(JsonValue::as_str)
+            {
+                apply_like_status_str(ls, out);
+            }
+            if let Some(sb) = map.get("subscribeButton") {
+                if out.is_subscribed.is_none() {
+                    out.is_subscribed = find_is_subscribed(sb, 0);
+                }
+            }
+            if let Some(sbr) = map.get("subscribeButtonRenderer") {
+                if out.is_subscribed.is_none() {
+                    out.is_subscribed = sbr.get("subscribed").and_then(JsonValue::as_bool);
+                }
+            }
+            if let Some(svm) = map.get("subscribeButtonViewModel") {
+                if out.is_subscribed.is_none() {
+                    out.is_subscribed = svm
+                        .get("isSubscribed")
+                        .or_else(|| svm.get("subscribed"))
+                        .and_then(JsonValue::as_bool)
+                        .or_else(|| svm.path(&["subscribeButtonContent", "isSubscribed"]).and_then(JsonValue::as_bool));
+                }
+            }
+            if let Some(tb) = map.get("toggleButtonRenderer") {
+                if let Some(toggled) = tb.get("isToggled").and_then(JsonValue::as_bool) {
+                    let target_status = tb
+                        .path(&["defaultServiceEndpoint", "likeEndpoint", "status"])
+                        .and_then(JsonValue::as_str);
+                    if target_status == Some("LIKE") && out.is_liked.is_none() {
+                        out.is_liked = Some(toggled);
+                    } else if target_status == Some("DISLIKE") && out.is_disliked.is_none() {
+                        out.is_disliked = Some(toggled);
+                    }
+                }
+            }
             if let Some(p) = map.get("videoPrimaryInfoRenderer") {
-                if out.0.is_none() {
-                    out.0 = p.path(&["viewCount", "videoViewCountRenderer", "viewCount"])
+                if out.view_count.is_none() {
+                    out.view_count = p.path(&["viewCount", "videoViewCountRenderer", "viewCount"])
                         .and_then(JsonValue::yt_text)
                         .and_then(|s| parse_u64_digits(&s));
                 }
-                if out.2.is_none() {
-                    out.2 = p.get("dateText").and_then(JsonValue::yt_text);
+                if out.publish_date.is_none() {
+                    out.publish_date = p.get("dateText").and_then(JsonValue::yt_text);
                 }
-                if out.1.is_none() {
-                    if let Some(btns) = p.path(&["videoActions", "menuRenderer", "topLevelButtons"]).and_then(JsonValue::as_array) {
-                        for b in btns {
+                if let Some(btns) = p.path(&["videoActions", "menuRenderer", "topLevelButtons"]).and_then(JsonValue::as_array) {
+                    for b in btns {
+                        if let Some(ls) = b
+                            .path(&[
+                                "segmentedLikeDislikeButtonViewModel",
+                                "likeButtonViewModel",
+                                "likeButtonViewModel",
+                                "likeStatusEntity",
+                                "likeStatus",
+                            ])
+                            .and_then(JsonValue::as_str)
+                        {
+                            apply_like_status_str(ls, out);
+                        }
+                        if out.is_liked.is_none() {
+                            if let Some(toggled) = b
+                                .path(&[
+                                    "segmentedLikeDislikeButtonViewModel",
+                                    "likeButtonViewModel",
+                                    "likeButtonViewModel",
+                                    "toggleButtonViewModel",
+                                    "toggleButtonViewModel",
+                                    "isToggled",
+                                ])
+                                .and_then(JsonValue::as_bool)
+                                .or_else(|| {
+                                    b.path(&[
+                                        "segmentedLikeDislikeButtonRenderer",
+                                        "likeButton",
+                                        "toggleButtonRenderer",
+                                        "isToggled",
+                                    ])
+                                    .and_then(JsonValue::as_bool)
+                                })
+                                .or_else(|| {
+                                    b.path(&[
+                                        "likeButtonViewModel",
+                                        "toggleButtonViewModel",
+                                        "toggleButtonViewModel",
+                                        "isToggled",
+                                    ])
+                                    .and_then(JsonValue::as_bool)
+                                })
+                            {
+                                out.is_liked = Some(toggled);
+                            }
+                        }
+                        if out.is_disliked.is_none() {
+                            if let Some(toggled) = b
+                                .path(&[
+                                    "segmentedLikeDislikeButtonViewModel",
+                                    "dislikeButtonViewModel",
+                                    "dislikeButtonViewModel",
+                                    "toggleButtonViewModel",
+                                    "toggleButtonViewModel",
+                                    "isToggled",
+                                ])
+                                .and_then(JsonValue::as_bool)
+                                .or_else(|| {
+                                    b.path(&[
+                                        "segmentedLikeDislikeButtonRenderer",
+                                        "dislikeButton",
+                                        "toggleButtonRenderer",
+                                        "isToggled",
+                                    ])
+                                    .and_then(JsonValue::as_bool)
+                                })
+                            {
+                                out.is_disliked = Some(toggled);
+                            }
+                        }
+                        if out.like_count_text.is_none() {
                             let modern = b.path(&[
                                 "segmentedLikeDislikeButtonViewModel",
                                 "likeButtonViewModel",
@@ -1097,8 +1285,7 @@ fn collect_primary_info_depth(
                                 "defaultText",
                             ]).and_then(JsonValue::yt_text);
                             if let Some(t) = modern.or(legacy).filter(|s| !s.is_empty()) {
-                                out.1 = Some(t);
-                                break;
+                                out.like_count_text = Some(t);
                             }
                         }
                     }
@@ -1112,11 +1299,11 @@ fn collect_primary_info_depth(
                     .map(String::from)
                     .or_else(|| sec.get("description").and_then(JsonValue::yt_text));
                 if let Some(d) = candidate {
-                    if !d.trim().is_empty() && out.3.as_ref().map(|cur| d.len() > cur.len()).unwrap_or(true) {
-                        out.3 = Some(d);
+                    if !d.trim().is_empty() && out.description.as_ref().map(|cur| d.len() > cur.len()).unwrap_or(true) {
+                        out.description = Some(d);
                     }
                 }
-                if out.4.is_none() {
+                if out.channel_avatar_url.is_none() {
                     if let Some(url) = sec
                         .path(&["owner", "videoOwnerRenderer", "thumbnail", "thumbnails"])
                         .and_then(JsonValue::as_array)
@@ -1125,8 +1312,13 @@ fn collect_primary_info_depth(
                         .and_then(JsonValue::as_str)
                     {
                         if !url.is_empty() {
-                            out.4 = Some(url.to_string());
+                            out.channel_avatar_url = Some(normalize_yt_url(url));
                         }
+                    }
+                }
+                if out.is_subscribed.is_none() {
+                    if let Some(sb) = sec.get("subscribeButton") {
+                        out.is_subscribed = find_is_subscribed(sb, 0);
                     }
                 }
             }
@@ -1137,20 +1329,18 @@ fn collect_primary_info_depth(
                     .map(String::from)
                     .or_else(|| exp.get("descriptionBodyText").and_then(JsonValue::yt_text));
                 if let Some(d) = candidate {
-                    if !d.trim().is_empty() && out.3.as_ref().map(|cur| d.len() > cur.len()).unwrap_or(true) {
-                        out.3 = Some(d);
+                    if !d.trim().is_empty() && out.description.as_ref().map(|cur| d.len() > cur.len()).unwrap_or(true) {
+                        out.description = Some(d);
                     }
                 }
             }
             for v in map.values() {
                 collect_primary_info_depth(v, out, depth + 1);
-                if out.0.is_some() && out.1.is_some() && out.2.is_some() && out.3.is_some() && out.4.is_some() { return; }
             }
         }
         JsonValue::Array(arr) => {
             for i in arr {
                 collect_primary_info_depth(i, out, depth + 1);
-                if out.0.is_some() && out.1.is_some() && out.2.is_some() && out.3.is_some() && out.4.is_some() { return; }
             }
         }
         _ => {}
@@ -1624,7 +1814,7 @@ pub fn parse_browse_playlist(root: &JsonValue, playlist_id: &str) -> Playlist {
     }
 }
 
-fn find_is_subscribed(node: &JsonValue, depth: usize) -> Option<bool> {
+pub(crate) fn find_is_subscribed(node: &JsonValue, depth: usize) -> Option<bool> {
     if depth >= MAX_WALK_DEPTH {
         return None;
     }
@@ -1704,14 +1894,20 @@ fn is_non_video_channel_tab(title: &str) -> bool {
 /// legacy `c4TabbedHeaderRenderer`, `richGridRenderer`, `shortsLockupViewModel`, and dynamic tabs).
 pub fn parse_channel_page(root: &JsonValue, channel_id: &str, tab_params: Option<&str>) -> ChannelPage {
     let page_vm = root.path(&["header", "pageHeaderRenderer", "content", "pageHeaderViewModel"]);
+    let page_hdr = root.path(&["header", "pageHeaderRenderer"]);
     let c4 = root.path(&["header", "c4TabbedHeaderRenderer"]);
     let meta = root.path(&["metadata", "channelMetadataRenderer"]);
+    let mf = root.path(&["microformat", "microformatDataRenderer"]);
 
     let title = page_vm
         .and_then(|vm| vm.path(&["title", "dynamicTextViewModel", "text", "content"]))
         .and_then(JsonValue::as_str)
-        .or_else(|| meta.and_then(|m| m.get("title")).and_then(JsonValue::as_str))
-        .or_else(|| c4.and_then(|h| h.get("title")).and_then(JsonValue::as_str))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .or_else(|| page_hdr.and_then(|h| h.get("pageTitle")).and_then(JsonValue::as_str).map(str::trim).filter(|t| !t.is_empty()))
+        .or_else(|| meta.and_then(|m| m.get("title")).and_then(JsonValue::as_str).map(str::trim).filter(|t| !t.is_empty()))
+        .or_else(|| c4.and_then(|h| h.get("title")).and_then(JsonValue::as_str).map(str::trim).filter(|t| !t.is_empty()))
+        .or_else(|| mf.and_then(|m| m.get("title")).and_then(JsonValue::as_str).map(str::trim).filter(|t| !t.is_empty()))
         .unwrap_or(channel_id)
         .to_string();
 
@@ -1777,16 +1973,30 @@ pub fn parse_channel_page(root: &JsonValue, channel_id: &str, tab_params: Option
         .unwrap_or("")
         .to_string();
 
+    if handle.is_none() {
+        if let Some(vanity) = meta.and_then(|m| m.get("vanityChannelUrl")).and_then(JsonValue::as_str) {
+            if let Some(pos) = vanity.find('@') {
+                let h = vanity[pos..].trim_end_matches('/').trim();
+                if h.len() > 1 {
+                    handle = Some(h.to_string());
+                }
+            }
+        }
+    }
+
     let avatar_url = page_vm
         .and_then(|vm| vm.path(&["image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]))
         .and_then(extract_largest_thumb)
         .or_else(|| meta.and_then(|m| m.get("avatar")).and_then(extract_largest_thumb))
-        .or_else(|| c4.and_then(|h| h.get("avatar")).and_then(extract_largest_thumb));
+        .or_else(|| c4.and_then(|h| h.get("avatar")).and_then(extract_largest_thumb))
+        .or_else(|| mf.and_then(|m| m.get("thumbnail")).and_then(extract_largest_thumb));
 
     let banner_url = page_vm
         .and_then(|vm| vm.path(&["banner", "imageBannerViewModel", "image"]))
         .and_then(extract_largest_thumb)
-        .or_else(|| c4.and_then(|h| h.get("banner")).and_then(extract_largest_thumb));
+        .or_else(|| c4.and_then(|h| h.get("banner")).and_then(extract_largest_thumb))
+        .or_else(|| c4.and_then(|h| h.get("tvBanner")).and_then(extract_largest_thumb))
+        .or_else(|| c4.and_then(|h| h.get("mobileBanner")).and_then(extract_largest_thumb));
 
     let is_subscribed = root
         .get("header")
@@ -1885,4 +2095,275 @@ pub fn parse_channel_page(root: &JsonValue, channel_id: &str, tab_params: Option
         is_grid,
         continuation_token: tab_continuation,
     }
+}
+
+/// Collects Shorts items along with optional `reelWatchEndpoint.params` from a browse response
+/// (such as `FEwhat_to_watch` Shorts shelves).
+pub fn collect_shorts_with_params(node: &JsonValue) -> Vec<(VideoItem, Option<String>)> {
+    let mut out = Vec::new();
+    collect_shorts_with_params_depth(node, &mut out, 0);
+    out
+}
+
+fn push_unique_short(out: &mut Vec<(VideoItem, Option<String>)>, item: VideoItem, params: Option<String>) {
+    if !out.iter().any(|(existing, _)| existing.video_id == item.video_id) {
+        out.push((item, params));
+    }
+}
+
+fn collect_shorts_with_params_depth(
+    node: &JsonValue,
+    out: &mut Vec<(VideoItem, Option<String>)>,
+    depth: usize,
+) {
+    if depth >= MAX_WALK_DEPTH {
+        return;
+    }
+    match node {
+        JsonValue::Object(map) => {
+            if ad_filter::is_ad_node(node) {
+                return;
+            }
+            if let Some(sl) = map.get("shortsLockupViewModel") {
+                let rwe = sl.path(&["onTap", "innertubeCommand", "reelWatchEndpoint"]);
+                let vid = rwe
+                    .and_then(|r| r.get("videoId"))
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| {
+                        sl.get("entityId")
+                            .and_then(JsonValue::as_str)
+                            .and_then(|eid| eid.strip_prefix("shorts-shelf-item-"))
+                            .filter(|s| s.len() == 11)
+                    });
+                if let Some(vid) = vid {
+                    let params = rwe
+                        .and_then(|r| r.get("params"))
+                        .and_then(JsonValue::as_str)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string);
+                    let title = sl
+                        .path(&["overlayMetadata", "primaryText", "content"])
+                        .and_then(JsonValue::as_str)
+                        .or_else(|| sl.get("accessibilityText").and_then(JsonValue::as_str))
+                        .unwrap_or("Shorts")
+                        .to_string();
+                    let views_text = sl
+                        .path(&["overlayMetadata", "secondaryText", "content"])
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let thumbnail_url = sl
+                        .get("thumbnail")
+                        .and_then(extract_largest_thumb)
+                        .or_else(|| rwe.and_then(|r| r.get("thumbnail")).and_then(extract_largest_thumb))
+                        .unwrap_or_else(|| format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                    push_unique_short(
+                        out,
+                        VideoItem {
+                            video_id: vid.to_string(),
+                            title,
+                            channel_name: "Shorts".into(),
+                            channel_id: None,
+                            channel_avatar_url: None,
+                            thumbnail_url,
+                            duration_text: Some("SHORTS".into()),
+                            duration_secs: Some(60),
+                            views_text,
+                            published_text: None,
+                            is_live: false,
+                            is_short: true,
+                            is_mix: false,
+                            playlist_id: None,
+                            watched_progress: 0.0,
+                            badges: Vec::new(),
+                            feedback_token: extract_feedback_token(sl),
+                        },
+                        params,
+                    );
+                }
+                return;
+            }
+            if let Some(reel) = map.get("reelItemRenderer") {
+                if let Some(vid) = reel.get("videoId").and_then(JsonValue::as_str) {
+                    let params = reel
+                        .path(&["navigationEndpoint", "reelWatchEndpoint", "params"])
+                        .and_then(JsonValue::as_str)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string);
+                    let title = reel.get("headline").and_then(JsonValue::yt_text).unwrap_or_else(|| "Shorts".into());
+                    let views_text = reel.get("viewCountText").and_then(JsonValue::yt_text);
+                    let thumbnail_url = reel
+                        .get("thumbnail")
+                        .and_then(extract_largest_thumb)
+                        .unwrap_or_else(|| format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                    push_unique_short(
+                        out,
+                        VideoItem {
+                            video_id: vid.to_string(),
+                            title,
+                            channel_name: "Shorts".into(),
+                            channel_id: None,
+                            channel_avatar_url: None,
+                            thumbnail_url,
+                            duration_text: Some("SHORTS".into()),
+                            duration_secs: Some(60),
+                            views_text,
+                            published_text: None,
+                            is_live: false,
+                            is_short: true,
+                            is_mix: false,
+                            playlist_id: None,
+                            watched_progress: 0.0,
+                            badges: Vec::new(),
+                            feedback_token: extract_feedback_token(reel),
+                        },
+                        params,
+                    );
+                }
+                return;
+            }
+            if let Some(tile) = map.get("tileRenderer") {
+                if let Some(rwe) = tile.path(&["onSelectCommand", "reelWatchEndpoint"]) {
+                    if let Some(vid) = rwe.get("videoId").and_then(JsonValue::as_str) {
+                        let params = rwe
+                            .get("params")
+                            .and_then(JsonValue::as_str)
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string);
+                        let meta = tile.path(&["metadata", "tileMetadataRenderer"]);
+                        let title = meta
+                            .and_then(|m| m.get("title"))
+                            .and_then(JsonValue::yt_text)
+                            .unwrap_or_else(|| "Shorts".into());
+                        let thumbnail_url = tile
+                            .path(&["header", "tileHeaderRenderer", "thumbnail"])
+                            .and_then(extract_largest_thumb)
+                            .or_else(|| rwe.get("thumbnail").and_then(extract_largest_thumb))
+                            .unwrap_or_else(|| format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                        push_unique_short(
+                            out,
+                            VideoItem {
+                                video_id: vid.to_string(),
+                                title,
+                                channel_name: "Shorts".into(),
+                                channel_id: None,
+                                channel_avatar_url: None,
+                                thumbnail_url,
+                                duration_text: Some("SHORTS".into()),
+                                duration_secs: Some(60),
+                                views_text: None,
+                                published_text: None,
+                                is_live: false,
+                                is_short: true,
+                                is_mix: false,
+                                playlist_id: None,
+                                watched_progress: 0.0,
+                                badges: Vec::new(),
+                                feedback_token: extract_feedback_token(tile),
+                            },
+                            params,
+                        );
+                    }
+                    return;
+                }
+            }
+            for v in map.values() {
+                collect_shorts_with_params_depth(v, out, depth + 1);
+            }
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                collect_shorts_with_params_depth(item, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parses `/youtubei/v1/reel/reel_watch_sequence` response into Shorts `VideoItem`s and optional continuation token.
+pub fn parse_reel_watch_sequence(root: &JsonValue) -> (Vec<VideoItem>, Option<String>) {
+    let mut items = Vec::new();
+    if let Some(entries) = root.get("entries").and_then(JsonValue::as_array) {
+        for entry in entries {
+            if ad_filter::is_ad_node(entry) {
+                continue;
+            }
+            let rwe = match entry
+                .path(&["command", "reelWatchEndpoint"])
+                .or_else(|| entry.get("reelWatchEndpoint"))
+            {
+                Some(r) => r,
+                None => continue,
+            };
+            let vid = match rwe.get("videoId").and_then(JsonValue::as_str).filter(|v| !v.is_empty()) {
+                Some(v) => v,
+                None => continue,
+            };
+            let hdr = rwe.path(&[
+                "overlay",
+                "reelPlayerOverlayRenderer",
+                "reelPlayerHeaderSupportedRenderers",
+                "reelPlayerHeaderRenderer",
+            ]);
+            let title = hdr
+                .and_then(|h| h.get("reelTitleText"))
+                .and_then(JsonValue::yt_text)
+                .or_else(|| rwe.get("title").and_then(JsonValue::yt_text))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "Shorts".to_string());
+            let channel_name = hdr
+                .and_then(|h| h.get("channelTitleText"))
+                .and_then(JsonValue::yt_text)
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| "Shorts".to_string());
+            let channel_id = hdr
+                .and_then(|h| h.path(&["channelNavigationEndpoint", "browseEndpoint", "browseId"]))
+                .and_then(JsonValue::as_str)
+                .filter(|id| id.starts_with("UC"))
+                .map(str::to_string);
+            let channel_avatar_url = hdr
+                .and_then(|h| h.get("channelThumbnail"))
+                .and_then(extract_largest_thumb);
+            let thumbnail_url = rwe
+                .get("thumbnail")
+                .and_then(extract_largest_thumb)
+                .unwrap_or_else(|| {
+                    format!("{}{}/oardefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid)
+                });
+            push_unique(
+                &mut items,
+                VideoItem {
+                    video_id: vid.to_string(),
+                    title,
+                    channel_name,
+                    channel_id,
+                    channel_avatar_url,
+                    thumbnail_url,
+                    duration_text: Some("SHORTS".into()),
+                    duration_secs: Some(60),
+                    views_text: None,
+                    published_text: None,
+                    is_live: false,
+                    is_short: true,
+                    is_mix: false,
+                    playlist_id: None,
+                    watched_progress: 0.0,
+                    badges: Vec::new(),
+                    feedback_token: None,
+                },
+            );
+        }
+    }
+    let cont = root
+        .get("continuation")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            root.path(&["continuationEndpoint", "continuationCommand", "token"])
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| find_continuation_token(root));
+    (items, cont)
 }

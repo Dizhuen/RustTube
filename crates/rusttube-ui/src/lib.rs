@@ -292,7 +292,6 @@ pub mod navigation {
     pub enum FocusZone {
         /// index 0 = Account Profile; index 1..=9 = NavSection::ALL[index - 1]
         SidebarRail { index: usize },
-        SearchBar,
         CategoryChips { index: usize },
         ShelfCard { shelf: usize, card: usize },
         SearchKeyboard { row: usize, col: usize },
@@ -586,30 +585,6 @@ pub mod navigation {
                     }
                     _ => {}
                 },
-                FocusZone::SearchBar => match key {
-                    RemoteKey::Left | RemoteKey::Back => {
-                        self.rail_expanded = true;
-                        self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
-                    }
-                    RemoteKey::Down => {
-                        if chip_count > 0 {
-                            self.focus = FocusZone::CategoryChips { index: self.selected_chip.min(chip_count - 1) };
-                        } else {
-                            let s0_scroll = self.shelf_scroll_x(0);
-                            let s0_len = shelf_counts.first().copied().unwrap_or(0);
-                            let c = if s0_len > 0 { s0_scroll.min(s0_len - 1) } else { 0 };
-                            self.shelf_scroll_y = 0;
-                            self.set_shelf_scroll_x(0, c.min(s0_scroll));
-                            self.last_shelf_focus = (0, c);
-                            self.focus = FocusZone::ShelfCard { shelf: 0, card: c };
-                        }
-                    }
-                    RemoteKey::Select => {
-                        self.active_section = NavSection::Search;
-                        self.push_screen(ActiveScreen::Browse(NavSection::Search));
-                    }
-                    _ => {}
-                },
                 FocusZone::CategoryChips { index } => match key {
                     RemoteKey::Left if index > 0 => self.focus = FocusZone::CategoryChips { index: index - 1 },
                     RemoteKey::Left | RemoteKey::Back => {
@@ -630,6 +605,50 @@ pub mod navigation {
                     RemoteKey::Select => self.selected_chip = index,
                     _ => {}
                 },
+                FocusZone::ShelfCard { shelf: _, card } if self.screen == ActiveScreen::Browse(NavSection::Shorts) => {
+                    let total = shelf_counts.first().copied().unwrap_or(0);
+                    let cols = 5usize;
+                    match key {
+                        RemoteKey::Left if card % cols > 0 => {
+                            let next_c = card - 1;
+                            self.last_shelf_focus = (0, next_c);
+                            self.focus = FocusZone::ShelfCard { shelf: 0, card: next_c };
+                        }
+                        RemoteKey::Left | RemoteKey::Back => {
+                            self.last_shelf_focus = (0, card);
+                            self.rail_expanded = true;
+                            self.focus = FocusZone::SidebarRail { index: sidebar_index_for(self.active_section) };
+                        }
+                        RemoteKey::Right if card + 1 < total => {
+                            let next_c = card + 1;
+                            let row = next_c / cols;
+                            if row >= self.shelf_scroll_y + 2 {
+                                self.shelf_scroll_y = row - 1;
+                            }
+                            self.last_shelf_focus = (0, next_c);
+                            self.focus = FocusZone::ShelfCard { shelf: 0, card: next_c };
+                        }
+                        RemoteKey::Up if card >= cols => {
+                            let next_c = card - cols;
+                            let row = next_c / cols;
+                            if row < self.shelf_scroll_y {
+                                self.shelf_scroll_y = row;
+                            }
+                            self.last_shelf_focus = (0, next_c);
+                            self.focus = FocusZone::ShelfCard { shelf: 0, card: next_c };
+                        }
+                        RemoteKey::Down if total > 0 && ((card / cols) + 1) * cols < total => {
+                            let next_c = (card + cols).min(total - 1);
+                            let row = next_c / cols;
+                            if row >= self.shelf_scroll_y + 2 {
+                                self.shelf_scroll_y = row - 1;
+                            }
+                            self.last_shelf_focus = (0, next_c);
+                            self.focus = FocusZone::ShelfCard { shelf: 0, card: next_c };
+                        }
+                        _ => {}
+                    }
+                }
                 FocusZone::ShelfCard { shelf, card } => match key {
                     RemoteKey::Left if card > 0 => {
                         let next_c = card - 1;
@@ -1256,6 +1275,9 @@ pub mod screens {
                                     watchtime_url: None,
                                     tracking_cpn: String::new(),
                                     storyboard: None,
+            is_liked: None,
+            is_disliked: None,
+            is_subscribed: None,
                                 };
                                 crate::panels::draw_player_panel(dl, &stub, cfg, pd, slide, pop);
                             }
@@ -1284,6 +1306,10 @@ pub mod screens {
             }
             ActiveScreen::Browse(NavSection::Search) => {
                 draw_search_screen(dl, nav, feed, search, extra);
+                draw_sidebar(dl, nav, cfg, extra);
+            }
+            ActiveScreen::Browse(NavSection::Shorts) => {
+                draw_shorts_browse_screen(dl, nav, feed, extra);
                 draw_sidebar(dl, nav, cfg, extra);
             }
             ActiveScreen::Browse(NavSection::Settings) => {
@@ -1572,6 +1598,63 @@ pub mod screens {
     fn draw_top_brand(dl: &mut DrawList) {
         dl.icon(IconKind::YoutubeBadge, 1672.0, 68.0, 44.0, [0xFF, 0xFF, 0xFF, 0xFF]);
         dl.text(1716.0, 46.0, 42.0, TEXT_PRIMARY, true, "YouTube");
+    }
+
+    fn draw_shorts_browse_screen(dl: &mut DrawList, nav: &NavigationState, feed: &FeedPage, extra: &FrameExtra<'_>) {
+        let left = extra.anim.map(|a| a.sidebar_w + 28.0).unwrap_or(if nav.rail_expanded { RAIL_EXPANDED_W + 32.0 } else { CONTENT_LEFT });
+        draw_top_brand(dl);
+
+        dl.icon(IconKind::Shorts, left + 18.0, 68.0, 34.0, YT_RED);
+        dl.text(left + 44.0, 48.0, 34.0, TEXT_PRIMARY, true, "Shorts");
+
+        let items: &[VideoItem] = feed.shelves.first().map(|sh| sh.items.as_slice()).unwrap_or(&[]);
+        if items.is_empty() {
+            if let Some(err) = extra.feed_error {
+                dl.rounded_rect(left, 180.0, 980.0, 180.0, 20.0, BG_SURFACE, Some((2.0, YT_RED)));
+                dl.text(left + 36.0, 216.0, 28.0, TEXT_PRIMARY, true, "Не удалось загрузить Shorts");
+                dl.text_clipped(left + 36.0, 264.0, 20.0, TEXT_SECONDARY, false, err, 908.0);
+                dl.text(left + 36.0, 312.0, 20.0, TEXT_PRIMARY, true, "Нажмите OK для повторной загрузки или Влево для меню");
+            } else {
+                dl.text(left, 118.0, 24.0, TEXT_SECONDARY, true, "Загрузка ленты Shorts...");
+                let card_w = 296.0_f32;
+                let card_h = 526.0_f32;
+                let gap_x = 26.0_f32;
+                for col in 0..5 {
+                    let x = left + (col as f32) * (card_w + gap_x);
+                    if x > LOGICAL_WIDTH { break; }
+                    dl.rounded_rect(x, 166.0, card_w, card_h, 16.0, [0x1C, 0x1E, 0x24, 0xFF], None);
+                }
+            }
+            return;
+        }
+
+        let cols = 5usize;
+        let card_w = 296.0_f32;
+        let card_h = 526.0_f32;
+        let gap_x = 26.0_f32;
+        let step_y = card_h + 28.0;
+        let content_y = 112.0_f32;
+        let focus_pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
+        let focused_idx = match nav.focus {
+            FocusZone::ShelfCard { card, .. } => Some(card),
+            _ => None,
+        };
+        let scroll_row = nav.shelf_scroll_y;
+        for (idx, item) in items.iter().enumerate() {
+            let row = idx / cols;
+            if row < scroll_row || row >= scroll_row + 2 {
+                continue;
+            }
+            let vis_row = row - scroll_row;
+            let col = idx % cols;
+            let cx = left + (col as f32) * (card_w + gap_x);
+            let cy = content_y + (vis_row as f32) * step_y;
+            if cy > LOGICAL_HEIGHT || cx > LOGICAL_WIDTH {
+                continue;
+            }
+            let focused = focused_idx == Some(idx);
+            crate::panels::draw_shorts_card(dl, item, cx, cy, card_w, card_h, focused, focus_pop);
+        }
     }
 
     fn draw_home_screen(dl: &mut DrawList, nav: &NavigationState, cfg: &AppConfig, feed: &FeedPage, extra: &FrameExtra<'_>) {
@@ -2995,9 +3078,11 @@ mod p2_ui_tests {
     #[test]
     fn test_subscriptions_channel_strip_and_shorts_five_buttons() {
         let mut dl = DrawList::default();
-        let mut nav = NavigationState::default();
-        nav.active_section = NavSection::Subscriptions;
-        nav.screen = navigation::ActiveScreen::Browse(NavSection::Subscriptions);
+        let nav = NavigationState {
+            active_section: NavSection::Subscriptions,
+            screen: navigation::ActiveScreen::Browse(NavSection::Subscriptions),
+            ..NavigationState::default()
+        };
         let cfg = AppConfig::default();
         let feed = FeedPage {
             chips: vec![],

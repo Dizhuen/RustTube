@@ -314,6 +314,10 @@ impl InnerTubeClient {
         self.decipherer.evict_idle_runtime()
     }
 
+    pub fn set_decipher_cache_dir(&self, dir: std::path::PathBuf) {
+        self.decipherer.set_cache_dir(dir);
+    }
+
     pub fn playback_profiles(&self) -> &'static [ClientProfile] {
         if self.is_signed_in() {
             &AUTHED_PLAYBACK_PROFILES
@@ -591,6 +595,10 @@ impl InnerTubeClient {
     pub fn browse_section(&self, section: NavSection, params: Option<&str>) -> Result<FeedPage> {
         let is_ru = self.language.read().map(|g| *g == Language::Ru).unwrap_or(true);
 
+        if section == NavSection::Shorts && params.is_none() {
+            return self.fetch_shorts_feed();
+        }
+
         // Library (signed in): aggregate real History + Watch Later + Liked Videos via TVHTML5 (exact Leantube browseIds)
         if section == NavSection::Library && self.is_signed_in() && params.is_none() {
             let mut shelves = Vec::new();
@@ -625,10 +633,7 @@ impl InnerTubeClient {
                 ("FEwhat_to_watch", ClientProfile::TvHtml5),
                 ("FEwhat_to_watch", ClientProfile::Web),
             ],
-            NavSection::Shorts => &[
-                ("FEshorts", ClientProfile::TvHtml5),
-                ("FEshorts", ClientProfile::Web),
-            ],
+            NavSection::Shorts => &[],
             NavSection::Subscriptions => &[
                 ("FEsubscriptions", ClientProfile::TvHtml5),
             ],
@@ -701,7 +706,7 @@ impl InnerTubeClient {
 
         let fallback_q = match section {
             NavSection::Home => if is_ru { Some("популярные видео") } else { Some("popular videos") },
-            NavSection::Shorts => Some("#shorts"),
+            NavSection::Shorts => None,
             NavSection::Gaming => if is_ru { Some("видеоигры") } else { Some("gaming") },
             NavSection::Music => if is_ru { Some("музыка клипы") } else { Some("official music video") },
             NavSection::Sports => if is_ru { Some("спорт лучшие моменты") } else { Some("sports highlights") },
@@ -1045,10 +1050,10 @@ mod p0_innertube_tests {
             }
         }"#;
         let val = JsonValue::parse(json_str).unwrap();
-        let (_views, _likes, date, desc, avatar) = parser::collect_primary_info(&val);
-        assert_eq!(date.as_deref(), Some("18 дек. 2025 г."));
-        assert!(desc.as_deref().unwrap_or("").contains("Полное описание ролика."));
-        assert_eq!(avatar.as_deref(), Some("https://yt3.ggpht.com/s176=c-k-c0x00ffffff-no-rj"));
+        let pi = parser::collect_primary_info(&val);
+        assert_eq!(pi.publish_date.as_deref(), Some("18 дек. 2025 г."));
+        assert!(pi.description.as_deref().unwrap_or("").contains("Полное описание ролика."));
+        assert_eq!(pi.channel_avatar_url.as_deref(), Some("https://yt3.ggpht.com/s176=c-k-c0x00ffffff-no-rj"));
     }
 }
 
@@ -1744,5 +1749,359 @@ mod p2_innertube_tests {
         assert!(page.subscribed_channels.iter().any(|c| c.channel_id == "UCcosmos001" && c.avatar_url.as_deref() == Some("https://yt3.ggpht.com/av_cosmos.jpg")));
         assert!(page.subscribed_channels.iter().any(|c| c.channel_id == "UCtile001"));
         assert!(page.subscribed_channels.iter().any(|c| c.channel_id == "UClock003"));
+    }
+}
+
+#[cfg(test)]
+mod p3_innertube_tests {
+    use super::*;
+    use rusttube_core::http::{HttpClient, HttpRequest, HttpResponse};
+    use std::sync::{Arc, Mutex};
+
+    type ScriptedHandler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse> + Send + Sync>;
+
+    struct ScriptedHttp {
+        handler: ScriptedHandler,
+    }
+
+    impl HttpClient for ScriptedHttp {
+        fn execute(&self, req: &HttpRequest) -> Result<HttpResponse> {
+            (self.handler)(req)
+        }
+    }
+
+    #[test]
+    fn test_browse_channel_uses_web_for_header_and_tabs() {
+        let seen_clients: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_clients);
+        let http: Arc<dyn HttpClient> = Arc::new(ScriptedHttp {
+            handler: Box::new(move |req: &HttpRequest| {
+                let body_str = req
+                    .body
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_default();
+                let cname = if body_str.contains(r#""clientName":"WEB""#) {
+                    "WEB"
+                } else if body_str.contains(r#""clientName":"TVHTML5""#) {
+                    "TVHTML5"
+                } else {
+                    "OTHER"
+                };
+                seen_clone.lock().unwrap().push(cname.to_string());
+                if cname == "WEB" {
+                    let web_json = r#"{
+                        "header": {
+                            "pageHeaderRenderer": {
+                                "pageTitle": "Космос Просто",
+                                "content": {
+                                    "pageHeaderViewModel": {
+                                        "title": { "dynamicTextViewModel": { "text": { "content": "Космос Просто" } } },
+                                        "banner": { "imageBannerViewModel": { "image": { "sources": [{ "url": "//yt3.googleusercontent.com/banner_web.jpg" }] } } },
+                                        "image": { "decoratedAvatarViewModel": { "avatar": { "avatarViewModel": { "image": { "sources": [{ "url": "//yt3.ggpht.com/av_web.jpg" }] } } } } },
+                                        "metadata": { "contentMetadataViewModel": { "metadataRows": [{ "metadataParts": [{ "text": { "content": "@kosmosprosto" } }, { "text": { "content": "1.2M подписчиков" } }] }] } }
+                                    }
+                                }
+                            }
+                        },
+                        "contents": {
+                            "twoColumnBrowseResultsRenderer": {
+                                "tabs": [
+                                    { "tabRenderer": { "title": "Главная", "selected": true, "endpoint": { "browseEndpoint": { "browseId": "UC_cosmo_99", "params": "EgZob21l" } }, "content": { "sectionListRenderer": { "contents": [] } } } },
+                                    { "tabRenderer": { "title": "Видео", "selected": false, "endpoint": { "browseEndpoint": { "browseId": "UC_cosmo_99", "params": "EgZ2aWRlb3M" } } } }
+                                ]
+                            }
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: web_json.as_bytes().to_vec() })
+                } else {
+                    let tv_json = r#"{
+                        "header": {
+                            "c4TabbedHeaderRenderer": {
+                                "subscribeButton": {
+                                    "subscribeButtonRenderer": { "subscribed": true }
+                                }
+                            }
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: tv_json.as_bytes().to_vec() })
+                }
+            }),
+        });
+
+        let client = InnerTubeClient::new(http, Language::Ru, "RU");
+        client.set_access_token(Some("ya29.test_token".to_string()));
+        let ch = client.browse_channel("UC_cosmo_99", None).expect("browse_channel ok");
+        assert_eq!(ch.title, "Космос Просто");
+        assert_eq!(ch.handle.as_deref(), Some("@kosmosprosto"));
+        assert_eq!(ch.banner_url.as_deref(), Some("https://yt3.googleusercontent.com/banner_web.jpg"));
+        assert_eq!(ch.avatar_url.as_deref(), Some("https://yt3.ggpht.com/av_web.jpg"));
+        assert_eq!(ch.tabs.len(), 2);
+        assert_eq!(ch.tabs[1], ("Видео".to_string(), "EgZ2aWRlb3M".to_string()));
+        assert!(ch.is_subscribed, "authed TvHtml5 check should populate is_subscribed=true");
+        let calls = seen_clients.lock().unwrap();
+        assert_eq!(calls[0], "WEB", "first channel request must use ClientProfile::Web");
+    }
+
+    #[test]
+    fn test_live_stream_without_hls_falls_back_to_hls_profile() {
+        let http: Arc<dyn HttpClient> = Arc::new(ScriptedHttp {
+            handler: Box::new(|req: &HttpRequest| {
+                if req.url.contains("manifest.m3u8") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: b"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000
+chunk.m3u8
+".to_vec(),
+                    });
+                }
+                let body_str = req
+                    .body
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).to_string())
+                    .unwrap_or_default();
+                if body_str.contains(r#""clientName":"IOS""#) {
+                    let hls_json = r#"{
+                        "playabilityStatus": { "status": "OK" },
+                        "videoDetails": {
+                            "videoId": "liveVid0001",
+                            "title": "24/7 Live Stream",
+                            "author": "LiveCh",
+                            "channelId": "UClive001",
+                            "lengthSeconds": "0",
+                            "isLive": true,
+                            "isLiveContent": true
+                        },
+                        "streamingData": {
+                            "hlsManifestUrl": "https://manifest.googlevideo.com/api/manifest/hls_variant/manifest.m3u8"
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: hls_json.as_bytes().to_vec() })
+                } else {
+                    // TV_DOWNGRADED / TV_SAMSUNG returns live DASH without hlsManifestUrl
+                    let dash_live_json = r#"{
+                        "playabilityStatus": { "status": "OK" },
+                        "videoDetails": {
+                            "videoId": "liveVid0001",
+                            "title": "24/7 Live Stream",
+                            "author": "LiveCh",
+                            "channelId": "UClive001",
+                            "lengthSeconds": "0",
+                            "isLive": true,
+                            "isLiveContent": true
+                        },
+                        "streamingData": {
+                            "adaptiveFormats": [
+                                {
+                                    "itag": 136,
+                                    "url": "https://rr1.googlevideo.com/videoplayback?id=live136",
+                                    "mimeType": "video/mp4; codecs=\"avc1.64001f\"",
+                                    "width": 1280,
+                                    "height": 720,
+                                    "fps": 30,
+                                    "bitrate": 2000000
+                                }
+                            ]
+                        }
+                    }"#;
+                    Ok(HttpResponse { status: 200, body: dash_live_json.as_bytes().to_vec() })
+                }
+            }),
+        });
+
+        let client = InnerTubeClient::new(http, Language::Ru, "RU");
+        client.set_access_token(Some("ya29.test_token".to_string()));
+        let info = client.fetch_playback("liveVid0001").expect("live playback should resolve via HLS");
+        assert!(info.is_live);
+        assert!(
+            info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_ref()).is_some(),
+            "live playback must carry hls_manifest_url"
+        );
+        assert!(
+            info.video_streams.is_empty(),
+            "live playback routed to HLS must clear DASH video_streams so run_mp4_loop is never used"
+        );
+    }
+
+    #[test]
+    fn test_parse_reel_watch_sequence_shorts_feed() {
+        let seq_json = r#"{
+            "entries": [
+                {
+                    "command": {
+                        "reelWatchEndpoint": {
+                            "videoId": "shrtSeq0001",
+                            "overlay": {
+                                "reelPlayerOverlayRenderer": {
+                                    "reelPlayerHeaderSupportedRenderers": {
+                                        "reelPlayerHeaderRenderer": {
+                                            "reelTitleText": { "simpleText": "Быстрый факт о Марсе" },
+                                            "channelTitleText": { "runs": [{ "text": "Космос" }] },
+                                            "channelNavigationEndpoint": { "browseEndpoint": { "browseId": "UCmars001" } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "command": {
+                        "reelWatchEndpoint": {
+                            "videoId": "shrtSeq0002"
+                        }
+                    }
+                }
+            ],
+            "continuation": "REEL_CONT_TOKEN_99"
+        }"#;
+        let root = JsonValue::parse(seq_json).expect("valid JSON");
+        let (items, cont) = parser::parse_reel_watch_sequence(&root);
+        assert_eq!(items.len(), 2);
+        assert_eq!(cont.as_deref(), Some("REEL_CONT_TOKEN_99"));
+        assert_eq!(items[0].video_id, "shrtSeq0001");
+        assert_eq!(items[0].title, "Быстрый факт о Марсе");
+        assert_eq!(items[0].channel_name, "Космос");
+        assert_eq!(items[0].channel_id.as_deref(), Some("UCmars001"));
+        assert!(items[0].is_short);
+        assert_eq!(items[1].video_id, "shrtSeq0002");
+        assert!(items[1].is_short);
+        assert!(
+            items[1].thumbnail_url.ends_with("/oardefault.jpg"),
+            "fallback vertical thumb must use oardefault.jpg, got {}",
+            items[1].thumbnail_url
+        );
+    }
+
+    #[test]
+    fn test_collect_primary_info_extracts_like_and_subscribe_status() {
+        let next_json = r#"{
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "results": {
+                        "results": {
+                            "contents": [
+                                {
+                                    "videoPrimaryInfoRenderer": {
+                                        "videoActions": {
+                                            "menuRenderer": {
+                                                "topLevelButtons": [
+                                                    {
+                                                        "segmentedLikeDislikeButtonViewModel": {
+                                                            "likeButtonViewModel": {
+                                                                "likeButtonViewModel": {
+                                                                    "toggleButtonViewModel": {
+                                                                        "toggleButtonViewModel": {
+                                                                            "defaultButtonViewModel": { "buttonViewModel": { "title": "12 тыс." } },
+                                                                            "isTogglingDisabled": false
+                                                                        }
+                                                                    },
+                                                                    "likeStatusEntity": { "likeStatus": "LIKE" }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "videoSecondaryInfoRenderer": {
+                                        "subscribeButton": {
+                                            "subscribeButtonRenderer": {
+                                                "subscribed": true
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let root = JsonValue::parse(next_json).expect("valid JSON");
+        let details = parser::collect_primary_info(&root);
+        assert_eq!(details.is_liked, Some(true));
+        assert_eq!(details.is_disliked, Some(false));
+        assert_eq!(details.is_subscribed, Some(true));
+    }
+
+    #[test]
+    fn test_watched_progress_parsed_in_video_renderer_and_lockup() {
+        let feed_json = r#"{
+            "contents": {
+                "tvBrowseRenderer": {
+                    "content": {
+                        "tvSurfaceContentRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "shelfRenderer": {
+                                                "title": { "simpleText": "История" },
+                                                "content": {
+                                                    "horizontalListRenderer": {
+                                                        "items": [
+                                                            {
+                                                                "videoRenderer": {
+                                                                    "videoId": "histVid0001",
+                                                                    "title": { "simpleText": "История 1" },
+                                                                    "thumbnailOverlays": [
+                                                                        {
+                                                                            "thumbnailOverlayResumePlaybackRenderer": {
+                                                                                "percentDurationWatched": 64
+                                                                            }
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            },
+                                                            {
+                                                                "lockupViewModel": {
+                                                                    "contentId": "histVid0002",
+                                                                    "contentImage": {
+                                                                        "thumbnailViewModel": {
+                                                                            "overlays": [
+                                                                                {
+                                                                                    "thumbnailBottomOverlayViewModel": {
+                                                                                        "progressBar": {
+                                                                                            "thumbnailOverlayProgressBarViewModel": {
+                                                                                                "startPercent": 42
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            ]
+                                                                        }
+                                                                    },
+                                                                    "metadata": {
+                                                                        "lockupMetadataViewModel": {
+                                                                            "title": { "content": "История 2" }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+        let root = JsonValue::parse(feed_json).expect("valid JSON");
+        let page = parser::parse_feed_page(&root);
+        assert_eq!(page.shelves.len(), 1);
+        let items = &page.shelves[0].items;
+        assert_eq!(items.len(), 2);
+        assert!((items[0].watched_progress - 0.64).abs() < 0.01);
+        assert!((items[1].watched_progress - 0.42).abs() < 0.01);
     }
 }

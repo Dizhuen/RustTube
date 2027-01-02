@@ -648,7 +648,11 @@ impl HttpClient for CurlHttpClient {
                     crate::rt_debug!("http", "{} {} -> {} ({}B, {}ms)", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
                 } else {
                     (self.easy_cleanup)(curl);
-                    crate::rt_warn!("http", "{} {} -> HTTP {} ({}B, {}ms) [handle evicted]", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
+                    if status_u16 == 428 && req.url.contains("oauth2.googleapis.com/token") {
+                        crate::rt_debug!("http", "{} {} -> HTTP 428 authorization_pending ({}B, {}ms)", method_s, url_log, response_body.len(), elapsed_ms);
+                    } else {
+                        crate::rt_warn!("http", "{} {} -> HTTP {} ({}B, {}ms) [handle evicted]", method_s, url_log, status_u16, response_body.len(), elapsed_ms);
+                    }
                 }
                 Ok(HttpResponse { status: status_u16, body: response_body })
             } else if write_state.cancelled

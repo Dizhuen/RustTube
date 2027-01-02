@@ -15,7 +15,10 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
             match res {
                 Ok(mut loaded) => {
                     if sec == NavSection::Library
-                        && (app.store.auth_tokens.is_none() || loaded.shelves.is_empty())
+                        && should_prepend_local_library(
+                            app.store.auth_tokens.is_some(),
+                            loaded.shelves.is_empty(),
+                        )
                     {
                         prepend_local_library_shelves(&app.store, &mut loaded);
                     }
@@ -31,6 +34,8 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                                 .iter()
                                 .flat_map(|s| s.items.iter().cloned())
                                 .collect();
+                            app.shorts_continuation = loaded.continuation_token.clone();
+                            app.shorts_cont_inflight = false;
                         }
                         app.feed = loaded;
                         app.feed_error = None;
@@ -285,6 +290,50 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                             }
                         }
                         }
+                        if let Some(ref w) = app.active_watch {
+                            let has_tracking = w.playback_url.is_some() && w.watchtime_url.is_some();
+                            spawn_watch_details_hydration(
+                                &app.innertube,
+                                &w.video_id,
+                                &app.current_cpn,
+                                &w.stream_profile,
+                                has_tracking,
+                                &app.msg_tx,
+                            );
+                        }
+                        if app.nav.screen == ActiveScreen::ShortsPlayer {
+                            if let Some(next_sh) = app.shorts_items.get(app.shorts_idx + 1).cloned() {
+                                let already_ready = app
+                                    .preloaded_watch
+                                    .as_ref()
+                                    .map(|pw| pw.is_fresh_for(&next_sh.video_id))
+                                    .unwrap_or(false);
+                                let already_inflight = app.preload_inflight_vid.as_deref()
+                                    == Some(next_sh.video_id.as_str());
+                                if !already_ready && !already_inflight {
+                                    app.preload_inflight_vid = Some(next_sh.video_id.clone());
+                                    let gen_id = app.preload_gen.load(Ordering::Acquire);
+                                    let gen_arc = app.preload_gen.clone();
+                                    let it_p = app.innertube.clone();
+                                    let tx_p = app.msg_tx.clone();
+                                    let next_vid = next_sh.video_id.clone();
+                                    app.bg_pool.submit_coalesced("shorts_preload", move || {
+                                        let res = it_p
+                                            .fetch_playback_cancellable(&next_vid, &gen_arc, gen_id)
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx_p.send(AsyncMsg::PreloadReady(gen_id, next_vid, res));
+                                    });
+                                }
+                            }
+                            if !app.shorts_cont_inflight
+                                && app.shorts_idx + 3 >= app.shorts_items.len()
+                            {
+                                if let Some(ref tok) = app.shorts_continuation {
+                                    app.shorts_cont_inflight = true;
+                                    spawn_shorts_continuation(&app.innertube, tok, &app.msg_tx);
+                                }
+                            }
+                        }
                         app.autoplay_started = None;
                         app.osd_force_hidden = false;
                         app.last_osd_activity = Instant::now();
@@ -390,8 +439,16 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                     if let Some(ref av) = ch.avatar_url {
                         app.thumb_loader.enqueue_image_url(format!("av:{}", ch.channel_id), av.clone(), 160, 160, &mut app.queued_thumbs);
                     }
-                    if ch.is_subscribed && !app.store.is_subscribed(&ch.channel_id) {
-                        app.store.toggle_subscribe(&ch.channel_id, &ch.title);
+                    if ch.is_subscribed {
+                        if !app.store.is_subscribed(&ch.channel_id) {
+                            app.store.subscribed_channels.insert(ch.channel_id.clone(), ch.title.clone());
+                            app.store.save();
+                        }
+                    } else if app.store.auth_tokens.is_some() {
+                        // Server explicitly confirmed not subscribed on signed-in account: sync removal.
+                        if app.store.subscribed_channels.remove(&ch.channel_id).is_some() {
+                            app.store.save();
+                        }
                     } else if app.store.is_subscribed(&ch.channel_id) {
                         ch.is_subscribed = true;
                     }
@@ -555,6 +612,7 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
             app.feed_loading = true;
             app.feed_error = None;
             spawn_browse_section(&app.innertube, NavSection::Home, None, &app.msg_tx);
+            spawn_account_sync(&app.innertube, &app.msg_tx);
             app.sb_toast = Some(("Вход в аккаунт Google выполнен".into(), Instant::now()));
         }
         AsyncMsg::DevModeUrlReceived(url) => {
@@ -862,6 +920,207 @@ pub(crate) fn process_async_msg(app: &mut AppState, msg: AsyncMsg) {
                 }
                 if let Some(ref mut item) = app.active_video_item {
                     item.title = clean_title;
+                }
+            }
+        }
+        AsyncMsg::WatchDetailsReady(vid, mut details, tv_pb_url, tv_wt_url) => {
+            if vid != app.active_video_id {
+                return;
+            }
+            filter_hidden_items(&app.store, &mut details.related);
+            apply_progress_to_items(&app.store, &mut details.related);
+            if !details.related.is_empty() {
+                app.thumb_loader.enqueue_video_items(&details.related, &mut app.queued_thumbs);
+                if app.watch_queue.is_empty() {
+                    app.watch_queue = details.related.clone();
+                    app.watch_queue_idx = 0;
+                }
+            }
+            for (i, ch) in details.chapters.iter().enumerate() {
+                if let Some(ref url) = ch.thumbnail_url {
+                    app.thumb_loader.enqueue_image_url(
+                        format!("ch:{}:{}", vid, i),
+                        url.clone(),
+                        160,
+                        90,
+                        &mut app.queued_thumbs,
+                    );
+                }
+            }
+            if let Some(ref ctok) = details.comments_token {
+                if !app.comments_inflight && app.comments.is_empty() {
+                    app.comments_inflight = true;
+                    let it = app.innertube.clone();
+                    let tx = app.msg_tx.clone();
+                    let tok = ctok.clone();
+                    let v = vid.clone();
+                    std::thread::spawn(move || {
+                        if let Ok((items, next_tok)) = it.fetch_comments(&tok) {
+                            let _ = tx.send(AsyncMsg::CommentsLoaded(v, items, next_tok, false));
+                        } else {
+                            let _ = tx.send(AsyncMsg::CommentsLoaded(v, Vec::new(), None, true));
+                        }
+                    });
+                }
+            }
+            if app.live_chat_token.is_none() && details.live_chat_token.is_some() {
+                app.live_chat_token = details.live_chat_token.clone();
+            }
+            // Sync two-way like / dislike / subscribe state from server
+            if let Some(liked) = details.is_liked {
+                if liked {
+                    app.store.liked_ids.insert(vid.clone());
+                } else {
+                    app.store.liked_ids.remove(&vid);
+                }
+            }
+            if let Some(disliked) = details.is_disliked {
+                app.is_disliked = disliked;
+            }
+            let mut need_report_start: Option<(String, String, f64)> = None;
+            if let Some(ref mut w) = app.active_watch {
+                if w.related_videos.is_empty() {
+                    w.related_videos = details.related;
+                }
+                if w.chapters.is_empty() {
+                    w.chapters = details.chapters;
+                }
+                if w.comments_continuation.is_none() {
+                    w.comments_continuation = details.comments_token;
+                }
+                if w.description.is_empty() {
+                    if let Some(desc) = details.description {
+                        w.description = desc;
+                    }
+                }
+                if w.view_count.is_none() {
+                    w.view_count = details.view_count;
+                }
+                if w.like_count_text.is_none() {
+                    w.like_count_text = details.like_count_text;
+                }
+                if w.publish_date.is_none() {
+                    w.publish_date = details.publish_date;
+                }
+                if w.channel_avatar_url.is_none() {
+                    if let Some(av) = details.channel_avatar_url {
+                        if let Some(ref cid) = w.channel_id {
+                            app.thumb_loader.enqueue_image_url(
+                                format!("av:{}", cid),
+                                av.clone(),
+                                160,
+                                160,
+                                &mut app.queued_thumbs,
+                            );
+                        }
+                        w.channel_avatar_url = Some(av);
+                    }
+                }
+                if let Some(ref mut li) = w.live_info {
+                    if li.live_chat_continuation.is_none() {
+                        li.live_chat_continuation = details.live_chat_token;
+                    }
+                }
+                w.is_liked = details.is_liked;
+                w.is_disliked = details.is_disliked;
+                w.is_subscribed = details.is_subscribed;
+                if let (Some(sub), Some(ref cid)) = (details.is_subscribed, &w.channel_id) {
+                    if sub {
+                        app.store.subscribed_channels.insert(cid.clone(), w.channel_name.clone());
+                    } else if app.store.auth_tokens.is_some() {
+                        app.store.subscribed_channels.remove(cid);
+                    }
+                }
+                let had_pb_url = w.playback_url.is_some();
+                if let Some(pb_url) = tv_pb_url {
+                    w.playback_url = Some(pb_url.clone());
+                    if app.store.auth_tokens.is_some() && !had_pb_url {
+                        need_report_start = Some((pb_url, w.video_id.clone(), w.length_secs));
+                    }
+                }
+                if let Some(wt_url) = tv_wt_url {
+                    w.watchtime_url = Some(wt_url);
+                }
+            }
+            if let Some((pb_url, vid_id, len)) = need_report_start {
+                let it = app.innertube.clone();
+                let cpn = app.current_cpn.clone();
+                std::thread::spawn(move || {
+                    let _ = it.report_playback_start(&pb_url, &vid_id, &cpn, len);
+                });
+            }
+        }
+        AsyncMsg::AccountSynced(subs, wl_ids) => {
+            let mut changed = false;
+            if !subs.is_empty() {
+                app.store.subscribed_channels = subs;
+                changed = true;
+            }
+            if !wl_ids.is_empty() {
+                let existing: HashSet<String> = app
+                    .store
+                    .watch_later
+                    .iter()
+                    .map(|v| v.video_id.clone())
+                    .collect();
+                for vid in wl_ids {
+                    if !existing.contains(&vid) {
+                        app.store.watch_later.push(VideoItem {
+                            video_id: vid.clone(),
+                            title: vid.clone(),
+                            channel_name: String::new(),
+                            channel_id: None,
+                            channel_avatar_url: None,
+                            thumbnail_url: format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", vid),
+                            duration_text: None,
+                            duration_secs: None,
+                            views_text: None,
+                            published_text: None,
+                            is_live: false,
+                            is_short: false,
+                            is_mix: false,
+                            playlist_id: None,
+                            watched_progress: 0.0,
+                            badges: Vec::new(),
+                            feedback_token: None,
+                        });
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                app.store.save();
+            }
+            rusttube_core::rt_info!(
+                "sync",
+                "account state applied: subs={} watch_later={}",
+                app.store.subscribed_channels.len(),
+                app.store.watch_later.len()
+            );
+        }
+        AsyncMsg::ShortsContinuationLoaded(res) => {
+            app.shorts_cont_inflight = false;
+            if let Ok((mut more, next_tok)) = res {
+                filter_hidden_items(&app.store, &mut more);
+                apply_progress_to_items(&app.store, &mut more);
+                app.thumb_loader.enqueue_video_items(&more, &mut app.queued_thumbs);
+                app.shorts_continuation = next_tok;
+                let mut existing: HashSet<String> = app
+                    .shorts_items
+                    .iter()
+                    .map(|v| v.video_id.clone())
+                    .collect();
+                for it in more {
+                    if existing.insert(it.video_id.clone()) {
+                        if app.nav.active_section == NavSection::Shorts {
+                            if let Some(sh) = app.feed.shelves.first_mut() {
+                                if !sh.items.iter().any(|x| x.video_id == it.video_id) {
+                                    sh.items.push(it.clone());
+                                }
+                            }
+                        }
+                        app.shorts_items.push(it);
+                    }
                 }
             }
         }

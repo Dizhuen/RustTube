@@ -86,6 +86,7 @@ fn main() {
         Err(_) => Arc::new(MockHttpClient::new()),
     };
     let innertube = Arc::new(InnerTubeClient::new(http.clone(), cfg.language, &cfg.region_code));
+    innertube.set_decipher_cache_dir(data_dir.clone());
     {
         let it_warm = innertube.clone();
         std::thread::spawn(move || {
@@ -146,6 +147,9 @@ fn main() {
         if let Some(ref url) = acc.account_avatar_url {
             thumb_loader.enqueue_image_url(format!("acc:{}", i), url.clone(), 220, 220, &mut queued_thumbs);
         }
+    }
+    if startup_refresh_token.is_none() && store.auth_tokens.is_some() {
+        spawn_account_sync(&innertube, &msg_tx);
     }
     if let Some((rt, prev_name, prev_handle, prev_av)) = startup_refresh_token {
         let it = innertube.clone();
@@ -386,6 +390,8 @@ fn main() {
         last_seek_at,
         shorts_items,
         shorts_idx,
+        shorts_continuation: None,
+        shorts_cont_inflight: false,
         #[cfg(feature = "sponsorblock")]
         sb_engine,
         #[cfg(feature = "sponsorblock")]

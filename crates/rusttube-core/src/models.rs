@@ -239,6 +239,9 @@ pub struct PlaybackInfo {
     pub watchtime_url: Option<String>,
     pub tracking_cpn: String,
     pub storyboard: Option<StoryboardSpec>,
+    pub is_liked: Option<bool>,
+    pub is_disliked: Option<bool>,
+    pub is_subscribed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

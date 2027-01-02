@@ -34,7 +34,7 @@
 
 ### `crates/rusttube-core/src/` — Базовые модели, сеть, хранилище, утилиты
 - `models.rs` — доменные структуры (`VideoItem` с `watched_progress: f32` и `channel_avatar_url`, `SubscribedChannel`, `FeedPage` с `subscribed_channels`, `PlaybackInfo` с `stream_user_agent`, `playback_url`, `watchtime_url`, `tracking_cpn`, `chapters`, `captions`, `related_videos`, структуры лент, полок, комментариев, глав, плейлистов).
-- `http.rs` — собственный HTTP/HTTPS-клиент с keep-alive пулом на **12 соединений** и детектором зависания скорости (low-speed stall detection) для стабильной загрузки VOD и миниатюр.
+- `http.rs` — собственный HTTP/HTTPS-клиент с keep-alive пулом на **8 соединений** и детектором зависания скорости (low-speed stall detection) для стабильной загрузки VOD и миниатюр; HTTP `428` на `oauth2.googleapis.com/token` (`authorization_pending`) логируется как `DEBUG`.
 - `json.rs` — собственный легковесный JSON-парсер (`JsonValue`, `.path(&[...])`, `.yt_text()`).
 - `jpeg.rs` — встроенный декодер JPEG для миниатюр и круглых аватаров каналов.
 - `sha256.rs` — SHA-256 на `std`.
@@ -45,10 +45,10 @@
 - `error.rs` — единый тип ошибок `Error` / `Result`.
 
 ### `crates/rusttube-innertube/src/` — Клиент YouTube InnerTube API
-- `lib.rs` — `InnerTubeClient`, профили клиентов (`AndroidVr`, `TvHtml5`, `VisionOs`, `Ios`, `Android`, `Web`), OAuth TV Device Code Flow, автообновление истёкшего токена (`refresh_access_token_auto`), заголовок `X-Goog-Visitor-Id`, метод `execute_tv_authed_get` (авторизованный GET от имени `TVHTML5` с автообновлением токена при HTTP 401/403).
+- `lib.rs` — `InnerTubeClient`, все **11 профилей** клиентов (`TvHtml5`, `TvSamsung`, `TvDowngraded`, `Web`, `Android`, `VisionOs`, `AndroidVr`, `Ios`, `IosProducer`, `TvEmbedded`, `WebEmbedded`), OAuth TV Device Code Flow, автообновление истёкшего токена (`refresh_access_token_auto`), заголовок `X-Goog-Visitor-Id`, метод `execute_tv_authed_get` (авторизованный GET от имени `TVHTML5` с автообновлением токена при HTTP 401/403).
 - `actions.rs` — загрузка лент (Главная, Подписки `FEsubscriptions`, История `FEhistory`, Библиотека, Shorts, Каналы, Поиск + `search_continuation`, Плейлисты и Джемы `RD...`, продолжения лент и полок), `generate_cpn`, `fetch_playback`, `report_playback_start`, `report_watchtime`, лайки/дизлайки, подписки, комментарии с пагинацией.
 - `parser.rs` — парсинг ответов `/youtubei/v1/browse`, `/youtubei/v1/search`, `/youtubei/v1/next`, `/youtubei/v1/player`; извлечение `channel_avatar_url` из `tileRenderer`/`videoRenderer`/`gridVideoRenderer`/`lockupViewModel` и списка `subscribed_channels` из `FEsubscriptions`; парсинг глав из `macroMarkersListItemRenderer` / `chapterRenderer` и фоллбек-парсинг таймкодов (включая `[00:00]` в квадратных скобках) из `shortDescription`; извлечение `watched_progress` из `thumbnailOverlayResumePlaybackRenderer`.
-- `decipher.rs` — расшифровка `signatureCipher` и `n`-параметра через встроенный **QuickJS-NG** + EJS-пайплайн.
+- `decipher.rs` — расшифровка `signatureCipher` и `n`-параметра через встроенный **QuickJS-NG** + EJS-пайплайн (idle TTL **30 минут / 1800с**, дисковый кеш `<data_dir>/player_cache/{base.js,url.txt}`).
 
 ### `crates/rusttube-player/src/` — Плеер и медиапотоки
 - `lib.rs` — абстракция плеера (`PlaybackState`, переключение паузы, перемотка, выбор аудио/видео-потоков, режим `audio_only`, адаптивный битрейт ABR, учёт аппаратного резюме).
@@ -93,10 +93,14 @@
 
 ## 4. Критические инварианты (грабли, на которые НЕЛЬЗЯ наступать повторно)
 
-### Инвариант №1: Воспроизведение без HTTP 403 (`actions.rs` + `starfish.rs`)
-- В `fetch_playback` порядок профилей **ОБЯЗАН** начинаться с `ClientProfile::AndroidVr`, с обязательным **64 КБ** (`Range: bytes=0-65535`) probe-запросом и сохранением точного `info.stream_user_agent = profile.user_agent()`.
-- Этот же `stream_user_agent` пробрасывается в `starfish.rs`.
-- **НЕЛЬЗЯ** переключать получение медиапотоков на `TvHtml5` или `Web` и нельзя убирать probe-запрос — иначе потоки `googlevideo.com` начинают массово отдавать `HTTP 403`.
+### Инвариант №1: Воспроизведение без HTTP 403, Live HLS и быстрый старт (`actions.rs` + `starfish.rs`)
+- В `fetch_playback` используются актуальные списки профилей:
+  - Авторизованный (`AUTHED_PLAYBACK_PROFILES`): `[TvDowngraded, TvSamsung, TvHtml5, IosProducer, VisionOs, WebEmbedded, AndroidVr]`.
+  - Гостевой (`GUEST_PLAYBACK_PROFILES`): `[IosProducer, VisionOs, TvDowngraded, TvSamsung, TvHtml5, WebEmbedded, AndroidVr]`.
+- Для VOD выполняется лёгкий **16 КБ** (`Range: bytes=0-16383`) probe-запрос по выбранному видеопотоку, а точный `info.stream_user_agent = profile.user_agent()` пробрасывается в `starfish.rs`.
+- **Прямые эфиры (Live):** никогда не отправляются в `run_mp4_loop` (live DASH без `sidx` роняет Starfish). Если профиль вернул `is_live == true` без `hlsManifestUrl`, вызывается `fetch_live_hls_manifest` (`IosProducer` → `VisionOs` → `Ios` → `TvHtml5`), очищаются `video_streams`/`audio_streams` и воспроизведение идёт строго через `run_hls_loop`.
+- **Каналы и Shorts:** `browse_channel` всегда запрашивает шапку, баннер и вкладки через `ClientProfile::Web` (+ лёгкая авторизованная проверка `is_subscribed` через `TvHtml5` при `tab_params.is_none()`); вкладка Shorts использует персонализированную ленту из `FEwhat_to_watch` + нативный `/youtubei/v1/reel/reel_watch_sequence` (5-колоночная 9:16 сетка и бесконечная подгрузка).
+- **Быстрый старт и seek:** `/youtubei/v1/next` и TV tracking вынесены с критического пути в фоновый `WatchDetailsReady`; в `starfish.rs` `a_init` грузится параллельно с `v_init`, а перемотка/SponsorBlock использует per-seek `SeekCancelToken` и in-queue fast-skip.
 
 ### Инвариант №2: Кросс-девайсная история просмотров YouTube (ТВ ↔ Телефон)
 - Медиапотоки берутся из `AndroidVr` (неавторизованного), но для записи в историю аккаунта YouTube **`playbackTracking` ОБЯЗАН быть привязан к авторизованному `TVHTML5` и общему `cpn`**:

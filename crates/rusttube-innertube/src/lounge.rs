@@ -4,6 +4,7 @@
 //! "Link with TV code" (`youtube.com/api/lounge`), receiving remote commands
 //! (play video, queue, play/pause, seek, next/previous, stop) over long-poll.
 
+use crate::ClientProfile;
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpClient, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -60,8 +61,15 @@ pub fn format_pairing_code(raw: &str) -> String {
     out
 }
 
+fn with_tv_lounge_headers(req: HttpRequest) -> HttpRequest {
+    req.with_header("User-Agent", ClientProfile::TvHtml5.user_agent())
+        .with_header("Origin", "https://www.youtube.com")
+        .with_header("Referer", "https://www.youtube.com/tv")
+}
+
 pub fn generate_screen_id(http: &Arc<dyn HttpClient>) -> Result<String> {
-    let req = HttpRequest::get(LOUNGE_GENERATE_SCREEN_ID).with_timeout_ms(10_000);
+    let req = with_tv_lounge_headers(HttpRequest::get(LOUNGE_GENERATE_SCREEN_ID))
+        .with_timeout_ms(10_000);
     let resp = http.execute(&req)?;
     if resp.status < 200 || resp.status >= 300 {
         return Err(Error::Api(format!(
@@ -94,8 +102,8 @@ pub fn parse_lounge_token(json_str: &str) -> Result<String> {
 
 pub fn get_lounge_token(http: &Arc<dyn HttpClient>, screen_id: &str) -> Result<String> {
     let body = format!("screen_ids={}", url_encode(screen_id));
-    let req = HttpRequest::post_form(LOUNGE_GET_TOKEN_BATCH, body)
-    .with_timeout_ms(10_000);
+    let req = with_tv_lounge_headers(HttpRequest::post_form(LOUNGE_GET_TOKEN_BATCH, body))
+        .with_timeout_ms(10_000);
     let resp = http.execute(&req)?;
     if resp.status < 200 || resp.status >= 300 {
         return Err(Error::Api(format!(
@@ -113,13 +121,13 @@ pub fn get_pairing_code(
     device_name: &str,
 ) -> Result<String> {
     let body = format!(
-        "access_type=permanent&app=youtube-desktop&ctx=pair&lounge_token={}&screen_id={}&screen_name={}",
+        "access_type=permanent&app=youtube-tv&lounge_token={}&screen_id={}&screen_name={}",
         url_encode(lounge_token),
         url_encode(screen_id),
         url_encode(device_name),
     );
-    let req = HttpRequest::post_form(LOUNGE_GET_PAIRING_CODE, body)
-    .with_timeout_ms(10_000);
+    let req = with_tv_lounge_headers(HttpRequest::post_form(LOUNGE_GET_PAIRING_CODE, body))
+        .with_timeout_ms(10_000);
     let resp = http.execute(&req)?;
     if resp.status < 200 || resp.status >= 300 {
         return Err(Error::Api(format!(

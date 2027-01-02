@@ -30,6 +30,9 @@ pub(crate) enum AsyncMsg {
     PlaylistAddResult(String, Result<(), String>),
     RydLoaded(String, String),
     DeArrowLoaded(String, String),
+    WatchDetailsReady(String, rusttube_innertube::NextDetails, Option<String>, Option<String>),
+    AccountSynced(HashMap<String, String>, HashSet<String>),
+    ShortsContinuationLoaded(Result<(Vec<VideoItem>, Option<String>), String>),
 }
 
 pub(crate) struct AppState {
@@ -92,6 +95,8 @@ pub(crate) struct AppState {
     pub(crate) last_seek_at: Instant,
     pub(crate) shorts_items: Vec<VideoItem>,
     pub(crate) shorts_idx: usize,
+    pub(crate) shorts_continuation: Option<String>,
+    pub(crate) shorts_cont_inflight: bool,
     #[cfg(feature = "sponsorblock")]
     pub(crate) sb_engine: SponsorBlockEngine,
     #[cfg(feature = "sponsorblock")]
@@ -198,6 +203,10 @@ pub(crate) fn focused_video_card(
             .or_else(|| watch_queue.get(up_next_idx).cloned()),
         _ => None,
     }
+}
+
+pub(crate) fn should_prepend_local_library(signed_in: bool, server_shelves_empty: bool) -> bool {
+    !signed_in || server_shelves_empty
 }
 
 pub(crate) fn merge_subscribed_channels(store: &UserStore, feed: &mut FeedPage) {
@@ -325,6 +334,9 @@ mod p2_app_tests {
             watchtime_url: None,
             tracking_cpn: String::new(),
             storyboard: None,
+            is_liked: None,
+            is_disliked: None,
+            is_subscribed: None,
         }
     }
 
@@ -390,5 +402,55 @@ mod p2_app_tests {
         assert_eq!(feed.subscribed_channels[0].channel_id, "UC_SERVER");
         assert!(feed.subscribed_channels[0].avatar_url.is_some());
         assert_eq!(feed.subscribed_channels[1].channel_id, "UC_LOCAL");
+    }
+
+    #[test]
+    fn test_should_prepend_local_library_rules() {
+        assert!(should_prepend_local_library(false, false));
+        assert!(should_prepend_local_library(false, true));
+        assert!(should_prepend_local_library(true, true));
+        assert!(!should_prepend_local_library(true, false));
+    }
+
+    #[test]
+    fn test_apply_progress_to_items_preserves_higher_server_progress() {
+        let mut store = UserStore::default();
+        let v = VideoItem {
+            video_id: "vid_srv_hi1".into(),
+            title: "Server Progress Test".into(),
+            channel_name: "Chan".into(),
+            channel_id: None,
+            channel_avatar_url: None,
+            thumbnail_url: String::new(),
+            duration_text: Some("10:00".into()),
+            duration_secs: Some(600),
+            views_text: None,
+            published_text: None,
+            is_live: false,
+            is_short: false,
+            is_mix: false,
+            playlist_id: None,
+            watched_progress: 0.75,
+            badges: Vec::new(),
+            feedback_token: None,
+        };
+        // Local progress is only 15% (90s / 600s) — must NOT overwrite server's 75%.
+        store.record_watch(v.clone(), 90.0, 600.0);
+        let mut items = vec![v];
+        apply_progress_to_items(&store, &mut items);
+        assert!(
+            (items[0].watched_progress - 0.75).abs() < 0.01,
+            "expected server 0.75 preserved, got {}",
+            items[0].watched_progress
+        );
+
+        // When local progress is higher (90%), local should win.
+        store.record_watch(items[0].clone(), 540.0, 600.0);
+        apply_progress_to_items(&store, &mut items);
+        assert!(
+            items[0].watched_progress >= 0.89,
+            "expected local 0.90 to advance progress, got {}",
+            items[0].watched_progress
+        );
     }
 }

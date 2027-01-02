@@ -446,6 +446,12 @@ pub(crate) fn handle_platform_event(app: &mut AppState, ev: PlatformEvent) -> bo
                         #[cfg(feature = "sponsorblock")] &mut app.sb_segments,
                         #[cfg(feature = "sponsorblock")] &app.cfg.sponsorblock,
                     );
+                    if !app.shorts_cont_inflight && app.shorts_idx + 3 >= app.shorts_items.len() {
+                        if let Some(ref tok) = app.shorts_continuation {
+                            app.shorts_cont_inflight = true;
+                            spawn_shorts_continuation(&app.innertube, tok, &app.msg_tx);
+                        }
+                    }
                 }
             }
             RemoteKey::Up | RemoteKey::ChannelUp => {

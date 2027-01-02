@@ -1292,34 +1292,7 @@ pub fn draw_channel_screen(
                 continue;
             }
             let focused = focused_idx == Some(idx);
-            let pad = if focused { 4.0 * focus_pop.clamp(0.0, 1.0) } else { 0.0 };
-            let rx = cx - pad;
-            let ry = cy - pad;
-            let rw = card_w + pad * 2.0;
-            let rh = card_h + pad * 2.0;
-
-            dl.rounded_rect(rx, ry, rw, rh, 16.0, [0x1E, 0x20, 0x26, 0xFF], None);
-            if !item.thumbnail_url.is_empty() {
-                dl.image(&item.video_id, rx, ry, rw, rh, 16.0);
-            } else {
-                dl.gradient_rect(rx, ry, rw, rh, 16.0, [0x2C, 0x2E, 0x38, 0xFF], [0x16, 0x18, 0x1E, 0xFF]);
-            }
-            dl.gradient_rect(rx, ry + rh - 170.0, rw, 170.0, 16.0, [0, 0, 0, 0], [0, 0, 0, 215]);
-            dl.rounded_rect(rx + 12.0, ry + 12.0, 88.0, 26.0, 6.0, YT_RED, None);
-            dl.text(rx + 22.0, ry + 17.0, 15.0, TEXT_PRIMARY, true, "SHORTS");
-
-            let text_w = rw - 28.0;
-            let (l1, l2) = wrap_two_lines_panel(&item.title, 20.0, true, text_w);
-            dl.text_clipped(rx + 14.0, ry + rh - 92.0, 20.0, TEXT_PRIMARY, true, &l1, text_w);
-            if !l2.is_empty() {
-                dl.text_clipped(rx + 14.0, ry + rh - 66.0, 20.0, TEXT_PRIMARY, true, &l2, text_w);
-            }
-            if let Some(ref v) = item.views_text {
-                dl.text_clipped(rx + 14.0, ry + rh - 36.0, 16.5, TEXT_SECONDARY, false, v, text_w);
-            }
-            if focused {
-                dl.rounded_rect(rx, ry, rw, rh, 16.0, [0, 0, 0, 0], Some((4.5, FOCUS_RING)));
-            }
+            draw_shorts_card(dl, item, cx, cy, card_w, card_h, focused, focus_pop);
         }
     } else if is_grid_mode {
         // 3-column grid (520x292 cards, D-pad row scrolling)
@@ -1994,4 +1967,46 @@ pub fn draw_context_menu(dl: &mut DrawList, menu: &ContextMenuState, focus_pop: 
         "Вверх/Вниз — выбор  •  OK — выполнить  •  Назад — закрыть"
     };
     dl.text(cx + 32.0, cy + card_h - 36.0, 17.0, TEXT_MUTED, false, hint);
+}
+
+/// Draws a single 9:16 vertical Shorts card (296x526 default).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_shorts_card(
+    dl: &mut DrawList,
+    item: &VideoItem,
+    cx: f32,
+    cy: f32,
+    card_w: f32,
+    card_h: f32,
+    focused: bool,
+    focus_pop: f32,
+) {
+    let pad = if focused { 4.0 * focus_pop.clamp(0.0, 1.0) } else { 0.0 };
+    let rx = cx - pad;
+    let ry = cy - pad;
+    let rw = card_w + pad * 2.0;
+    let rh = card_h + pad * 2.0;
+
+    dl.rounded_rect(rx, ry, rw, rh, 16.0, [0x1E, 0x20, 0x26, 0xFF], None);
+    if !item.thumbnail_url.is_empty() {
+        dl.image(&item.video_id, rx, ry, rw, rh, 16.0);
+    } else {
+        dl.gradient_rect(rx, ry, rw, rh, 16.0, [0x2C, 0x2E, 0x38, 0xFF], [0x16, 0x18, 0x1E, 0xFF]);
+    }
+    dl.gradient_rect(rx, ry + rh - 170.0, rw, 170.0, 16.0, [0, 0, 0, 0], [0, 0, 0, 215]);
+    dl.rounded_rect(rx + 12.0, ry + 12.0, 88.0, 26.0, 6.0, YT_RED, None);
+    dl.text(rx + 22.0, ry + 17.0, 15.0, TEXT_PRIMARY, true, "SHORTS");
+
+    let text_w = rw - 28.0;
+    let (l1, l2) = wrap_two_lines_panel(&item.title, 20.0, true, text_w);
+    dl.text_clipped(rx + 14.0, ry + rh - 92.0, 20.0, TEXT_PRIMARY, true, &l1, text_w);
+    if !l2.is_empty() {
+        dl.text_clipped(rx + 14.0, ry + rh - 66.0, 20.0, TEXT_PRIMARY, true, &l2, text_w);
+    }
+    if let Some(ref v) = item.views_text {
+        dl.text_clipped(rx + 14.0, ry + rh - 36.0, 16.5, TEXT_SECONDARY, false, v, text_w);
+    }
+    if focused {
+        dl.rounded_rect(rx, ry, rw, rh, 16.0, [0, 0, 0, 0], Some((4.5, FOCUS_RING)));
+    }
 }

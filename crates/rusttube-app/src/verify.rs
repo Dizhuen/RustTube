@@ -254,6 +254,9 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         playback_url: None,
         watchtime_url: None,
         tracking_cpn: String::new(), storyboard: None,
+            is_liked: None,
+            is_disliked: None,
+            is_subscribed: None,
     };
     #[cfg(feature = "sponsorblock")]
     let segs = vec![
@@ -500,10 +503,12 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("11_shorts.png")).unwrap();
 
     // 13. Subscriptions screen with top horizontal channel strip
-    let mut nav_subs = NavigationState::default();
-    nav_subs.active_section = NavSection::Subscriptions;
-    nav_subs.screen = ActiveScreen::Browse(NavSection::Subscriptions);
-    nav_subs.focus = FocusZone::CategoryChips { index: 0 };
+    let nav_subs = NavigationState {
+        active_section: NavSection::Subscriptions,
+        screen: ActiveScreen::Browse(NavSection::Subscriptions),
+        focus: FocusZone::CategoryChips { index: 0 },
+        ..NavigationState::default()
+    };
     build_frame(&mut dl, &nav_subs, cfg, &feed, "", None, &extra);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("13_subscriptions.png")).unwrap();
 

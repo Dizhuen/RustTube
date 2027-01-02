@@ -297,6 +297,7 @@ struct DecoderStatus {
     loaded: AtomicI32,
     unloaded: AtomicI32,
     error: AtomicI32,
+    error_text: Mutex<Option<String>>,
     playing: AtomicI32,
     ended: AtomicI32,
     resetting: AtomicI32,
@@ -312,6 +313,7 @@ impl DecoderStatus {
             loaded: AtomicI32::new(0),
             unloaded: AtomicI32::new(0),
             error: AtomicI32::new(0),
+            error_text: Mutex::new(None),
             playing: AtomicI32::new(0),
             ended: AtomicI32::new(0),
             resetting: AtomicI32::new(0),
@@ -319,6 +321,17 @@ impl DecoderStatus {
             frame_ns: AtomicI64::new(-1),
             dropped: AtomicU64::new(0),
             active: AtomicBool::new(true),
+        }
+    }
+
+    fn format_error(&self) -> String {
+        let code = self.error.load(Ordering::Acquire);
+        let detail = self.error_text.lock().ok().and_then(|g| g.clone());
+        match detail {
+            Some(ref msg) if !msg.is_empty() => {
+                format!("Ошибка аппаратного декодера Starfish ({}): {}", code, msg)
+            }
+            _ => format!("Ошибка аппаратного декодера Starfish (код {})", code),
         }
     }
 }
@@ -388,7 +401,7 @@ unsafe extern "C" fn acb_display_callback(
     }
 }
 
-fn handle_sf_event(status: &DecoderStatus, kind: c_int, value: i64) {
+fn handle_sf_event(status: &DecoderStatus, kind: c_int, value: i64, text: *const c_char) {
     if (kind == SF_EVENT_FRAME_READY || kind == SF_EVENT_END_OF_STREAM)
         && status.resetting.load(Ordering::Acquire) != 0
     {
@@ -397,6 +410,27 @@ fn handle_sf_event(status: &DecoderStatus, kind: c_int, value: i64) {
     match kind {
         SF_EVENT_FRAME_READY => { status.frame_ns.store(value, Ordering::Release); }
         SF_EVENT_ERROR | SF_EVENT_ERROR_TEXT => {
+            let err_str = if !text.is_null() {
+                let s = unsafe { std::ffi::CStr::from_ptr(text) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_string();
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            };
+            if let Some(ref msg) = err_str {
+                if let Ok(mut g) = status.error_text.lock() {
+                    *g = Some(msg.clone());
+                }
+            }
+            rusttube_core::rt_error!(
+                "starfish",
+                "SF_EVENT_ERROR kind={} value={} text={}",
+                kind,
+                value,
+                err_str.as_deref().unwrap_or("")
+            );
             status.error.store(if value == 0 { -1 } else { value as i32 }, Ordering::Release);
         }
         SF_EVENT_PRELOAD_COMPLETED | SF_EVENT_LOADED => { status.loaded.store(1, Ordering::Release); }
@@ -413,7 +447,7 @@ fn handle_sf_event(status: &DecoderStatus, kind: c_int, value: i64) {
 unsafe extern "C" fn starfish_cb_with_data(
     kind: c_int,
     value: i64,
-    _text: *const c_char,
+    text: *const c_char,
     user: *mut c_void,
 ) {
     let token = user as usize;
@@ -426,16 +460,16 @@ unsafe extern "C" fn starfish_cb_with_data(
         .and_then(|slots| slots.iter().find(|(t, _)| *t == token).map(|(_, s)| Arc::clone(s)));
     if let Some(st) = status {
         if st.active.load(Ordering::Acquire) || kind == SF_EVENT_UNLOADED {
-            handle_sf_event(&st, kind, value);
+            handle_sf_event(&st, kind, value, text);
         }
     }
 }
 
-unsafe extern "C" fn starfish_cb_legacy(kind: c_int, value: i64, _text: *const c_char) {
+unsafe extern "C" fn starfish_cb_legacy(kind: c_int, value: i64, text: *const c_char) {
     let status = LEGACY_STATUS_SLOT.lock().ok().and_then(|g| g.clone());
     if let Some(st) = status {
         if st.active.load(Ordering::Acquire) || kind == SF_EVENT_UNLOADED {
-            handle_sf_event(&st, kind, value);
+            handle_sf_event(&st, kind, value, text);
         }
     }
 }
@@ -1061,7 +1095,41 @@ impl Drop for StarfishMediaBackend {
     fn drop(&mut self) { let _ = self.stop(); }
 }
 
-struct EsPacket { data: Vec<u8>, pts_secs: f64 }
+struct EsPacket { data: Vec<u8>, pts_secs: f64, is_keyframe: bool }
+
+struct SeekCancelToken {
+    cur: Mutex<Arc<AtomicBool>>,
+}
+
+impl SeekCancelToken {
+    fn new() -> Self {
+        Self {
+            cur: Mutex::new(Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    fn current(&self) -> Arc<AtomicBool> {
+        self.cur
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::new(AtomicBool::new(false)))
+    }
+
+    fn cancel_and_rotate(&self) -> Arc<AtomicBool> {
+        let next = Arc::new(AtomicBool::new(false));
+        if let Ok(mut g) = self.cur.lock() {
+            g.store(true, Ordering::Release);
+            *g = Arc::clone(&next);
+        }
+        next
+    }
+
+    fn cancel_all(&self) {
+        if let Ok(g) = self.cur.lock() {
+            g.store(true, Ordering::Release);
+        }
+    }
+}
 
 fn apply_stream_headers(req: HttpRequest, ua: &str) -> HttpRequest {
     let req = req.with_header("User-Agent", ua).with_header("Accept", "*/*");
@@ -1130,7 +1198,7 @@ fn build_video_packets(samples: &[Mp4Sample], buf: &[u8], buf_base_off: u64, avc
             Some(cfg) => avcc_to_annexb(cfg, &buf[rel..end], s.is_keyframe),
             None => buf[rel..end].to_vec(),
         };
-        if !payload.is_empty() { out.push_back(EsPacket { data: payload, pts_secs: s.pts_secs }); }
+        if !payload.is_empty() { out.push_back(EsPacket { data: payload, pts_secs: s.pts_secs, is_keyframe: s.is_keyframe }); }
     }
 }
 
@@ -1140,7 +1208,7 @@ fn build_audio_packets(samples: &[Mp4Sample], buf: &[u8], buf_base_off: u64, aac
         let end = rel.saturating_add(s.size as usize);
         if end > buf.len() { continue; }
         let adts = wrap_adts(aac, &buf[rel..end]);
-        if !adts.is_empty() { out.push_back(EsPacket { data: adts, pts_secs: s.pts_secs }); }
+        if !adts.is_empty() { out.push_back(EsPacket { data: adts, pts_secs: s.pts_secs, is_keyframe: true }); }
     }
 }
 
@@ -1170,9 +1238,21 @@ fn run_mp4_loop(
     shared: &Arc<SharedState>,
     ua: &str,
 ) {
+    // Fetch audio init in parallel with video init to save 1 full RTT on startup.
+    let a_init_handle = astream.map(|as_ref| {
+        let http_a = Arc::clone(http);
+        let url_a = as_ref.url.clone();
+        let ua_a = ua.to_string();
+        let stop_a = Arc::clone(&shared.stop_flag);
+        std::thread::spawn(move || fetch_mp4_init(&http_a, &url_a, &ua_a, &stop_a))
+    });
+
     let (v_init, v_head) = match fetch_mp4_init(http, &vstream.url, ua, &shared.stop_flag) {
         Ok(v) => v,
         Err(e) => {
+            if let Some(h) = a_init_handle {
+                let _ = h.join();
+            }
             if let Some(code) = is_fatal_403_error(&e) {
                 http.reset_connections();
                 shared.set_error(format!("HTTP {}: срок действия видеопотока истёк", code));
@@ -1185,21 +1265,33 @@ fn run_mp4_loop(
     let v_codec = if vstream.codec.starts_with("vp09") || vstream.codec.starts_with("vp9") { "VP9" } else { "H264" };
     let v_track = match v_init.video.as_ref() {
         Some(t) => t.clone(),
-        None => { shared.set_error("Не найдена видеодорожка в MP4".into()); return; }
+        None => {
+            if let Some(h) = a_init_handle {
+                let _ = h.join();
+            }
+            shared.set_error("Не найдена видеодорожка в MP4".into());
+            return;
+        }
     };
     let avc: Option<AvcConfig> = if v_codec == "VP9" {
         None
     } else {
         match v_track.avc.clone() {
             Some(a) => Some(a),
-            None => { shared.set_error("Отсутствует avcC конфигурация H.264".into()); return; }
+            None => {
+                if let Some(h) = a_init_handle {
+                    let _ = h.join();
+                }
+                shared.set_error("Отсутствует avcC конфигурация H.264".into());
+                return;
+            }
         }
     };
 
-    let (a_init_opt, _a_head) = if let Some(as_ref) = astream {
-        match fetch_mp4_init(http, &as_ref.url, ua, &shared.stop_flag) {
-            Ok((ai, ah)) => (Some(ai), ah),
-            Err(e) => {
+    let (a_init_opt, _a_head) = if let Some(h) = a_init_handle {
+        match h.join() {
+            Ok(Ok((ai, ah))) => (Some(ai), ah),
+            Ok(Err(e)) => {
                 if let Some(code) = is_fatal_403_error(&e) {
                     http.reset_connections();
                     shared.set_error(format!("HTTP {}: срок действия аудиопотока истёк", code));
@@ -1207,6 +1299,7 @@ fn run_mp4_loop(
                 }
                 (None, Vec::new())
             }
+            Err(_) => (None, Vec::new()),
         }
     } else if v_init.audio.is_some() {
         (Some(v_init.clone()), v_head.clone())
@@ -1245,6 +1338,7 @@ fn run_mp4_loop(
         -1
     };
     let v_seek_idx = Arc::new(AtomicI64::new(v_init_idx));
+    let v_seek_cancel = Arc::new(SeekCancelToken::new());
     let a_seek_gen = Arc::new(AtomicU64::new(0));
     let a_init_idx = if start_secs > 0.0 {
         a_init_opt
@@ -1256,6 +1350,7 @@ fn run_mp4_loop(
         -1
     };
     let a_seek_idx = Arc::new(AtomicI64::new(a_init_idx));
+    let a_seek_cancel = Arc::new(SeekCancelToken::new());
 
     let mut v_thread: Option<JoinHandle<()>> = None;
     let mut a_thread: Option<JoinHandle<()>> = None;
@@ -1270,6 +1365,7 @@ fn run_mp4_loop(
         let stop_v = shared.clone();
         let gen_v = v_seek_gen.clone();
         let sidx_v = v_seek_idx.clone();
+        let cancel_v = v_seek_cancel.clone();
         let ua_v = ua.to_string();
         let handle = std::thread::spawn(move || {
             let mut idx = 0usize;
@@ -1295,9 +1391,13 @@ fn run_mp4_loop(
                 }
                 let seg = &segs_v[idx];
                 idx += 1;
+                let req_cancel = cancel_v.current();
                 let dl_start = Instant::now();
-                match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v, &stop_v.stop_flag) {
+                match fetch_range(&http_v, &url_v, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_v, &req_cancel) {
                     Ok(seg_bytes) => {
+                        if req_cancel.load(Ordering::Acquire) || sidx_v.load(Ordering::Acquire) >= 0 {
+                            continue;
+                        }
                         let ms = dl_start.elapsed().as_millis().max(1) as u64;
                         let kbps = ((seg_bytes.len() as u64) * 8 / ms).min(u32::MAX as u64) as u32;
                         stop_v.last_kbps.store(kbps, Ordering::Relaxed);
@@ -1314,6 +1414,9 @@ fn run_mp4_loop(
                     Err(e) => {
                         if stop_v.stop_flag.load(Ordering::Relaxed) {
                             break;
+                        }
+                        if req_cancel.load(Ordering::Acquire) || sidx_v.load(Ordering::Acquire) >= 0 {
+                            continue;
                         }
                         if let Some(code) = is_fatal_403_error(&e) {
                             http_v.reset_connections();
@@ -1413,6 +1516,7 @@ fn run_mp4_loop(
             let stop_a = shared.clone();
             let gen_a = a_seek_gen.clone();
             let sidx_a = a_seek_idx.clone();
+            let cancel_a = a_seek_cancel.clone();
             let ua_a = ua.to_string();
             let handle = std::thread::spawn(move || {
                 let mut idx = 0usize;
@@ -1437,8 +1541,12 @@ fn run_mp4_loop(
                     }
                     let seg = &segs_a[idx];
                     idx += 1;
-                    match fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a, &stop_a.stop_flag) {
+                    let req_cancel = cancel_a.current();
+                    match fetch_range(&http_a, &url_a, seg.byte_offset, seg.byte_offset + seg.byte_size.saturating_sub(1), &ua_a, &req_cancel) {
                         Ok(seg_bytes) => {
+                            if req_cancel.load(Ordering::Acquire) || sidx_a.load(Ordering::Acquire) >= 0 {
+                                continue;
+                            }
                             consecutive_errs = 0;
                             forbidden_retries = 0;
                             let samples = parse_fragment(&seg_bytes, &track_a);
@@ -1452,6 +1560,9 @@ fn run_mp4_loop(
                         Err(e) => {
                             if stop_a.stop_flag.load(Ordering::Relaxed) {
                                 break;
+                            }
+                            if req_cancel.load(Ordering::Acquire) || sidx_a.load(Ordering::Acquire) >= 0 {
+                                continue;
                             }
                             if let Some(code) = is_fatal_403_error(&e) {
                                 http_a.reset_connections();
@@ -1502,6 +1613,7 @@ fn run_mp4_loop(
     let mut last_stall_at: Option<Instant> = None;
     let mut applied_speed_x100 = 0u32;
     let mut was_paused = false;
+    let mut resetting_since: Option<Instant> = None;
     shared.set_state(PlaybackState::Buffering);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
@@ -1512,36 +1624,75 @@ fn run_mp4_loop(
         let seek_ms = if can_seek { shared.seek_target_ms.swap(-1, Ordering::Relaxed) } else { -1 };
         if seek_ms >= 0 {
             let target_s = seek_ms as f64 / 1000.0;
-            v_queue.clear();
-            a_queue.clear();
-            cur_seek_gen += 1;
-            if !audio_only && v_init.is_fragmented {
-                let idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
-                v_seek_gen.store(cur_seek_gen, Ordering::Release);
-                v_seek_idx.store(idx as i64, Ordering::Release);
-                v_eof = false;
-            } else if let Some(ref mut prog) = prog_mp4 {
-                prog.idx = prog
-                    .samples
+            // In-queue fast-skip for short forward seeks (e.g. SponsorBlock skips) when target keyframe is already buffered.
+            let in_queue_kf = if !audio_only && target_s >= clock_secs {
+                let v_has = v_queue
                     .iter()
-                    .rposition(|s| s.is_video && s.is_keyframe && s.dts_secs <= target_s)
-                    .unwrap_or(0);
-                prog.consecutive_errs = 0;
-                v_eof = false;
-                a_eof = a_track.is_none();
-            }
-            if let Some(ref ai) = a_init_opt {
-                if ai.is_fragmented {
-                    let idx = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
-                    a_seek_gen.store(cur_seek_gen, Ordering::Release);
-                    a_seek_idx.store(idx as i64, Ordering::Release);
-                    a_eof = false;
+                    .position(|p| p.is_keyframe && p.pts_secs >= target_s - 0.5 && p.pts_secs <= target_s + 2.5);
+                let a_ok = a_track.is_none()
+                    || a_queue.back().map(|p| p.pts_secs >= target_s).unwrap_or(false);
+                if a_ok { v_has } else { None }
+            } else {
+                None
+            };
+            if let Some(kf_pos) = in_queue_kf {
+                for _ in 0..kf_pos {
+                    v_queue.pop_front();
                 }
+                let actual_s = v_queue.front().map(|p| p.pts_secs).unwrap_or(target_s);
+                while a_queue.front().map(|p| p.pts_secs < actual_s - 0.05).unwrap_or(false) {
+                    a_queue.pop_front();
+                }
+                if let Some(ref mut s) = session {
+                    let _ = s.seek_ms((actual_s * 1000.0) as i64);
+                    resetting_since = Some(Instant::now());
+                }
+                clock_secs = actual_s;
+                last_hw_sync = None;
+                shared.position_ms.store((actual_s * 1000.0) as u64, Ordering::Relaxed);
+            } else {
+                v_queue.clear();
+                a_queue.clear();
+                cur_seek_gen += 1;
+                if !audio_only && v_init.is_fragmented {
+                    let idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                    v_seek_gen.store(cur_seek_gen, Ordering::Release);
+                    v_seek_idx.store(idx as i64, Ordering::Release);
+                    v_seek_cancel.cancel_and_rotate();
+                    if let Some(ref rx) = v_rx {
+                        while rx.try_recv().is_ok() {}
+                    }
+                    v_eof = false;
+                } else if let Some(ref mut prog) = prog_mp4 {
+                    prog.idx = prog
+                        .samples
+                        .iter()
+                        .rposition(|s| s.is_video && s.is_keyframe && s.dts_secs <= target_s)
+                        .unwrap_or(0);
+                    prog.consecutive_errs = 0;
+                    v_eof = false;
+                    a_eof = a_track.is_none();
+                }
+                if let Some(ref ai) = a_init_opt {
+                    if ai.is_fragmented {
+                        let idx = ai.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
+                        a_seek_gen.store(cur_seek_gen, Ordering::Release);
+                        a_seek_idx.store(idx as i64, Ordering::Release);
+                        a_seek_cancel.cancel_and_rotate();
+                        if let Some(ref rx) = a_rx {
+                            while rx.try_recv().is_ok() {}
+                        }
+                        a_eof = false;
+                    }
+                }
+                if let Some(ref mut s) = session {
+                    let _ = s.seek_ms(seek_ms);
+                    resetting_since = Some(Instant::now());
+                }
+                clock_secs = target_s;
+                last_hw_sync = None;
+                shared.position_ms.store(seek_ms as u64, Ordering::Relaxed);
             }
-            if let Some(ref mut s) = session { let _ = s.seek_ms(seek_ms); }
-            clock_secs = target_s;
-            last_hw_sync = None;
-            shared.position_ms.store(seek_ms as u64, Ordering::Relaxed);
         }
 
         if shared.area_dirty.swap(false, Ordering::Relaxed) {
@@ -1639,12 +1790,12 @@ fn run_mp4_loop(
                             None => prog.chunk_buf[rel..rel_end].to_vec(),
                         };
                         if !payload.is_empty() {
-                            v_queue.push_back(EsPacket { data: payload, pts_secs: s.pts_secs });
+                            v_queue.push_back(EsPacket { data: payload, pts_secs: s.pts_secs, is_keyframe: s.is_keyframe });
                         }
                     } else {
                         let adts = wrap_adts(&aac, &prog.chunk_buf[rel..rel_end]);
                         if !adts.is_empty() {
-                            a_queue.push_back(EsPacket { data: adts, pts_secs: s.pts_secs });
+                            a_queue.push_back(EsPacket { data: adts, pts_secs: s.pts_secs, is_keyframe: true });
                         }
                     }
                 }
@@ -1669,7 +1820,7 @@ fn run_mp4_loop(
         if let Some(ref mut s) = session {
             s.poll_display();
             if s.status.error.load(Ordering::Acquire) != 0 {
-                shared.set_error("Ошибка аппаратного декодера Starfish".into());
+                shared.set_error(s.status.format_error());
                 break;
             }
             if paused != was_paused {
@@ -1721,7 +1872,24 @@ fn run_mp4_loop(
                 break;
             }
 
-            if !paused && s.status.playing.load(Ordering::Acquire) == 0 && last_play_try.elapsed() >= Duration::from_millis(250) {
+            let mut is_resetting = s.status.resetting.load(Ordering::Acquire) != 0;
+            if is_resetting {
+                if resetting_since
+                    .map(|t| t.elapsed() >= Duration::from_millis(800))
+                    .unwrap_or(true)
+                {
+                    s.status.resetting.store(0, Ordering::Release);
+                    resetting_since = None;
+                    is_resetting = false;
+                }
+            } else {
+                resetting_since = None;
+            }
+            if !paused
+                && !is_resetting
+                && s.status.playing.load(Ordering::Acquire) == 0
+                && last_play_try.elapsed() >= Duration::from_millis(250)
+            {
                 let _ = s.play();
                 last_play_try = Instant::now();
             }
@@ -1779,6 +1947,8 @@ fn run_mp4_loop(
 
     // Signal prefetch workers to stop and drop receivers first so any blocked sync_channel::send unblocks immediately.
     shared.stop_flag.store(true, Ordering::Relaxed);
+    v_seek_cancel.cancel_all();
+    a_seek_cancel.cancel_all();
     drop(v_rx);
     drop(a_rx);
     if let Some(h) = v_thread.take() {
@@ -1981,6 +2151,15 @@ fn run_hls_loop(
         .unwrap_or(30)
         .clamp(24, 60);
 
+    rusttube_core::rt_info!(
+        "starfish",
+        "HLS master selected: {}x{}@{}fps variants={} audio_rendition={}",
+        v_width,
+        v_height,
+        v_fps,
+        variants.len(),
+        audio_media_url.is_some()
+    );
     let audio_only = shared.audio_only.load(Ordering::Relaxed);
     let mut session = if let Some(sf_ffi) = sf {
         match StarfishSession::open(
@@ -2017,6 +2196,7 @@ fn run_hls_loop(
     let mut cached_a_init: Option<Mp4Init> = None;
     let mut rebaser = PtsRebaser::new();
     let mut first_live_playlist = true;
+    let mut logged_first_hls_pkt = false;
     let mut clock_secs = 0.0f64;
     let mut consecutive_errs: u32 = 0;
     let mut was_paused = false;
@@ -2033,7 +2213,7 @@ fn run_hls_loop(
         if let Some(ref mut s) = session {
             s.poll_display();
             if s.status.error.load(Ordering::Acquire) != 0 {
-                shared.set_error("Ошибка аппаратного декодера Starfish".into());
+                shared.set_error(s.status.format_error());
                 return;
             }
         }
@@ -2319,8 +2499,21 @@ fn run_hls_loop(
                                     });
                                 }
 
-                                if !pkts.is_empty() && !shared.paused.load(Ordering::Relaxed) {
-                                    shared.set_state(PlaybackState::Playing);
+                                if !pkts.is_empty() {
+                                    if !logged_first_hls_pkt {
+                                        logged_first_hls_pkt = true;
+                                        let fmt = if pl.map_url.is_some() || is_fmp4_segment(&ts.body) { "fMP4" } else { "MPEG-TS" };
+                                        rusttube_core::rt_info!(
+                                            "starfish",
+                                            "HLS first segment demuxed: format={} pkts={} is_vod={}",
+                                            fmt,
+                                            pkts.len(),
+                                            is_vod_endlist
+                                        );
+                                    }
+                                    if !shared.paused.load(Ordering::Relaxed) {
+                                        shared.set_state(PlaybackState::Playing);
+                                    }
                                 }
 
                                 for p in pkts {
@@ -2699,5 +2892,35 @@ mod p1b_starfish_tests {
         assert_eq!(shared.get_state(), PlaybackState::Ended);
         let err = shared.last_error.lock().unwrap().clone();
         assert!(err.is_none(), "unexpected error: {:?}", err);
+    }
+
+    #[test]
+    fn test_starfish_error_text_callback_captured() {
+        let st = DecoderStatus::new();
+        let msg = std::ffi::CString::new("PIPELINE_ERROR_DECODE: unsupported codec").unwrap();
+        handle_sf_event(&st, SF_EVENT_ERROR_TEXT, -42, msg.as_ptr());
+        assert_eq!(st.error.load(Ordering::Acquire), -42);
+        let formatted = st.format_error();
+        assert!(formatted.contains("-42"), "formatted={}", formatted);
+        assert!(
+            formatted.contains("PIPELINE_ERROR_DECODE"),
+            "formatted={}",
+            formatted
+        );
+    }
+
+    #[test]
+    fn test_seek_cancel_token_aborts_previous_inflight_and_allows_next() {
+        let tok = SeekCancelToken::new();
+        let first = tok.current();
+        assert!(!first.load(Ordering::Acquire));
+
+        let second = tok.cancel_and_rotate();
+        assert!(first.load(Ordering::Acquire), "previous in-flight request must be cancelled");
+        assert!(!second.load(Ordering::Acquire), "new request token must start uncancelled");
+        assert!(Arc::ptr_eq(&tok.current(), &second));
+
+        tok.cancel_all();
+        assert!(second.load(Ordering::Acquire), "cancel_all must abort current token");
     }
 }

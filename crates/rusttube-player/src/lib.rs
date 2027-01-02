@@ -491,6 +491,9 @@ mod p1b_selector_tests {
             watchtime_url: None,
             tracking_cpn: String::new(),
             storyboard: None,
+            is_liked: None,
+            is_disliked: None,
+            is_subscribed: None,
         };
 
         assert_eq!(selector::compatible_audio_indices(&info), vec![1, 2]);
