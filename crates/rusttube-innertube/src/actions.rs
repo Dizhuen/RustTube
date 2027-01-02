@@ -1,6 +1,6 @@
 //! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings, and account info.
 
-use crate::{ad_filter, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, collect_primary_info, parse_feed_page};
+use crate::{ad_filter, parse_browse_playlist, parse_channel_page, parse_next_playlist, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, collect_primary_info, parse_feed_page};
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -56,17 +56,61 @@ enum ProbeOutcome {
 
 impl InnerTubeClient {
     pub fn browse_playlist(&self, playlist_id: &str) -> Result<Playlist> {
-        let bid = if playlist_id.starts_with("VL") { playlist_id.to_string() } else { format!("VL{}", playlist_id) };
-        let root = self.post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(bid.clone()))])
+        self.browse_playlist_with_seed(playlist_id, None)
+    }
+
+    pub fn browse_playlist_with_seed(&self, playlist_id: &str, seed_video_id: Option<&str>) -> Result<Playlist> {
+        let clean_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        if clean_id.starts_with("RD") {
+            let mut fields = vec![("playlistId", JsonValue::String(clean_id.into()))];
+            if let Some(sv) = seed_video_id {
+                if sv.len() == 11 && !sv.starts_with("pl:") && !sv.starts_with("ch:") {
+                    fields.push(("videoId", JsonValue::String(sv.into())));
+                }
+            }
+            let root = self
+                .post("next", ClientProfile::TvHtml5, fields.clone())
+                .or_else(|_| self.post("next", ClientProfile::Web, fields))?;
+            if let Some(pl) = parse_next_playlist(&root, clean_id) {
+                if !pl.items.is_empty() {
+                    return Ok(pl);
+                }
+            }
+            let mut items = Vec::new();
+            collect_videos(&root, &mut items);
+            return Ok(Playlist {
+                playlist_id: clean_id.to_string(),
+                title: "Джем YouTube".to_string(),
+                author: None,
+                video_count_text: Some(format!("{} видео", items.len())),
+                is_mix: true,
+                items,
+                current_index: 0,
+                continuation_token: find_continuation_token(&root),
+            });
+        }
+
+        let bid = if playlist_id.starts_with("VL") {
+            playlist_id.to_string()
+        } else {
+            format!("VL{}", clean_id)
+        };
+        let root = self
+            .post("browse", ClientProfile::TvHtml5, vec![("browseId", JsonValue::String(bid.clone()))])
             .or_else(|_| self.post("browse", ClientProfile::Web, vec![("browseId", JsonValue::String(bid))]))?;
-        let feed = parse_feed_page(&root);
-        let items: Vec<VideoItem> = feed.shelves.into_iter().flat_map(|s| s.items).collect();
-        Ok(Playlist {
-            playlist_id: playlist_id.to_string(),
-            title: root.path(&["header", "playlistHeaderRenderer", "title"]).and_then(JsonValue::yt_text).unwrap_or_else(|| playlist_id.to_string()),
-            author: None, video_count_text: Some(format!("{}", items.len())),
-            is_mix: playlist_id.starts_with("RD"), items, current_index: 0, continuation_token: find_continuation_token(&root),
-        })
+        Ok(parse_browse_playlist(&root, clean_id))
+    }
+
+    pub fn browse_playlist_continuation(&self, token: &str) -> Result<(Vec<VideoItem>, Option<String>)> {
+        let fields = vec![("continuation", JsonValue::String(token.into()))];
+        let root = self
+            .post("browse", ClientProfile::TvHtml5, fields.clone())
+            .or_else(|_| self.post("browse", ClientProfile::Web, fields.clone()))
+            .or_else(|_| self.post("next", ClientProfile::Web, fields))?;
+        let mut items = Vec::new();
+        collect_videos(&root, &mut items);
+        let next_tok = find_continuation_token(&root);
+        Ok((items, next_tok))
     }
 
     pub fn report_playback_start(&self, base_url: &str, video_id: &str, cpn: &str, duration_secs: f64) -> Result<()> {
@@ -798,63 +842,52 @@ impl InnerTubeClient {
     pub fn browse_channel(&self, channel_id: &str, tab_params: Option<&str>) -> Result<ChannelPage> {
         let mut fields = vec![("browseId", JsonValue::String(channel_id.into()))];
         if let Some(p) = tab_params {
-            fields.push(("params", JsonValue::String(p.into())));
+            if !p.is_empty() {
+                fields.push(("params", JsonValue::String(p.into())));
+            }
         }
-        let root = self.post("browse", ClientProfile::Web, fields.clone())
-            .or_else(|_| self.post("browse", ClientProfile::TvHtml5, fields))?;
-        let feed = parse_feed_page(&root);
-        let title = root.path(&["metadata", "channelMetadataRenderer", "title"]).and_then(JsonValue::as_str)
-            .or_else(|| root.path(&["header", "c4TabbedHeaderRenderer", "title"]).and_then(JsonValue::as_str))
-            .unwrap_or(channel_id).to_string();
-        let description = root.path(&["metadata", "channelMetadataRenderer", "description"]).and_then(JsonValue::as_str)
-            .unwrap_or("").to_string();
-        let subscriber_count = root.path(&["header", "c4TabbedHeaderRenderer", "subscriberCountText"]).and_then(JsonValue::yt_text);
-        let avatar_url = root.path(&["metadata", "channelMetadataRenderer", "avatar", "thumbnails"])
-            .and_then(JsonValue::as_array).and_then(|a| a.last())
-            .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
-        let mut tabs: Vec<(String, String)> = Vec::new();
-        if let Some(arr) = root.path(&["contents", "twoColumnBrowseResultsRenderer", "tabs"]).and_then(JsonValue::as_array) {
-            for t in arr {
-                if let Some(tr) = t.get("tabRenderer") {
-                    if let Some(tt) = tr.get("title").and_then(JsonValue::as_str) {
-                        let tp = tr.path(&["endpoint", "browseEndpoint", "params"]).and_then(JsonValue::as_str).unwrap_or("").to_string();
-                        tabs.push((tt.to_string(), tp));
+        if self.is_signed_in() {
+            let mut tv_sub = false;
+            if let Ok(tv_root) = self.post("browse", ClientProfile::TvHtml5, fields.clone()) {
+                let tv_page = parse_channel_page(&tv_root, channel_id, tab_params);
+                tv_sub = tv_page.is_subscribed;
+                if !tv_page.shelves.is_empty() && !tv_page.tabs.is_empty() && tv_page.banner_url.is_some() {
+                    return Ok(tv_page);
+                }
+                if let Ok(web_root) = self.post("browse", ClientProfile::Web, fields) {
+                    let mut web_page = parse_channel_page(&web_root, channel_id, tab_params);
+                    if tv_sub {
+                        web_page.is_subscribed = true;
+                    }
+                    if !web_page.shelves.is_empty() || tv_page.shelves.is_empty() {
+                        return Ok(web_page);
                     }
                 }
+                return Ok(tv_page);
             }
-        }
-        if tabs.is_empty() {
-            tabs = vec![
-                ("Видео".into(), "EgZ2aWRlb3PyBgQKAjoA".into()),
-                ("Shorts".into(), "EgZzaG9ydHPyBgUKA5oBAA==".into()),
-                ("Эфиры".into(), "EgdzdHJlYW1z8gYECgJ6AA==".into()),
-                ("Плейлисты".into(), "EglwbGF5bGlzdHPyBgQKAkIA".into()),
-            ];
-        }
-        let banner_url = root.path(&["header", "c4TabbedHeaderRenderer", "banner", "thumbnails"])
-            .or_else(|| root.path(&["header", "pageHeaderRenderer", "content", "pageHeaderViewModel", "banner", "imageBannerViewModel", "image", "sources"]))
-            .and_then(JsonValue::as_array).and_then(|a| a.last())
-            .and_then(|t| t.get("url")).and_then(JsonValue::as_str).map(String::from);
-        let mut shelves = feed.shelves;
-        if shelves.is_empty() {
-            let mut loose = Vec::new();
-            collect_videos(&root, &mut loose);
-            if !loose.is_empty() {
-                shelves.push(Shelf { id: "channel_videos".into(), title: "Видео канала".into(), subtitle: None, items: loose, continuation_token: None });
+            let web_root = self.post("browse", ClientProfile::Web, fields)?;
+            let mut web_page = parse_channel_page(&web_root, channel_id, tab_params);
+            if tv_sub {
+                web_page.is_subscribed = true;
             }
+            return Ok(web_page);
         }
-        Ok(ChannelPage {
-            channel_id: channel_id.to_string(),
-            title,
-            handle: None,
-            subscriber_count,
-            description,
-            avatar_url,
-            banner_url,
-            is_subscribed: false,
-            shelves,
-            tabs,
-        })
+
+        let root = self
+            .post("browse", ClientProfile::Web, fields.clone())
+            .or_else(|_| self.post("browse", ClientProfile::TvHtml5, fields))?;
+        Ok(parse_channel_page(&root, channel_id, tab_params))
+    }
+
+    pub fn browse_channel_continuation(&self, token: &str) -> Result<(Vec<VideoItem>, Option<String>)> {
+        let fields = vec![("continuation", JsonValue::String(token.into()))];
+        let root = self
+            .post("browse", ClientProfile::Web, fields.clone())
+            .or_else(|_| self.post("browse", ClientProfile::TvHtml5, fields))?;
+        let mut items = Vec::new();
+        collect_videos(&root, &mut items);
+        let next_tok = find_continuation_token(&root);
+        Ok((items, next_tok))
     }
 
     pub fn fetch_comments(&self, continuation: &str) -> Result<(Vec<CommentItem>, Option<String>)> {

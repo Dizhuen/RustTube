@@ -7,9 +7,109 @@ use rusttube_core::error::Result;
 use rusttube_core::i18n::Language;
 use rusttube_core::json::JsonValue;
 use rusttube_core::models::{
-    AudioStream, CaptionTrack, CategoryChip, Chapter, CommentItem, FeedPage, LiveBroadcastInfo,
-    LiveChatMessage, PlaybackInfo, StoryboardSpec, Shelf, VideoItem, VideoStream,
+    AudioStream, CaptionTrack, CategoryChip, ChannelPage, Chapter, CommentItem, FeedPage,
+    LiveBroadcastInfo, LiveChatMessage, PlaybackInfo, Playlist, Shelf, StoryboardSpec, VideoItem,
+    VideoStream,
 };
+
+pub(crate) fn normalize_yt_url(u: &str) -> String {
+    let trimmed = u.trim();
+    if trimmed.starts_with("//") {
+        format!("https:{}", trimmed)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_thumb_from_array(arr: &[JsonValue]) -> Option<String> {
+    arr.iter()
+        .rev()
+        .find_map(|t| {
+            t.get("url")
+                .and_then(JsonValue::as_str)
+                .filter(|u| u.starts_with("http") || u.starts_with("//"))
+                .map(normalize_yt_url)
+        })
+}
+
+fn extract_largest_thumb(node: &JsonValue) -> Option<String> {
+    if let Some(arr) = node.get("thumbnails").and_then(JsonValue::as_array) {
+        if let Some(u) = extract_thumb_from_array(arr) {
+            return Some(u);
+        }
+        // Nested thumbnails array (e.g. playlistRenderer.thumbnails: [{ thumbnails: [...] }])
+        for inner in arr {
+            if let Some(sub) = inner.get("thumbnails").and_then(JsonValue::as_array) {
+                if let Some(u) = extract_thumb_from_array(sub) {
+                    return Some(u);
+                }
+            }
+        }
+    }
+    if let Some(arr) = node.get("sources").and_then(JsonValue::as_array) {
+        if let Some(u) = extract_thumb_from_array(arr) {
+            return Some(u);
+        }
+    }
+    None
+}
+
+fn extract_channel_avatar(node: &JsonValue) -> Option<String> {
+    node.path(&["channelThumbnailSupportedRenderers", "channelThumbnailWithLinkRenderer", "thumbnail"])
+        .and_then(extract_largest_thumb)
+        .or_else(|| node.path(&["channelThumbnail"]).and_then(extract_largest_thumb))
+        .or_else(|| node.path(&["decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
+        .or_else(|| node.path(&["avatar", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
+        .or_else(|| node.path(&["image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]).and_then(extract_largest_thumb))
+}
+
+fn extract_watched_progress(overlays: Option<&JsonValue>) -> f32 {
+    let arr = match overlays.and_then(JsonValue::as_array) {
+        Some(a) => a,
+        None => return 0.0,
+    };
+    for ov in arr {
+        if let Some(pct) = ov
+            .path(&["thumbnailOverlayResumePlaybackRenderer", "percentDurationWatched"])
+            .and_then(JsonValue::as_f64)
+            .or_else(|| {
+                ov.path(&["thumbnailOverlayProgressBarViewModel", "startPercent"])
+                    .and_then(JsonValue::as_f64)
+            })
+        {
+            return (pct as f32 / 100.0).clamp(0.0, 1.0);
+        }
+    }
+    0.0
+}
+
+fn extract_byline_channel_id(node: &JsonValue, fields: &[&str]) -> Option<String> {
+    for f in fields {
+        if let Some(cid) = node
+            .path(&[*f, "runs"])
+            .and_then(JsonValue::as_array)
+            .and_then(|runs| {
+                runs.iter().find_map(|r| {
+                    r.path(&["navigationEndpoint", "browseEndpoint", "browseId"])
+                        .and_then(JsonValue::as_str)
+                        .filter(|id| id.starts_with("UC"))
+                        .map(str::to_string)
+                })
+            })
+        {
+            return Some(cid);
+        }
+    }
+    None
+}
+
+fn strip_vl_prefix(pid: &str) -> String {
+    if let Some(stripped) = pid.strip_prefix("VL") {
+        stripped.to_string()
+    } else {
+        pid.to_string()
+    }
+}
 
 #[allow(dead_code)]
 pub(crate) fn ensure_default_chips(feed: &mut FeedPage, lang: Language) {
@@ -151,20 +251,37 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
     match node {
         JsonValue::Object(map) => {
             if ad_filter::is_ad_node(node) { return; }
+            if let Some(tr) = map.get("tabRenderer") {
+                if tr.get("selected").and_then(JsonValue::as_bool) == Some(false) {
+                    return;
+                }
+            }
             if let Some(tile) = map.get("tileRenderer") {
-                let vid_opt = tile.path(&["onSelectCommand", "watchEndpoint", "videoId"]).and_then(JsonValue::as_str)
+                let raw_pl = tile
+                    .path(&["onSelectCommand", "watchEndpoint", "playlistId"])
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| {
+                        tile.path(&["onSelectCommand", "browseEndpoint", "browseId"])
+                            .and_then(JsonValue::as_str)
+                            .filter(|b| b.starts_with("VL") || b.starts_with("PL") || b.starts_with("OLAK"))
+                    })
+                    .map(strip_vl_prefix);
+                let vid_opt = tile
+                    .path(&["onSelectCommand", "watchEndpoint", "videoId"])
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
                     .or_else(|| {
                         tile.get("contentId")
                             .and_then(JsonValue::as_str)
                             .filter(|id| id.len() == 11 && !id.starts_with("UC") && !id.starts_with("VL") && !id.starts_with("PL"))
-                    });
+                            .map(str::to_string)
+                    })
+                    .or_else(|| raw_pl.as_ref().map(|p| format!("pl:{}", p)));
                 if let Some(vid) = vid_opt {
-                    let playlist_id = tile.path(&["onSelectCommand", "watchEndpoint", "playlistId"]).and_then(JsonValue::as_str)
-                        .or_else(|| tile.path(&["onSelectCommand", "browseEndpoint", "browseId"]).and_then(JsonValue::as_str).filter(|b| b.starts_with("VL")))
-                        .map(str::to_string);
+                    let playlist_id = raw_pl;
                     let is_mix = playlist_id.as_deref().map(|p| p.starts_with("RD")).unwrap_or(false);
                     let meta = tile.path(&["metadata", "tileMetadataRenderer"]);
-                    let title = meta.and_then(|m| m.get("title")).and_then(JsonValue::yt_text).unwrap_or_else(|| vid.to_string());
+                    let title = meta.and_then(|m| m.get("title")).and_then(JsonValue::yt_text).unwrap_or_else(|| vid.clone());
                     let mut channel_name = String::new();
                     let mut views_text = None;
                     let mut published_text = None;
@@ -186,9 +303,10 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                     }
                     let mut duration_text = None;
                     let mut is_live = false;
-                    let mut watched_progress = 0.0f32;
-                    if let Some(overlays) = tile.path(&["header", "tileHeaderRenderer", "thumbnailOverlays"]).and_then(JsonValue::as_array) {
-                        for ov in overlays {
+                    let overlays = tile.path(&["header", "tileHeaderRenderer", "thumbnailOverlays"]);
+                    let watched_progress = extract_watched_progress(overlays);
+                    if let Some(ov_arr) = overlays.and_then(JsonValue::as_array) {
+                        for ov in ov_arr {
                             if let Some(ts) = ov.get("thumbnailOverlayTimeStatusRenderer") {
                                 if ts.get("style").and_then(JsonValue::as_str) == Some("LIVE") { is_live = true; }
                                 if let Some(t) = ts.get("text").and_then(JsonValue::yt_text) {
@@ -196,19 +314,16 @@ fn collect_videos_depth(node: &JsonValue, out: &mut Vec<VideoItem>, depth: usize
                                     duration_text = Some(t);
                                 }
                             }
-                            if let Some(pct) = ov.path(&["thumbnailOverlayResumePlaybackRenderer", "percentDurationWatched"]).and_then(JsonValue::as_f64)
-                                .or_else(|| ov.path(&["thumbnailOverlayProgressBarViewModel", "startPercent"]).and_then(JsonValue::as_f64))
-                            {
-                                watched_progress = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                            }
                         }
                     }
-                    let real_thumb = tile.path(&["header", "tileHeaderRenderer", "thumbnail", "thumbnails"])
-                        .and_then(JsonValue::as_array)
-                        .and_then(|arr| arr.iter().rev().find_map(|t| t.get("url").and_then(JsonValue::as_str).filter(|u| u.starts_with("http"))))
-                        .map(str::to_string);
-let channel_id = tile
-    .path(&["onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items"])
+                    let real_thumb = tile.path(&["header", "tileHeaderRenderer", "thumbnail"])
+                        .and_then(extract_largest_thumb);
+                    let channel_avatar_url = tile
+                        .path(&["header", "tileHeaderRenderer"])
+                        .and_then(extract_channel_avatar)
+                        .or_else(|| meta.and_then(extract_channel_avatar));
+                    let channel_id = tile
+                        .path(&["onLongPressCommand", "showMenuCommand", "menu", "menuRenderer", "items"])
                         .and_then(JsonValue::as_array)
                         .and_then(|arr| arr.iter().find_map(|it| {
                             it.path(&["menuNavigationItemRenderer", "navigationEndpoint", "browseEndpoint", "browseId"])
@@ -217,7 +332,7 @@ let channel_id = tile
                                 .map(str::to_string)
                         }))
                         .or_else(|| {
-                            tile.path(&["metadata", "tileMetadataRenderer", "lines"])
+                            meta.and_then(|m| m.get("lines"))
                                 .and_then(JsonValue::as_array)
                                 .and_then(|lines| lines.iter().find_map(|l| {
                                     l.path(&["lineRenderer", "items"]).and_then(JsonValue::as_array).and_then(|items| {
@@ -227,21 +342,166 @@ let channel_id = tile
                                                 .and_then(|runs| runs.first())
                                                 .and_then(|r| r.path(&["navigationEndpoint", "browseEndpoint", "browseId"]))
                                                 .and_then(JsonValue::as_str)
+                                                .filter(|id| id.starts_with("UC"))
                                                 .map(str::to_string)
                                         })
                                     })
                                 }))
+                        })
+                        .or_else(|| {
+                            tile.path(&["header", "tileHeaderRenderer", "onSelectCommand", "browseEndpoint", "browseId"])
+                                .and_then(JsonValue::as_str)
+                                .filter(|id| id.starts_with("UC"))
+                                .map(str::to_string)
                         });
                     let feedback_token = extract_feedback_token(tile);
+                    let fallback_thumb = if vid.len() == 11 {
+                        format!("{}{}/mqdefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)
+                    } else {
+                        String::new()
+                    };
                     push_unique(out, VideoItem {
-                        video_id: vid.to_string(), title, channel_name, channel_id,
-                        channel_avatar_url: None, thumbnail_url: real_thumb.unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https:", "/", "/i.ytimg.", "com/vi/"), vid)),
+                        video_id: vid, title, channel_name, channel_id,
+                        channel_avatar_url, thumbnail_url: real_thumb.unwrap_or(fallback_thumb),
                         duration_text, duration_secs: None, views_text, published_text,
                         is_live, is_short: false, is_mix, playlist_id, watched_progress, badges: Vec::new(),
                         feedback_token,
                     });
                 }
                 return;
+            }
+            if let Some(pvr) = map.get("playlistPanelVideoRenderer") {
+                if let Some(vid) = pvr.get("videoId").and_then(JsonValue::as_str) {
+                    let title = pvr.get("title").and_then(JsonValue::yt_text).unwrap_or_else(|| vid.to_string());
+                    let channel_name = pvr.get("longBylineText").and_then(JsonValue::yt_text)
+                        .or_else(|| pvr.get("shortBylineText").and_then(JsonValue::yt_text))
+                        .unwrap_or_default();
+                    let channel_id = extract_byline_channel_id(pvr, &["longBylineText", "shortBylineText"]);
+                    let duration_text = pvr.get("lengthText").and_then(JsonValue::yt_text);
+                    let thumbnail_url = pvr.get("thumbnail")
+                        .and_then(extract_largest_thumb)
+                        .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                    let watched_progress = extract_watched_progress(pvr.get("thumbnailOverlays"));
+                    let is_live = duration_text.as_deref().map(|d| d.to_uppercase().contains("LIVE") || d.contains("ЭФИР")).unwrap_or(false);
+                    push_unique(out, VideoItem {
+                        video_id: vid.to_string(), title, channel_name, channel_id,
+                        channel_avatar_url: None, thumbnail_url,
+                        duration_text, duration_secs: None, views_text: None, published_text: None,
+                        is_live, is_short: false, is_mix: false, playlist_id: None, watched_progress,
+                        badges: Vec::new(), feedback_token: extract_feedback_token(pvr),
+                    });
+                }
+                return;
+            }
+            for key in ["radioRenderer", "compactRadioRenderer"] {
+                if let Some(rr) = map.get(key) {
+                    if let Some(pid_raw) = rr.get("playlistId").and_then(JsonValue::as_str) {
+                        let pid = strip_vl_prefix(pid_raw);
+                        let seed_vid = rr
+                            .path(&["navigationEndpoint", "watchEndpoint", "videoId"])
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("pl:{}", pid));
+                        let title = rr.get("title").and_then(JsonValue::yt_text).unwrap_or_else(|| "Джем YouTube".into());
+                        let channel_name = rr.get("longBylineText").and_then(JsonValue::yt_text)
+                            .or_else(|| rr.get("shortBylineText").and_then(JsonValue::yt_text))
+                            .unwrap_or_else(|| "Джем YouTube".into());
+                        let duration_text = rr.get("videoCountText").and_then(JsonValue::yt_text)
+                            .or_else(|| rr.get("videoCountShortText").and_then(JsonValue::yt_text));
+                        let thumbnail_url = rr.get("thumbnail").and_then(extract_largest_thumb)
+                            .or_else(|| extract_largest_thumb(rr))
+                            .unwrap_or_else(|| {
+                                if seed_vid.len() == 11 {
+                                    format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), seed_vid)
+                                } else {
+                                    String::new()
+                                }
+                            });
+                        push_unique(out, VideoItem {
+                            video_id: seed_vid, title, channel_name, channel_id: None,
+                            channel_avatar_url: None, thumbnail_url,
+                            duration_text, duration_secs: None, views_text: None, published_text: None,
+                            is_live: false, is_short: false, is_mix: true, playlist_id: Some(pid),
+                            watched_progress: 0.0, badges: Vec::new(), feedback_token: extract_feedback_token(rr),
+                        });
+                    }
+                    return;
+                }
+            }
+            for key in ["playlistRenderer", "gridPlaylistRenderer"] {
+                if let Some(pr) = map.get(key) {
+                    if let Some(pid_raw) = pr.get("playlistId").and_then(JsonValue::as_str) {
+                        let pid = strip_vl_prefix(pid_raw);
+                        let seed_vid = pr
+                            .path(&["navigationEndpoint", "watchEndpoint", "videoId"])
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("pl:{}", pid));
+                        let title = pr.get("title").and_then(JsonValue::yt_text).unwrap_or_else(|| pid.clone());
+                        let channel_name = pr.get("longBylineText").and_then(JsonValue::yt_text)
+                            .or_else(|| pr.get("shortBylineText").and_then(JsonValue::yt_text))
+                            .unwrap_or_default();
+                        let channel_id = extract_byline_channel_id(pr, &["longBylineText", "shortBylineText"]);
+                        let duration_text = pr.get("videoCountText").and_then(JsonValue::yt_text)
+                            .or_else(|| pr.get("videoCountShortText").and_then(JsonValue::yt_text))
+                            .or_else(|| pr.get("videoCount").and_then(JsonValue::as_str).map(|c| format!("{} видео", c)));
+                        let thumbnail_url = pr.get("thumbnail").and_then(extract_largest_thumb)
+                            .or_else(|| extract_largest_thumb(pr))
+                            .unwrap_or_else(|| {
+                                if seed_vid.len() == 11 {
+                                    format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), seed_vid)
+                                } else {
+                                    String::new()
+                                }
+                            });
+                        let is_mix = pid.starts_with("RD");
+                        push_unique(out, VideoItem {
+                            video_id: seed_vid, title, channel_name, channel_id,
+                            channel_avatar_url: None, thumbnail_url,
+                            duration_text, duration_secs: None, views_text: None, published_text: None,
+                            is_live: false, is_short: false, is_mix, playlist_id: Some(pid),
+                            watched_progress: 0.0, badges: Vec::new(), feedback_token: extract_feedback_token(pr),
+                        });
+                    }
+                    return;
+                }
+            }
+            for key in ["channelRenderer", "gridChannelRenderer"] {
+                if let Some(cr) = map.get(key) {
+                    if let Some(cid) = cr.get("channelId").and_then(JsonValue::as_str) {
+                        let title = cr.get("title").and_then(JsonValue::yt_text).unwrap_or_else(|| cid.to_string());
+                        let thumbnail_url = cr.get("thumbnail").and_then(extract_largest_thumb).unwrap_or_default();
+                        let sub_text = cr.get("subscriberCountText").and_then(JsonValue::yt_text);
+                        let vid_text = cr.get("videoCountText").and_then(JsonValue::yt_text);
+                        let views_text = match (sub_text, vid_text) {
+                            (Some(s), Some(v)) if s.starts_with('@') => Some(format!("{} • {}", s, v)),
+                            (Some(s), _) => Some(s),
+                            (None, Some(v)) => Some(v),
+                            (None, None) => None,
+                        };
+                        let channel_avatar_url = if thumbnail_url.is_empty() { None } else { Some(thumbnail_url.clone()) };
+                        push_unique(out, VideoItem {
+                            video_id: format!("ch:{}", cid),
+                            title: title.clone(),
+                            channel_name: title,
+                            channel_id: Some(cid.to_string()),
+                            channel_avatar_url,
+                            thumbnail_url,
+                            duration_text: Some("КАНАЛ".into()),
+                            duration_secs: None,
+                            views_text,
+                            published_text: None,
+                            is_live: false,
+                            is_short: false,
+                            is_mix: false,
+                            playlist_id: None,
+                            watched_progress: 0.0,
+                            badges: Vec::new(),
+                            feedback_token: None,
+                        });
+                    }
+                    return;
+                }
             }
             for key in ["videoRenderer", "gridVideoRenderer", "compactVideoRenderer", "playlistVideoRenderer"] {
                 if let Some(vr) = map.get(key) {
@@ -252,25 +512,23 @@ let channel_id = tile
                             .or_else(|| vr.get("shortBylineText").and_then(JsonValue::yt_text))
                             .unwrap_or_default();
                         let duration_text = vr.get("lengthText").and_then(JsonValue::yt_text);
-                        let views_text = vr.get("shortViewCountText").and_then(JsonValue::yt_text);
+                        let views_text = vr.get("shortViewCountText").and_then(JsonValue::yt_text)
+                            .or_else(|| vr.get("viewCountText").and_then(JsonValue::yt_text));
                         let published_text = vr.get("publishedTimeText").and_then(JsonValue::yt_text);
-                        let is_live = duration_text.is_none() && vr.get("badges").is_some();
-                        let channel_id = ["ownerText", "longBylineText", "shortBylineText"]
-                            .iter()
-                            .find_map(|f| {
-                                vr.path(&[*f, "runs"])
-                                    .and_then(JsonValue::as_array)
-                                    .and_then(|runs| runs.first())
-                                    .and_then(|r| r.path(&["navigationEndpoint", "browseEndpoint", "browseId"]))
-                                    .and_then(JsonValue::as_str)
-                                    .map(str::to_string)
-                            });
+                        let is_live = (duration_text.is_none() && vr.get("badges").is_some())
+                            || duration_text.as_deref().map(|d| d.to_uppercase().contains("LIVE") || d.contains("ЭФИР")).unwrap_or(false);
+                        let channel_id = extract_byline_channel_id(vr, &["ownerText", "longBylineText", "shortBylineText"]);
+                        let channel_avatar_url = extract_channel_avatar(vr);
+                        let thumbnail_url = vr.get("thumbnail")
+                            .and_then(extract_largest_thumb)
+                            .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                        let watched_progress = extract_watched_progress(vr.get("thumbnailOverlays"));
                         let feedback_token = extract_feedback_token(vr);
                         push_unique(out, VideoItem {
                             video_id: vid.to_string(), title, channel_name, channel_id,
-                            channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                            channel_avatar_url, thumbnail_url,
                             duration_text, duration_secs: None, views_text, published_text,
-                            is_live, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
+                            is_live, is_short: false, is_mix: false, playlist_id: None, watched_progress, badges: Vec::new(),
                             feedback_token,
                         });
                     }
@@ -281,9 +539,11 @@ let channel_id = tile
                 if let Some(vid) = reel.get("videoId").and_then(JsonValue::as_str) {
                     let title = reel.get("headline").and_then(JsonValue::yt_text).unwrap_or_else(|| "Shorts".into());
                     let views_text = reel.get("viewCountText").and_then(JsonValue::yt_text);
+                    let thumbnail_url = reel.get("thumbnail").and_then(extract_largest_thumb)
+                        .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
                     push_unique(out, VideoItem {
                         video_id: vid.to_string(), title, channel_name: "Shorts".into(), channel_id: None,
-                        channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
+                        channel_avatar_url: None, thumbnail_url,
                         duration_text: Some("SHORTS".into()), duration_secs: Some(60), views_text, published_text: None,
                         is_live: false, is_short: true, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
                         feedback_token: extract_feedback_token(reel),
@@ -291,26 +551,201 @@ let channel_id = tile
                 }
                 return;
             }
+            if let Some(sl) = map.get("shortsLockupViewModel") {
+                let vid = sl
+                    .path(&["onTap", "innertubeCommand", "reelWatchEndpoint", "videoId"])
+                    .and_then(JsonValue::as_str)
+                    .or_else(|| {
+                        sl.get("entityId")
+                            .and_then(JsonValue::as_str)
+                            .and_then(|eid| eid.strip_prefix("shorts-shelf-item-"))
+                            .filter(|s| s.len() == 11)
+                    });
+                if let Some(vid) = vid {
+                    let title = sl
+                        .path(&["overlayMetadata", "primaryText", "content"])
+                        .and_then(JsonValue::as_str)
+                        .or_else(|| sl.get("accessibilityText").and_then(JsonValue::as_str))
+                        .unwrap_or("Shorts")
+                        .to_string();
+                    let views_text = sl
+                        .path(&["overlayMetadata", "secondaryText", "content"])
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let thumbnail_url = sl
+                        .get("thumbnail")
+                        .and_then(extract_largest_thumb)
+                        .or_else(|| {
+                            sl.path(&["onTap", "innertubeCommand", "reelWatchEndpoint", "thumbnail"])
+                                .and_then(extract_largest_thumb)
+                        })
+                        .unwrap_or_else(|| format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid));
+                    push_unique(out, VideoItem {
+                        video_id: vid.to_string(),
+                        title,
+                        channel_name: "Shorts".into(),
+                        channel_id: None,
+                        channel_avatar_url: None,
+                        thumbnail_url,
+                        duration_text: Some("SHORTS".into()),
+                        duration_secs: Some(60),
+                        views_text,
+                        published_text: None,
+                        is_live: false,
+                        is_short: true,
+                        is_mix: false,
+                        playlist_id: None,
+                        watched_progress: 0.0,
+                        badges: Vec::new(),
+                        feedback_token: extract_feedback_token(sl),
+                    });
+                }
+                return;
+            }
             if let Some(vm) = map.get("lockupViewModel") {
-                if let Some(vid) = vm.get("contentId").and_then(JsonValue::as_str) {
-                    if vid.len() == 11 {
-                        let title = vm.path(&["metadata", "lockupMetadataViewModel", "title", "content"])
-                            .and_then(JsonValue::as_str).unwrap_or(vid).to_string();
-                        let channel_name = vm.path(&["metadata", "lockupMetadataViewModel", "metadata", "contentMetadataViewModel", "metadataRows"])
-                            .and_then(JsonValue::as_array)
-                            .and_then(|rows| rows.first())
-                            .and_then(|r| r.get("metadataParts")).and_then(JsonValue::as_array)
-                            .and_then(|p| p.first())
-                            .and_then(|p| p.path(&["text", "content"])).and_then(JsonValue::as_str)
-                            .unwrap_or_default().to_string();
-                        push_unique(out, VideoItem {
-                            video_id: vid.to_string(), title, channel_name, channel_id: None,
-                            channel_avatar_url: None, thumbnail_url: format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid),
-                            duration_text: None, duration_secs: None, views_text: None, published_text: None,
-                            is_live: false, is_short: false, is_mix: false, playlist_id: None, watched_progress: 0.0, badges: Vec::new(),
-                            feedback_token: extract_feedback_token(vm),
-                        });
+                let content_id = vm.get("contentId").and_then(JsonValue::as_str).unwrap_or("");
+                let content_type = vm.get("contentType").and_then(JsonValue::as_str).unwrap_or("");
+                let cmd = vm.path(&["rendererContext", "commandContext", "onTap", "innertubeCommand"]);
+                let watch_vid = cmd.and_then(|c| c.path(&["watchEndpoint", "videoId"])).and_then(JsonValue::as_str);
+                let watch_pid = cmd.and_then(|c| c.path(&["watchEndpoint", "playlistId"])).and_then(JsonValue::as_str);
+                let browse_id = cmd.and_then(|c| c.path(&["browseEndpoint", "browseId"])).and_then(JsonValue::as_str);
+
+                let is_playlist_type = content_type == "LOCKUP_CONTENT_TYPE_PLAYLIST"
+                    || content_type == "LOCKUP_CONTENT_TYPE_PODCAST"
+                    || content_id.starts_with("RD")
+                    || content_id.starts_with("PL")
+                    || content_id.starts_with("OLAK");
+
+                let playlist_id = watch_pid
+                    .map(strip_vl_prefix)
+                    .or_else(|| {
+                        browse_id
+                            .filter(|b| b.starts_with("VL") || b.starts_with("PL") || b.starts_with("OLAK"))
+                            .map(strip_vl_prefix)
+                    })
+                    .or_else(|| {
+                        if is_playlist_type && !content_id.is_empty() {
+                            Some(strip_vl_prefix(content_id))
+                        } else {
+                            None
+                        }
+                    });
+                let is_mix = playlist_id.as_deref().map(|p| p.starts_with("RD")).unwrap_or(false);
+                let vid_opt = watch_vid
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if !is_playlist_type && content_id.len() == 11 {
+                            Some(content_id.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| playlist_id.as_ref().map(|p| format!("pl:{}", p)));
+
+                if let Some(vid) = vid_opt {
+                    let meta = vm.path(&["metadata", "lockupMetadataViewModel"]);
+                    let title = meta
+                        .and_then(|m| m.path(&["title", "content"]))
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or(&vid)
+                        .to_string();
+                    let mut channel_name = String::new();
+                    let mut views_text = None;
+                    let mut published_text = None;
+                    let mut channel_id = meta
+                        .and_then(|m| m.path(&["image", "decoratedAvatarViewModel", "rendererContext", "commandContext", "onTap", "innertubeCommand", "browseEndpoint", "browseId"]))
+                        .and_then(JsonValue::as_str)
+                        .filter(|id| id.starts_with("UC"))
+                        .map(str::to_string);
+                    let channel_avatar_url = meta.and_then(extract_channel_avatar);
+
+                    if let Some(rows) = meta
+                        .and_then(|m| m.path(&["metadata", "contentMetadataViewModel", "metadataRows"]))
+                        .and_then(JsonValue::as_array)
+                    {
+                        for (r_idx, row) in rows.iter().enumerate() {
+                            if let Some(parts) = row.get("metadataParts").and_then(JsonValue::as_array) {
+                                let texts: Vec<String> = parts
+                                    .iter()
+                                    .filter_map(|p| p.path(&["text", "content"]).and_then(JsonValue::as_str).map(str::to_string))
+                                    .collect();
+                                if channel_id.is_none() {
+                                    for p in parts {
+                                        if let Some(cid) = p
+                                            .path(&["text", "commandRuns"])
+                                            .and_then(JsonValue::as_array)
+                                            .and_then(|cr| cr.first())
+                                            .and_then(|r| r.path(&["onTap", "innertubeCommand", "browseEndpoint", "browseId"]))
+                                            .and_then(JsonValue::as_str)
+                                            .filter(|id| id.starts_with("UC"))
+                                        {
+                                            channel_id = Some(cid.to_string());
+                                            break;
+                                        }
+                                    }
+                                }
+                                if r_idx == 0 && !texts.is_empty() {
+                                    channel_name = texts[0].clone();
+                                    if texts.len() > 1 {
+                                        views_text = Some(texts[1].clone());
+                                    }
+                                } else if !texts.is_empty() {
+                                    if views_text.is_none() {
+                                        views_text = Some(texts[0].clone());
+                                    }
+                                    if texts.len() > 1 && published_text.is_none() {
+                                        published_text = Some(texts[1].clone());
+                                    }
+                                }
+                            }
+                        }
                     }
+
+                    let thumb_vm = vm
+                        .path(&["contentImage", "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel"])
+                        .or_else(|| vm.path(&["contentImage", "thumbnailViewModel"]));
+                    let thumbnail_url = thumb_vm
+                        .and_then(|tv| tv.get("image"))
+                        .and_then(extract_largest_thumb)
+                        .unwrap_or_else(|| {
+                            if vid.len() == 11 {
+                                format!("{}{}/mqdefault.jpg", concat!("https", "://i.ytimg.com/vi/"), vid)
+                            } else {
+                                String::new()
+                            }
+                        });
+
+                    let mut duration_text = None;
+                    let mut is_live = false;
+                    let overlays = thumb_vm.and_then(|tv| tv.get("overlays"));
+                    let watched_progress = extract_watched_progress(overlays);
+                    if let Some(ov_arr) = overlays.and_then(JsonValue::as_array) {
+                        for ov in ov_arr {
+                            if let Some(badges) = ov
+                                .path(&["thumbnailOverlayBadgeViewModel", "thumbnailBadges"])
+                                .and_then(JsonValue::as_array)
+                            {
+                                for b in badges {
+                                    if let Some(txt) = b.path(&["thumbnailBadgeViewModel", "text"]).and_then(JsonValue::as_str) {
+                                        if !txt.is_empty() {
+                                            if txt.to_uppercase().contains("LIVE") || txt.contains("ЭФИР") {
+                                                is_live = true;
+                                            }
+                                            duration_text = Some(txt.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    push_unique(out, VideoItem {
+                        video_id: vid, title, channel_name, channel_id,
+                        channel_avatar_url, thumbnail_url,
+                        duration_text, duration_secs: None, views_text, published_text,
+                        is_live, is_short: false, is_mix, playlist_id, watched_progress, badges: Vec::new(),
+                        feedback_token: extract_feedback_token(vm),
+                    });
                 }
                 return;
             }
@@ -472,7 +907,7 @@ pub fn parse_player_response(video_id: &str, root: &JsonValue) -> Result<Playbac
         video_streams, audio_streams, captions,
         chapters: { let mut ch = Vec::new(); collect_chapters(root, &mut ch); if ch.is_empty() { ch = parse_chapters_from_description(details.and_then(|d| d.get("shortDescription")).and_then(JsonValue::as_str).unwrap_or("")); } ch },
         related_videos: Vec::new(),
-        mix_playlist_id: Some(format!("RD{}", video_id)),
+        mix_playlist_id: None,
         comments_continuation: None,
         stream_user_agent: String::new(),
         stream_profile: String::new(),
@@ -865,5 +1300,436 @@ fn collect_live_chat_depth(node: &JsonValue, out: &mut Vec<LiveChatMessage>, dep
         }
         JsonValue::Array(arr) => for i in arr { collect_live_chat_depth(i, out, depth + 1); },
         _ => {}
+    }
+}
+
+fn find_node_by_key<'a>(node: &'a JsonValue, target_key: &str, depth: usize) -> Option<&'a JsonValue> {
+    if depth >= MAX_WALK_DEPTH {
+        return None;
+    }
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(found) = map.get(target_key) {
+                return Some(found);
+            }
+            for v in map.values() {
+                if let Some(found) = find_node_by_key(v, target_key, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                if let Some(found) = find_node_by_key(item, target_key, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parses a Mix (`RD*`) or watch-queue playlist from `/youtubei/v1/next` (`playlistPanelRenderer`).
+pub fn parse_next_playlist(root: &JsonValue, playlist_id: &str) -> Option<Playlist> {
+    let panel = root
+        .path(&["contents", "twoColumnWatchNextResults", "playlist", "playlist"])
+        .or_else(|| find_node_by_key(root, "playlistPanelRenderer", 0))?;
+    let title = panel
+        .get("title")
+        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.yt_text()))
+        .or_else(|| panel.get("titleText").and_then(JsonValue::yt_text))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            if playlist_id.starts_with("RD") {
+                "Джем YouTube".to_string()
+            } else {
+                playlist_id.to_string()
+            }
+        });
+    let author = panel
+        .get("ownerName")
+        .and_then(JsonValue::yt_text)
+        .or_else(|| panel.get("longBylineText").and_then(JsonValue::yt_text))
+        .or_else(|| panel.get("shortBylineText").and_then(JsonValue::yt_text))
+        .filter(|a| !a.trim().is_empty());
+    let mut items = Vec::new();
+    collect_videos(panel, &mut items);
+    let continuation_token = find_continuation_token(panel).or_else(|| find_continuation_token(root));
+    let is_infinite = panel.get("isInfinite").and_then(JsonValue::as_bool).unwrap_or(false);
+    let is_mix = playlist_id.starts_with("RD") || is_infinite;
+    let video_count_text = panel
+        .get("totalVideosText")
+        .and_then(JsonValue::yt_text)
+        .or_else(|| Some(format!("{} видео", items.len())));
+    Some(Playlist {
+        playlist_id: playlist_id.to_string(),
+        title,
+        author,
+        video_count_text,
+        is_mix,
+        items,
+        current_index: 0,
+        continuation_token,
+    })
+}
+
+/// Parses a regular playlist (`PL*`, `OLAK*`, `UU*`, `WL`, `LL`) from `/youtubei/v1/browse`.
+pub fn parse_browse_playlist(root: &JsonValue, playlist_id: &str) -> Playlist {
+    let container = ["continuationContents", "contents", "onResponseReceivedActions"]
+        .iter()
+        .find_map(|k| root.get(k))
+        .unwrap_or(root);
+    let mut items = Vec::new();
+    collect_videos(container, &mut items);
+
+    let ph = root.path(&["header", "playlistHeaderRenderer"]);
+    let page_hdr = root.path(&["header", "pageHeaderRenderer"]);
+    let page_vm = page_hdr.and_then(|h| h.path(&["content", "pageHeaderViewModel"]));
+    let sidebar_primary = find_node_by_key(root, "playlistSidebarPrimaryInfoRenderer", 0);
+    let sidebar_secondary = find_node_by_key(root, "playlistSidebarSecondaryInfoRenderer", 0);
+
+    let title = ph
+        .and_then(|h| h.get("title"))
+        .and_then(JsonValue::yt_text)
+        .or_else(|| {
+            page_vm
+                .and_then(|vm| vm.path(&["title", "dynamicTextViewModel", "text", "content"]))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| page_hdr.and_then(|h| h.get("pageTitle")).and_then(JsonValue::as_str).map(str::to_string))
+        .or_else(|| sidebar_primary.and_then(|sp| sp.get("title")).and_then(JsonValue::yt_text))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| playlist_id.to_string());
+
+    let mut author = ph
+        .and_then(|h| h.get("ownerText"))
+        .and_then(JsonValue::yt_text)
+        .or_else(|| {
+            sidebar_secondary
+                .and_then(|ss| ss.path(&["videoOwner", "videoOwnerRenderer", "title"]))
+                .and_then(JsonValue::yt_text)
+        })
+        .filter(|a| !a.trim().is_empty());
+
+    let mut video_count_text = ph
+        .and_then(|h| h.get("numVideosText"))
+        .and_then(JsonValue::yt_text)
+        .or_else(|| {
+            ph.and_then(|h| h.get("stats"))
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(JsonValue::yt_text)
+        })
+        .or_else(|| {
+            sidebar_primary
+                .and_then(|sp| sp.get("stats"))
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(JsonValue::yt_text)
+        });
+
+    if let Some(rows) = page_vm
+        .and_then(|vm| vm.path(&["metadata", "contentMetadataViewModel", "metadataRows"]))
+        .and_then(JsonValue::as_array)
+    {
+        for (ri, row) in rows.iter().enumerate() {
+            if let Some(parts) = row.get("metadataParts").and_then(JsonValue::as_array) {
+                for p in parts {
+                    if let Some(txt) = p.path(&["text", "content"]).and_then(JsonValue::as_str) {
+                        let t = txt.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if ri == 0 && author.is_none() {
+                            author = Some(t.to_string());
+                        } else if video_count_text.is_none()
+                            && (t.contains("видео") || t.contains("video") || t.chars().any(|c| c.is_ascii_digit()))
+                        {
+                            video_count_text = Some(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let video_count_text = video_count_text.or_else(|| Some(format!("{} видео", items.len())));
+    let continuation_token = find_section_continuation(root).or_else(|| find_continuation_token(root));
+
+    Playlist {
+        playlist_id: playlist_id.to_string(),
+        title,
+        author,
+        video_count_text,
+        is_mix: playlist_id.starts_with("RD"),
+        items,
+        current_index: 0,
+        continuation_token,
+    }
+}
+
+fn find_is_subscribed(node: &JsonValue, depth: usize) -> Option<bool> {
+    if depth >= MAX_WALK_DEPTH {
+        return None;
+    }
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(sb) = map.get("subscribeButtonRenderer") {
+                if let Some(sub) = sb.get("subscribed").and_then(JsonValue::as_bool) {
+                    return Some(sub);
+                }
+            }
+            if let Some(svm) = map.get("subscribeButtonViewModel") {
+                if let Some(sub) = svm.get("isSubscribed").or_else(|| svm.get("subscribed")).and_then(JsonValue::as_bool) {
+                    return Some(sub);
+                }
+                if let Some(sub) = svm
+                    .path(&["subscribeButtonContent", "isSubscribed"])
+                    .and_then(JsonValue::as_bool)
+                {
+                    return Some(sub);
+                }
+                if let Some(lbl) = svm
+                    .path(&["subscribeButtonContent", "buttonText"])
+                    .and_then(JsonValue::as_str)
+                {
+                    let lower = lbl.to_lowercase();
+                    if lower.contains("вы подписаны") || lower.contains("subscribed") {
+                        return Some(true);
+                    }
+                }
+            }
+            if let Some(tb) = map.get("toggleButtonRenderer") {
+                if let Some(toggled) = tb.get("isToggled").and_then(JsonValue::as_bool) {
+                    return Some(toggled);
+                }
+            }
+            for v in map.values() {
+                if let Some(b) = find_is_subscribed(v, depth + 1) {
+                    return Some(b);
+                }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                if let Some(b) = find_is_subscribed(item, depth + 1) {
+                    return Some(b);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_non_video_channel_tab(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "поиск"
+            | "search"
+            | "сообщество"
+            | "community"
+            | "записи"
+            | "posts"
+            | "магазин"
+            | "store"
+            | "о канале"
+            | "about"
+            | "каналы"
+            | "channels"
+            | "курсы"
+            | "courses"
+    )
+}
+
+/// Parses a YouTube channel browse response (supporting modern `pageHeaderViewModel`,
+/// legacy `c4TabbedHeaderRenderer`, `richGridRenderer`, `shortsLockupViewModel`, and dynamic tabs).
+pub fn parse_channel_page(root: &JsonValue, channel_id: &str, tab_params: Option<&str>) -> ChannelPage {
+    let page_vm = root.path(&["header", "pageHeaderRenderer", "content", "pageHeaderViewModel"]);
+    let c4 = root.path(&["header", "c4TabbedHeaderRenderer"]);
+    let meta = root.path(&["metadata", "channelMetadataRenderer"]);
+
+    let title = page_vm
+        .and_then(|vm| vm.path(&["title", "dynamicTextViewModel", "text", "content"]))
+        .and_then(JsonValue::as_str)
+        .or_else(|| meta.and_then(|m| m.get("title")).and_then(JsonValue::as_str))
+        .or_else(|| c4.and_then(|h| h.get("title")).and_then(JsonValue::as_str))
+        .unwrap_or(channel_id)
+        .to_string();
+
+    let mut handle: Option<String> = c4
+        .and_then(|h| h.get("channelHandleText"))
+        .and_then(JsonValue::yt_text)
+        .filter(|h| !h.trim().is_empty());
+
+    let mut subscriber_count: Option<String> = c4
+        .and_then(|h| h.get("subscriberCountText"))
+        .and_then(JsonValue::yt_text)
+        .filter(|s| !s.trim().is_empty());
+
+    let mut video_count_part: Option<String> = c4
+        .and_then(|h| h.get("videosCountText"))
+        .and_then(JsonValue::yt_text)
+        .filter(|s| !s.trim().is_empty());
+
+    if let Some(rows) = page_vm
+        .and_then(|vm| vm.path(&["metadata", "contentMetadataViewModel", "metadataRows"]))
+        .and_then(JsonValue::as_array)
+    {
+        for row in rows {
+            if let Some(parts) = row.get("metadataParts").and_then(JsonValue::as_array) {
+                for p in parts {
+                    if let Some(raw) = p.path(&["text", "content"]).and_then(JsonValue::as_str) {
+                        let t = raw.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if t.starts_with('@') {
+                            if handle.is_none() {
+                                handle = Some(t.to_string());
+                            }
+                        } else if t.to_lowercase().contains("подпис")
+                            || t.to_lowercase().contains("subscriber")
+                        {
+                            if subscriber_count.is_none() {
+                                subscriber_count = Some(t.to_string());
+                            }
+                        } else if (t.to_lowercase().contains("видео")
+                            || t.to_lowercase().contains("video"))
+                            && video_count_part.is_none()
+                        {
+                            video_count_part = Some(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let (Some(sub), Some(vc)) = (subscriber_count.as_ref(), video_count_part.as_ref()) {
+        if !sub.contains(vc) {
+            subscriber_count = Some(format!("{} • {}", sub, vc));
+        }
+    }
+
+    let description = page_vm
+        .and_then(|vm| vm.path(&["description", "descriptionPreviewViewModel", "description", "content"]))
+        .and_then(JsonValue::as_str)
+        .or_else(|| meta.and_then(|m| m.get("description")).and_then(JsonValue::as_str))
+        .unwrap_or("")
+        .to_string();
+
+    let avatar_url = page_vm
+        .and_then(|vm| vm.path(&["image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image"]))
+        .and_then(extract_largest_thumb)
+        .or_else(|| meta.and_then(|m| m.get("avatar")).and_then(extract_largest_thumb))
+        .or_else(|| c4.and_then(|h| h.get("avatar")).and_then(extract_largest_thumb));
+
+    let banner_url = page_vm
+        .and_then(|vm| vm.path(&["banner", "imageBannerViewModel", "image"]))
+        .and_then(extract_largest_thumb)
+        .or_else(|| c4.and_then(|h| h.get("banner")).and_then(extract_largest_thumb));
+
+    let is_subscribed = root
+        .get("header")
+        .and_then(|h| find_is_subscribed(h, 0))
+        .unwrap_or(false);
+
+    let mut tabs: Vec<(String, String)> = Vec::new();
+    let mut active_tab_title = String::new();
+    let mut active_tab_node: Option<&JsonValue> = None;
+
+    if let Some(arr) = root
+        .path(&["contents", "twoColumnBrowseResultsRenderer", "tabs"])
+        .and_then(JsonValue::as_array)
+    {
+        for t in arr {
+            if let Some(tr) = t.get("tabRenderer") {
+                if let Some(tt) = tr.get("title").and_then(JsonValue::as_str) {
+                    if is_non_video_channel_tab(tt) {
+                        continue;
+                    }
+                    let tp = tr
+                        .path(&["endpoint", "browseEndpoint", "params"])
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let is_sel = tr.get("selected").and_then(JsonValue::as_bool) == Some(true);
+                    if is_sel {
+                        active_tab_title = tt.to_string();
+                        active_tab_node = tr.get("content");
+                    }
+                    tabs.push((tt.to_string(), tp));
+                }
+            }
+        }
+    }
+    if tabs.is_empty() {
+        tabs = vec![
+            ("Главная".into(), "".into()),
+            ("Видео".into(), "EgZ2aWRlb3PyBgQKAjoA".into()),
+            ("Shorts".into(), "EgZzaG9ydHPyBgUKA5oBAA==".into()),
+            ("Трансляции".into(), "EgdzdHJlYW1z8gYECgJ6AA==".into()),
+            ("Плейлисты".into(), "EglwbGF5bGlzdHPyBgQKAkIA".into()),
+        ];
+    }
+    if active_tab_title.is_empty() {
+        active_tab_title = tabs
+            .first()
+            .map(|(t, _)| t.clone())
+            .unwrap_or_else(|| "Видео канала".to_string());
+    }
+
+    let scan_root = active_tab_node.unwrap_or_else(|| {
+        ["continuationContents", "contents", "onResponseReceivedActions"]
+            .iter()
+            .find_map(|k| root.get(k))
+            .unwrap_or(root)
+    });
+
+    let mut shelves = Vec::new();
+    collect_shelves(scan_root, &mut shelves);
+
+    let tab_continuation = find_section_continuation(scan_root).or_else(|| find_continuation_token(scan_root));
+    let mut is_grid = false;
+
+    if shelves.is_empty() {
+        let mut items = Vec::new();
+        collect_videos(scan_root, &mut items);
+        if !items.is_empty() {
+            is_grid = true;
+            shelves.push(Shelf {
+                id: "channel_grid".into(),
+                title: active_tab_title.clone(),
+                subtitle: None,
+                items,
+                continuation_token: tab_continuation.clone(),
+            });
+        }
+    } else if shelves.len() == 1 && tab_params.is_some() {
+        let lower_tab = active_tab_title.to_lowercase();
+        if lower_tab != "главная" && lower_tab != "home" {
+            is_grid = true;
+        }
+    }
+
+    ChannelPage {
+        channel_id: channel_id.to_string(),
+        title,
+        handle,
+        subscriber_count,
+        description,
+        avatar_url,
+        banner_url,
+        is_subscribed,
+        shelves,
+        tabs,
+        is_grid,
+        continuation_token: tab_continuation,
     }
 }

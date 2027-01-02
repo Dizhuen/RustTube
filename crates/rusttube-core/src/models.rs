@@ -68,6 +68,8 @@ pub struct ChannelPage {
     pub is_subscribed: bool,
     pub shelves: Vec<Shelf>,
     pub tabs: Vec<(String, String)>, // (tab_title, browse_params)
+    pub is_grid: bool,
+    pub continuation_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

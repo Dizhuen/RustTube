@@ -55,7 +55,9 @@ pub(crate) enum AsyncMsg {
     SponsorSegments(String, Vec<SponsorSegment>),
     SubtitlesLoaded(String, SubtitleTrackData),
     PlaylistLoaded(Result<Playlist, String>),
+    PlaylistContinuationLoaded(String, Result<(Vec<VideoItem>, Option<String>), String>),
     ChannelLoaded(Result<ChannelPage, String>),
+    ChannelContinuationLoaded(String, Result<(Vec<VideoItem>, Option<String>), String>),
     CommentsLoaded(String, Vec<CommentItem>),
     LiveChatLoaded(String, Vec<LiveChatMessage>, Option<String>),
     SearchSuggestions(String, Vec<String>),
@@ -253,8 +255,12 @@ fn main() {
 
     let mut active_channel: Option<ChannelPage> = None;
     let mut channel_tab: usize = 0;
+    let mut channel_cont_inflight = false;
     let mut active_playlist: Option<Playlist> = None;
     let mut playlist_idx: usize = 0;
+    let mut playlist_action_focus: Option<usize> = None;
+    let mut playlist_cont_inflight = false;
+    let mut pending_mix_seed_vid: Option<String> = None;
     let mut shorts_items: Vec<VideoItem> = Vec::new();
     let mut shorts_idx: usize = 0;
 
@@ -608,42 +614,124 @@ fn main() {
                         subtitles_data = Some(track);
                     }
                 }
-                AsyncMsg::PlaylistLoaded(res) => match res {
-                    Ok(mut pl) if !pl.items.is_empty() => {
-                        filter_hidden_items(&store, &mut pl.items);
-                        apply_progress_to_items(&store, &mut pl.items);
-                        thumb_loader.enqueue_video_items(&pl.items, &mut queued_thumbs);
-                        watch_queue = pl.items.clone();
-                        watch_queue_idx = 0;
-                        active_playlist = Some(pl);
-                        playlist_idx = 0;
-                        nav.push_screen(ActiveScreen::PlaylistMix);
-                        sb_toast = Some(("Плейлист / Джем загружен".into(), Instant::now()));
+                AsyncMsg::PlaylistLoaded(res) => {
+                    playlist_cont_inflight = false;
+                    let seed_vid = pending_mix_seed_vid.take();
+                    match res {
+                        Ok(mut pl) if !pl.items.is_empty() => {
+                            filter_hidden_items(&store, &mut pl.items);
+                            apply_progress_to_items(&store, &mut pl.items);
+                            thumb_loader.enqueue_video_items(&pl.items, &mut queued_thumbs);
+                            let is_mix = pl.is_mix || pl.playlist_id.starts_with("RD");
+                            if is_mix {
+                                let start_idx = seed_vid
+                                    .as_deref()
+                                    .and_then(|sv| pl.items.iter().position(|it| it.video_id == sv))
+                                    .unwrap_or(0);
+                                watch_queue = pl.items.clone();
+                                watch_queue_idx = start_idx;
+                                let first_item = pl.items[start_idx].clone();
+                                active_playlist = Some(pl);
+                                playlist_idx = start_idx;
+                                playlist_action_focus = None;
+                                start_video_watch(
+                                    &first_item, true, &mut nav, &mut active_video_id,
+                                    &mut active_video_item, &mut active_watch, &mut player,
+                                    &mut subtitles_data, &mut comments, &mut live_chat,
+                                    &mut live_chat_token, &innertube, &msg_tx,
+                                    &mut preloaded_watch, &preload_gen,
+                                    #[cfg(feature = "sponsorblock")] &sb_client,
+                                    #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                    #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                );
+                                sb_toast = Some(("Джем запущен".into(), Instant::now()));
+                            } else {
+                                watch_queue = pl.items.clone();
+                                watch_queue_idx = 0;
+                                active_playlist = Some(pl);
+                                playlist_idx = 0;
+                                playlist_action_focus = None;
+                                nav.push_screen(ActiveScreen::PlaylistMix);
+                                sb_toast = Some(("Плейлист загружен".into(), Instant::now()));
+                            }
+                        }
+                        Ok(_) => sb_toast = Some(("Плейлист пуст".into(), Instant::now())),
+                        Err(e) => sb_toast = Some((format!("Плейлист: {}", e), Instant::now())),
                     }
-                    Ok(_) => sb_toast = Some(("Плейлист пуст".into(), Instant::now())),
-                    Err(e) => sb_toast = Some((format!("Плейлист: {}", e), Instant::now())),
-                },
-                AsyncMsg::ChannelLoaded(res) => match res {
-                    Ok(mut ch) => {
-                        if let Some(ref av) = ch.avatar_url {
-                            thumb_loader.enqueue_image_url(format!("av:{}", ch.channel_id), av.clone(), 160, 160, &mut queued_thumbs);
-                        }
-                        for sh in &mut ch.shelves {
-                            filter_hidden_items(&store, &mut sh.items);
-                            apply_progress_to_items(&store, &mut sh.items);
-                            thumb_loader.enqueue_video_items(&sh.items, &mut queued_thumbs);
-                        }
-                        active_channel = Some(ch);
-                        if sb_toast.as_ref().map(|(m, _)| m == "Открытие канала...").unwrap_or(false) {
-                            sb_toast = None;
-                        }
-                        if nav.screen != ActiveScreen::Channel {
-                            channel_tab = 0;
-                            nav.push_screen(ActiveScreen::Channel);
+                }
+                AsyncMsg::PlaylistContinuationLoaded(pid, res) => {
+                    playlist_cont_inflight = false;
+                    if let Ok((mut more, next_tok)) = res {
+                        filter_hidden_items(&store, &mut more);
+                        apply_progress_to_items(&store, &mut more);
+                        thumb_loader.enqueue_video_items(&more, &mut queued_thumbs);
+                        if let Some(ref mut pl) = active_playlist {
+                            if pl.playlist_id == pid {
+                                for it in more {
+                                    if !pl.items.iter().any(|e| e.video_id == it.video_id) {
+                                        pl.items.push(it);
+                                    }
+                                }
+                                pl.continuation_token = next_tok;
+                            }
                         }
                     }
-                    Err(e) => sb_toast = Some((format!("Канал: {}", e), Instant::now())),
-                },
+                }
+                AsyncMsg::ChannelLoaded(res) => {
+                    channel_cont_inflight = false;
+                    match res {
+                        Ok(mut ch) => {
+                            if let Some(ref bn) = ch.banner_url {
+                                thumb_loader.enqueue_image_url(format!("bn:{}", ch.channel_id), bn.clone(), 1280, 240, &mut queued_thumbs);
+                            }
+                            if let Some(ref av) = ch.avatar_url {
+                                thumb_loader.enqueue_image_url(format!("av:{}", ch.channel_id), av.clone(), 160, 160, &mut queued_thumbs);
+                            }
+                            if ch.is_subscribed && !store.is_subscribed(&ch.channel_id) {
+                                store.toggle_subscribe(&ch.channel_id, &ch.title);
+                            } else if store.is_subscribed(&ch.channel_id) {
+                                ch.is_subscribed = true;
+                            }
+                            for sh in &mut ch.shelves {
+                                filter_hidden_items(&store, &mut sh.items);
+                                apply_progress_to_items(&store, &mut sh.items);
+                                thumb_loader.enqueue_video_items(&sh.items, &mut queued_thumbs);
+                            }
+                            active_channel = Some(ch);
+                            if sb_toast.as_ref().map(|(m, _)| m == "Открытие канала...").unwrap_or(false) {
+                                sb_toast = None;
+                            }
+                            if nav.screen != ActiveScreen::Channel {
+                                channel_tab = 0;
+                                nav.push_screen(ActiveScreen::Channel);
+                            } else {
+                                nav.reset_feed_scroll();
+                            }
+                        }
+                        Err(e) => sb_toast = Some((format!("Канал: {}", e), Instant::now())),
+                    }
+                }
+                AsyncMsg::ChannelContinuationLoaded(cid, res) => {
+                    channel_cont_inflight = false;
+                    if let Ok((mut more, next_tok)) = res {
+                        filter_hidden_items(&store, &mut more);
+                        apply_progress_to_items(&store, &mut more);
+                        thumb_loader.enqueue_video_items(&more, &mut queued_thumbs);
+                        if let Some(ref mut ch) = active_channel {
+                            if ch.channel_id == cid {
+                                if let Some(sh) = ch.shelves.first_mut() {
+                                    for it in more {
+                                        if !sh.items.iter().any(|e| e.video_id == it.video_id) {
+                                            sh.items.push(it);
+                                        }
+                                    }
+                                    sh.continuation_token = next_tok.clone();
+                                }
+                                ch.continuation_token = next_tok;
+                            }
+                        }
+                    }
+                }
                 AsyncMsg::CommentsLoaded(vid, items) => {
                     if vid == active_video_id {
                         comments = items;
@@ -1682,6 +1770,11 @@ fn main() {
                                     }
                                     3 => {
                                         if let Some(cid) = item.channel_id.clone() {
+                                            save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                            let _ = player.stop();
+                                            active_watch = None;
+                                            active_video_id.clear();
+                                            let _ = player.set_video_area(0, 0, win_w, win_h);
                                             let it = innertube.clone();
                                             let tx = msg_tx.clone();
                                             std::thread::spawn(move || {
@@ -1732,12 +1825,51 @@ fn main() {
 
             // --- CHANNEL PAGE ---
             if nav.screen == ActiveScreen::Channel {
+                if nav.rail_expanded {
+                    match key {
+                        RemoteKey::Right | RemoteKey::Back => {
+                            nav.rail_expanded = false;
+                            nav.focus = FocusZone::ShelfCard { shelf: 0, card: 0 };
+                            continue;
+                        }
+                        RemoteKey::Select => {
+                            nav.handle_key(key, 0, &[], 0);
+                            if let ActiveScreen::Browse(sec) = nav.screen {
+                                if !matches!(sec, NavSection::Search | NavSection::Settings) {
+                                    feed_loading = true;
+                                    feed_error = None;
+                                    spawn_browse_section(&innertube, sec, None, &msg_tx);
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {
+                            nav.handle_key(key, 0, &[], 0);
+                            continue;
+                        }
+                    }
+                }
                 let chip_count = active_channel.as_ref().map(|c| 1 + c.tabs.len()).unwrap_or(1);
+                let is_shorts_tab = active_channel
+                    .as_ref()
+                    .map(|ch| {
+                        let tab_t = ch.tabs.get(channel_tab).map(|(t, _)| t.to_lowercase()).unwrap_or_default();
+                        tab_t.contains("short")
+                            || (ch.shelves.len() == 1
+                                && !ch.shelves[0].items.is_empty()
+                                && ch.shelves[0].items.iter().all(|v| v.is_short))
+                    })
+                    .unwrap_or(false);
+                let is_grid_tab = active_channel
+                    .as_ref()
+                    .map(|ch| ch.is_grid || (ch.shelves.len() == 1 && (channel_tab > 0 || is_shorts_tab)))
+                    .unwrap_or(false);
                 match key {
                     RemoteKey::Back => { nav.pop_screen(); continue; }
                     RemoteKey::Red => {
-                        if let Some(ref ch) = active_channel {
+                        if let Some(ref mut ch) = active_channel {
                             let sub = store.toggle_subscribe(&ch.channel_id, &ch.title);
+                            ch.is_subscribed = sub;
                             let it = innertube.clone();
                             let cid = ch.channel_id.clone();
                             std::thread::spawn(move || { let _ = it.toggle_subscribe(&cid, sub); });
@@ -1765,8 +1897,9 @@ fn main() {
                     RemoteKey::Select => {
                         match nav.focus {
                             FocusZone::CategoryChips { index: 0 } => {
-                                if let Some(ref ch) = active_channel {
+                                if let Some(ref mut ch) = active_channel {
                                     let sub = store.toggle_subscribe(&ch.channel_id, &ch.title);
+                                    ch.is_subscribed = sub;
                                     let it = innertube.clone();
                                     let cid = ch.channel_id.clone();
                                     std::thread::spawn(move || { let _ = it.toggle_subscribe(&cid, sub); });
@@ -1794,6 +1927,55 @@ fn main() {
                             }
                             FocusZone::ShelfCard { shelf, card } => {
                                 if let Some(item) = active_channel.as_ref().and_then(|c| c.shelves.get(shelf)).and_then(|sh| sh.items.get(card)).cloned() {
+                                    if item.video_id.starts_with("ch:") {
+                                        if let Some(cid) = item.channel_id.clone().or_else(|| item.video_id.strip_prefix("ch:").map(str::to_string)) {
+                                            let it = innertube.clone();
+                                            let tx = msg_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = it.browse_channel(&cid, None).map_err(|e| e.to_string());
+                                                let _ = tx.send(AsyncMsg::ChannelLoaded(res));
+                                            });
+                                            sb_toast = Some(("Открытие канала...".into(), Instant::now()));
+                                        }
+                                        continue;
+                                    }
+                                    if item.is_mix || item.playlist_id.is_some() {
+                                        if let Some(pid) = item.playlist_id.clone() {
+                                            let seed_vid = if item.video_id.len() == 11 { Some(item.video_id.clone()) } else { None };
+                                            pending_mix_seed_vid = seed_vid.clone();
+                                            let it = innertube.clone();
+                                            let tx = msg_tx.clone();
+                                            std::thread::spawn(move || {
+                                                let res = it.browse_playlist_with_seed(&pid, seed_vid.as_deref()).map_err(|e| e.to_string());
+                                                let _ = tx.send(AsyncMsg::PlaylistLoaded(res));
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    if item.is_short || is_shorts_tab {
+                                        shorts_items = active_channel
+                                            .as_ref()
+                                            .and_then(|c| c.shelves.get(shelf))
+                                            .map(|sh| sh.items.clone())
+                                            .unwrap_or_else(|| vec![item.clone()]);
+                                        shorts_idx = shorts_items.iter().position(|x| x.video_id == item.video_id).unwrap_or(0);
+                                        let sw = (win_h * 608) / 1080;
+                                        let sx = (win_w - sw) / 2;
+                                        let _ = player.set_video_area(sx, 0, sw, win_h);
+                                        nav.push_screen(ActiveScreen::ShortsPlayer);
+                                        nav.focus = FocusZone::PlayerControls { button: 0 };
+                                        start_video_watch(
+                                            &item, false, &mut nav, &mut active_video_id,
+                                            &mut active_video_item, &mut active_watch, &mut player,
+                                            &mut subtitles_data, &mut comments, &mut live_chat,
+                                            &mut live_chat_token, &innertube, &msg_tx,
+                                            &mut preloaded_watch, &preload_gen,
+                                            #[cfg(feature = "sponsorblock")] &sb_client,
+                                            #[cfg(feature = "sponsorblock")] &mut sb_segments,
+                                            #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
+                                        );
+                                        continue;
+                                    }
                                     watch_queue.clear();
                                     watch_queue_idx = 0;
                                     start_video_watch(
@@ -1801,7 +1983,7 @@ fn main() {
                                         &mut active_video_item, &mut active_watch, &mut player,
                                         &mut subtitles_data, &mut comments, &mut live_chat,
                                         &mut live_chat_token, &innertube, &msg_tx,
-                                    &mut preloaded_watch, &preload_gen,
+                                        &mut preloaded_watch, &preload_gen,
                                         #[cfg(feature = "sponsorblock")] &sb_client,
                                         #[cfg(feature = "sponsorblock")] &mut sb_segments,
                                         #[cfg(feature = "sponsorblock")] &cfg.sponsorblock,
@@ -1813,6 +1995,82 @@ fn main() {
                         }
                     }
                     _ => {
+                        if is_grid_tab {
+                            if let FocusZone::ShelfCard { shelf: 0, card } = nav.focus {
+                                let cols: usize = if is_shorts_tab { 5 } else { 3 };
+                                let total = active_channel
+                                    .as_ref()
+                                    .and_then(|c| c.shelves.first())
+                                    .map(|sh| sh.items.len())
+                                    .unwrap_or(0);
+                                let mut next_card = card;
+                                let mut handled = true;
+                                match key {
+                                    RemoteKey::Left => {
+                                        if card % cols == 0 {
+                                            nav.rail_expanded = true;
+                                            nav.focus = FocusZone::SidebarRail {
+                                                index: rusttube_ui::navigation::sidebar_index_for(nav.active_section),
+                                            };
+                                            continue;
+                                        } else {
+                                            next_card = card - 1;
+                                        }
+                                    }
+                                    RemoteKey::Right => {
+                                        if card + 1 < total {
+                                            next_card = card + 1;
+                                        }
+                                    }
+                                    RemoteKey::Up => {
+                                        if card >= cols {
+                                            next_card = card - cols;
+                                        } else {
+                                            nav.focus = FocusZone::CategoryChips { index: (1 + channel_tab).min(chip_count.saturating_sub(1)) };
+                                            continue;
+                                        }
+                                    }
+                                    RemoteKey::Down => {
+                                        if card + cols < total {
+                                            next_card = card + cols;
+                                        } else if total > 0 && card / cols < (total - 1) / cols {
+                                            next_card = total - 1;
+                                        }
+                                    }
+                                    _ => {
+                                        handled = false;
+                                    }
+                                }
+                                if handled {
+                                    nav.focus = FocusZone::ShelfCard { shelf: 0, card: next_card };
+                                    let row = next_card / cols;
+                                    if row < nav.shelf_scroll_y {
+                                        nav.shelf_scroll_y = row;
+                                    } else if row >= nav.shelf_scroll_y + 2 {
+                                        nav.shelf_scroll_y = row - 1;
+                                    }
+                                    if !channel_cont_inflight && next_card + cols * 2 >= total {
+                                        if let Some(ref ch) = active_channel {
+                                            let tok_opt = ch
+                                                .continuation_token
+                                                .clone()
+                                                .or_else(|| ch.shelves.first().and_then(|sh| sh.continuation_token.clone()));
+                                            if let Some(tok) = tok_opt {
+                                                channel_cont_inflight = true;
+                                                let cid = ch.channel_id.clone();
+                                                let it = innertube.clone();
+                                                let tx = msg_tx.clone();
+                                                std::thread::spawn(move || {
+                                                    let res = it.browse_channel_continuation(&tok).map_err(|e| e.to_string());
+                                                    let _ = tx.send(AsyncMsg::ChannelContinuationLoaded(cid, res));
+                                                });
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         let counts: Vec<usize> = active_channel.as_ref().map(|c| c.shelves.iter().map(|sh| sh.items.len()).collect()).unwrap_or_default();
                         nav.handle_key(key, chip_count, &counts, 9);
                         continue;
@@ -1828,6 +2086,17 @@ fn main() {
                             nav.rail_expanded = false;
                             continue;
                         }
+                        RemoteKey::Select => {
+                            nav.handle_key(key, 0, &[], 0);
+                            if let ActiveScreen::Browse(sec) = nav.screen {
+                                if !matches!(sec, NavSection::Search | NavSection::Settings) {
+                                    feed_loading = true;
+                                    feed_error = None;
+                                    spawn_browse_section(&innertube, sec, None, &msg_tx);
+                                }
+                            }
+                            continue;
+                        }
                         _ => {
                             nav.handle_key(key, 0, &[], 0);
                             continue;
@@ -1837,24 +2106,85 @@ fn main() {
                 match key {
                     RemoteKey::Back => { nav.pop_screen(); continue; }
                     RemoteKey::Left => {
-                        nav.rail_expanded = true;
-                        nav.focus = FocusZone::SidebarRail {
-                            index: rusttube_ui::navigation::sidebar_index_for(nav.active_section),
-                        };
+                        if playlist_action_focus.is_none() {
+                            playlist_action_focus = Some(0);
+                        } else {
+                            nav.rail_expanded = true;
+                            nav.focus = FocusZone::SidebarRail {
+                                index: rusttube_ui::navigation::sidebar_index_for(nav.active_section),
+                            };
+                        }
                         continue;
                     }
-                    RemoteKey::Up if playlist_idx > 0 => { playlist_idx -= 1; continue; }
+                    RemoteKey::Right => {
+                        if playlist_action_focus.is_some() {
+                            playlist_action_focus = None;
+                        }
+                        continue;
+                    }
+                    RemoteKey::Up => {
+                        if playlist_action_focus == Some(1) {
+                            playlist_action_focus = Some(0);
+                        } else if playlist_action_focus.is_none() && playlist_idx > 0 {
+                            playlist_idx -= 1;
+                        }
+                        continue;
+                    }
                     RemoteKey::Down => {
-                        if let Some(ref pl) = active_playlist {
-                            if playlist_idx + 1 < pl.items.len() { playlist_idx += 1; }
+                        if playlist_action_focus == Some(0) {
+                            playlist_action_focus = Some(1);
+                        } else if playlist_action_focus.is_none() {
+                            if let Some(ref pl) = active_playlist {
+                                if playlist_idx + 1 < pl.items.len() {
+                                    playlist_idx += 1;
+                                }
+                                if !playlist_cont_inflight && playlist_idx + 6 >= pl.items.len() {
+                                    if let Some(tok) = pl.continuation_token.clone() {
+                                        playlist_cont_inflight = true;
+                                        let pid = pl.playlist_id.clone();
+                                        let it = innertube.clone();
+                                        let tx = msg_tx.clone();
+                                        std::thread::spawn(move || {
+                                            let res = it.browse_playlist_continuation(&tok).map_err(|e| e.to_string());
+                                            let _ = tx.send(AsyncMsg::PlaylistContinuationLoaded(pid, res));
+                                        });
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
                     RemoteKey::Select => {
                         if let Some(ref pl) = active_playlist {
-                            if let Some(item) = pl.items.get(playlist_idx).cloned() {
-                                watch_queue = pl.items.clone();
-                                watch_queue_idx = playlist_idx;
+                            if !pl.items.is_empty() {
+                                let (queue, start_idx) = match playlist_action_focus {
+                                    Some(0) => (pl.items.clone(), 0usize),
+                                    Some(1) => {
+                                        let mut shuffled = pl.items.clone();
+                                        let mut seed = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .map(|d| d.as_nanos() as u64)
+                                            .unwrap_or(0x9e3779b97f4a7c15);
+                                        if seed == 0 {
+                                            seed = 0x517cc1b727220a95;
+                                        }
+                                        let n = shuffled.len();
+                                        let mut i = n;
+                                        while i > 1 {
+                                            i -= 1;
+                                            seed ^= seed << 13;
+                                            seed ^= seed >> 7;
+                                            seed ^= seed << 17;
+                                            let j = (seed as usize) % (i + 1);
+                                            shuffled.swap(i, j);
+                                        }
+                                        (shuffled, 0usize)
+                                    }
+                                    _ => (pl.items.clone(), playlist_idx.min(pl.items.len() - 1)),
+                                };
+                                let item = queue[start_idx].clone();
+                                watch_queue = queue;
+                                watch_queue_idx = start_idx;
                                 start_video_watch(
                                     &item, true, &mut nav, &mut active_video_id,
                                     &mut active_video_item, &mut active_watch, &mut player,
@@ -2060,6 +2390,11 @@ fn main() {
                                 if panel_idx == 0 {
                                     if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
                                         active_panel = PlayerPanel::None;
+                                        save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                        let _ = player.stop();
+                                        active_watch = None;
+                                        active_video_id.clear();
+                                        let _ = player.set_video_area(0, 0, win_w, win_h);
                                         sb_toast = Some(("Открытие канала...".into(), Instant::now()));
                                         let it = innertube.clone();
                                         let tx = msg_tx.clone();
@@ -2400,6 +2735,11 @@ fn main() {
                             match button {
                             0 => {
                                 if let Some(cid) = active_watch.as_ref().and_then(|w| w.channel_id.clone()) {
+                                    save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
+                                    let _ = player.stop();
+                                    active_watch = None;
+                                    active_video_id.clear();
+                                    let _ = player.set_video_area(0, 0, win_w, win_h);
                                     sb_toast = Some(("Открытие канала...".into(), Instant::now()));
                                     let it = innertube.clone();
                                     let tx = msg_tx.clone();
@@ -2558,12 +2898,26 @@ fn main() {
                 match nav.focus {
                     FocusZone::ShelfCard { shelf, card } => {
                         if let Some(item) = feed.shelves.get(shelf).and_then(|s| s.items.get(card)).cloned() {
-                            if item.is_mix || item.playlist_id.is_some() {
-                                if let Some(pid) = item.playlist_id.clone() {
+                            if item.video_id.starts_with("ch:") {
+                                if let Some(cid) = item.channel_id.clone().or_else(|| item.video_id.strip_prefix("ch:").map(str::to_string)) {
                                     let it = innertube.clone();
                                     let tx = msg_tx.clone();
                                     std::thread::spawn(move || {
-                                        let res = it.browse_playlist(&pid).map_err(|e| e.to_string());
+                                        let res = it.browse_channel(&cid, None).map_err(|e| e.to_string());
+                                        let _ = tx.send(AsyncMsg::ChannelLoaded(res));
+                                    });
+                                    sb_toast = Some(("Открытие канала...".into(), Instant::now()));
+                                }
+                                continue;
+                            }
+                            if item.is_mix || item.playlist_id.is_some() {
+                                if let Some(pid) = item.playlist_id.clone() {
+                                    let seed_vid = if item.video_id.len() == 11 { Some(item.video_id.clone()) } else { None };
+                                    pending_mix_seed_vid = seed_vid.clone();
+                                    let it = innertube.clone();
+                                    let tx = msg_tx.clone();
+                                    std::thread::spawn(move || {
+                                        let res = it.browse_playlist_with_seed(&pid, seed_vid.as_deref()).map_err(|e| e.to_string());
                                         let _ = tx.send(AsyncMsg::PlaylistLoaded(res));
                                     });
                                     continue;
@@ -2608,12 +2962,26 @@ fn main() {
                     }
                     FocusZone::SearchResult { index } => {
                         if let Some(item) = feed.shelves.first().and_then(|s| s.items.get(index)).cloned() {
-                            if item.is_mix || item.playlist_id.is_some() {
-                                if let Some(pid) = item.playlist_id.clone() {
+                            if item.video_id.starts_with("ch:") {
+                                if let Some(cid) = item.channel_id.clone().or_else(|| item.video_id.strip_prefix("ch:").map(str::to_string)) {
                                     let it = innertube.clone();
                                     let tx = msg_tx.clone();
                                     std::thread::spawn(move || {
-                                        let res = it.browse_playlist(&pid).map_err(|e| e.to_string());
+                                        let res = it.browse_channel(&cid, None).map_err(|e| e.to_string());
+                                        let _ = tx.send(AsyncMsg::ChannelLoaded(res));
+                                    });
+                                    sb_toast = Some(("Открытие канала...".into(), Instant::now()));
+                                }
+                                continue;
+                            }
+                            if item.is_mix || item.playlist_id.is_some() {
+                                if let Some(pid) = item.playlist_id.clone() {
+                                    let seed_vid = if item.video_id.len() == 11 { Some(item.video_id.clone()) } else { None };
+                                    pending_mix_seed_vid = seed_vid.clone();
+                                    let it = innertube.clone();
+                                    let tx = msg_tx.clone();
+                                    std::thread::spawn(move || {
+                                        let res = it.browse_playlist_with_seed(&pid, seed_vid.as_deref()).map_err(|e| e.to_string());
                                         let _ = tx.send(AsyncMsg::PlaylistLoaded(res));
                                     });
                                     continue;
@@ -3604,7 +3972,7 @@ fn main() {
             .unwrap_or(false);
         let is_ch_sub = active_channel
             .as_ref()
-            .map(|c| store.is_subscribed(&c.channel_id))
+            .map(|c| c.is_subscribed || store.is_subscribed(&c.channel_id))
             .unwrap_or(false);
         let shorts_liked = shorts_items
             .get(shorts_idx)
@@ -3661,6 +4029,7 @@ fn main() {
             is_channel_subscribed: if nav.screen == ActiveScreen::Watch { is_sub } else { is_ch_sub },
             playlist: active_playlist.as_ref(),
             playlist_idx,
+            playlist_action_focus,
             shorts_items: &shorts_items,
             shorts_idx,
             shorts_liked,

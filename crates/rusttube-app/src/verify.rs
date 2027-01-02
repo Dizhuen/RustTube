@@ -360,24 +360,36 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     build_frame(&mut dl, &nav_set_anim, cfg, &feed, "", None, &extra);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("09_settings_animations.png")).unwrap();
 
-    // 11. Channel screen
+    // 11. Channel screen (1:1 YouTube TV Cobalt)
     let mut nav_ch = NavigationState::default();
     nav_ch.push_screen(ActiveScreen::Channel);
+    nav_ch.focus = FocusZone::ShelfCard { shelf: 0, card: 0 };
+    let mut ch_shelves = feed.shelves.clone();
+    if let Some(sh0) = ch_shelves.first_mut() {
+        sh0.title = "Видео".into();
+        if let Some(it2) = sh0.items.get_mut(2) {
+            it2.playlist_id = Some("PL_cosmos_series".into());
+            it2.duration_text = Some("14 видео".into());
+        }
+    }
     let sample_channel = ChannelPage {
         channel_id: "UC_cosmos_prosto".into(),
         title: "Космос Просто".into(),
         handle: Some("@cosmosprosto".into()),
-        subscriber_count: Some("1,24 млн подписчиков".into()),
-        description: "Популярная астрономия и астрофизика понятным языком.".into(),
+        subscriber_count: Some("1,24 млн подписчиков • 312 видео".into()),
+        description: "Популярная астрономия и астрофизика понятным языком — разборы телескопа Джеймс Уэбб и новых открытий.".into(),
         avatar_url: None,
         banner_url: None,
-        is_subscribed: true,
-        shelves: feed.shelves.clone(),
+        is_subscribed: false,
+        shelves: ch_shelves,
         tabs: vec![
             ("Главная".into(), "home".into()),
             ("Видео".into(), "videos".into()),
+            ("Shorts".into(), "shorts".into()),
             ("Плейлисты".into(), "playlists".into()),
         ],
+        is_grid: false,
+        continuation_token: None,
     };
     let extra_ch = FrameExtra {
         account_name: Some("Гай Юлий Цезарь"),
@@ -385,11 +397,42 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
         backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
         channel: Some(&sample_channel),
         channel_tab: 0,
-        is_channel_subscribed: true,
+        is_channel_subscribed: false,
         ..FrameExtra::default()
     };
     build_frame(&mut dl, &nav_ch, cfg, &feed, "", None, &extra_ch);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("10_channel.png")).unwrap();
+
+    // 11b. Playlist screen (1:1 YouTube TV Cobalt 2-column layout)
+    let mut nav_pl = NavigationState::default();
+    nav_pl.push_screen(ActiveScreen::PlaylistMix);
+    let mut pl_items = feed.shelves[0].items.clone();
+    pl_items.extend(feed.shelves[1].items.clone());
+    if let Some(live_it) = pl_items.get_mut(4) {
+        live_it.is_live = true;
+        live_it.duration_text = None;
+    }
+    let sample_playlist = Playlist {
+        playlist_id: "PL_cosmos_full_course".into(),
+        title: "Большой курс астрофизики 4K — от квазаров до тёмной энергии".into(),
+        author: Some("Космос Просто".into()),
+        video_count_text: Some("6 видео".into()),
+        is_mix: false,
+        items: pl_items,
+        current_index: 0,
+        continuation_token: None,
+    };
+    let extra_pl = FrameExtra {
+        account_name: Some("Гай Юлий Цезарь"),
+        accounts: &sample_accounts,
+        backend_name: "NDL DirectMedia v1 (HW H.264/AAC)",
+        playlist: Some(&sample_playlist),
+        playlist_idx: 0,
+        playlist_action_focus: Some(0),
+        ..FrameExtra::default()
+    };
+    build_frame(&mut dl, &nav_pl, cfg, &feed, "", None, &extra_pl);
+    render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("12_playlist.png")).unwrap();
 
     // 12. Shorts player screen
     let mut nav_sh = NavigationState::default();
@@ -424,7 +467,7 @@ pub(crate) fn render_verification_screens(cfg: &AppConfig, out_dir: &PathBuf) {
     build_frame(&mut dl, &nav_sh, cfg, &feed, "", None, &extra_sh);
     render_to_png(&dl, BG_CANVAS, &images, &out_dir.join("11_shorts.png")).unwrap();
 
-    println!("Rendered 12 verification screens to {}", out_dir.display());
+    println!("Rendered 13 verification screens to {}", out_dir.display());
 }
 
 pub(crate) fn run_self_test(cfg: &AppConfig) {

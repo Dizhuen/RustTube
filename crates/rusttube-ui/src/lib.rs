@@ -1128,6 +1128,7 @@ pub mod screens {
         pub is_channel_subscribed: bool,
         pub playlist: Option<&'a Playlist>,
         pub playlist_idx: usize,
+        pub playlist_action_focus: Option<usize>,
         pub shorts_items: &'a [VideoItem],
         pub shorts_idx: usize,
         pub shorts_liked: bool,
@@ -1159,6 +1160,7 @@ pub mod screens {
                 is_channel_subscribed: false,
                 playlist: None,
                 playlist_idx: 0,
+                playlist_action_focus: None,
                 shorts_items: &[],
                 shorts_idx: 0,
                 shorts_liked: false,
@@ -1207,13 +1209,15 @@ pub mod screens {
             }
             ActiveScreen::Channel => {
                 if let Some(ch) = extra.channel {
-                    crate::panels::draw_channel_screen(dl, ch, nav, extra.channel_tab, extra.is_channel_subscribed);
+                    let pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
+                    crate::panels::draw_channel_screen(dl, ch, nav, extra.channel_tab, extra.is_channel_subscribed, pop);
                 }
                 draw_sidebar(dl, nav, cfg, extra);
             }
             ActiveScreen::PlaylistMix => {
                 if let Some(pl) = extra.playlist {
-                    crate::panels::draw_playlist_screen(dl, pl, extra.playlist_idx);
+                    let pop = extra.anim.map(|a| a.focus_pop).unwrap_or(1.0);
+                    crate::panels::draw_playlist_screen(dl, pl, extra.playlist_idx, extra.playlist_action_focus, pop);
                 }
                 draw_sidebar(dl, nav, cfg, extra);
             }
@@ -1607,6 +1611,10 @@ pub mod screens {
         let rw = w + pad * 2.0;
         let rh = h + pad_y * 2.0;
 
+        if item.is_mix || item.playlist_id.is_some() {
+            dl.rounded_rect(rx + 22.0, ry - 12.0, (rw - 44.0).max(20.0), 5.0, 2.5, [0xFF, 0xFF, 0xFF, 0x26], None);
+            dl.rounded_rect(rx + 11.0, ry - 6.0, (rw - 22.0).max(20.0), 5.0, 2.5, [0xFF, 0xFF, 0xFF, 0x48], None);
+        }
         dl.rounded_rect(rx, ry, rw, rh, 16.0, [0x1E, 0x20, 0x26, 0xFF], None);
         if !item.thumbnail_url.is_empty() {
             dl.image(&item.video_id, rx, ry, rw, rh, 16.0);

@@ -98,17 +98,37 @@ anim_toggles = count_color(im, (1140, 200, 1212, 680), (241, 241, 241), tol=20)
 check("Settings Animations active tab", anim_tab > 4000, f"tab_px={anim_tab}")
 check("Settings Animations toggle switches", anim_toggles > 1500, f"toggle_px={anim_toggles}")
 
-# 11. Channel screen parity
+# 11. Channel screen parity (1:1 YouTube TV Cobalt)
 im = Image.open(os.path.join(DIR, "10_channel.png"))
 chan_header = count_color(im, (0, 0, 1920, 120), (36, 36, 36), tol=15)
 chan_shelves = count_color(im, (144, 326, 1850, 1050), (255, 255, 255), tol=25)
+chan_avatar = count_color(im, (140, 165, 260, 290), (0xC6, 0x28, 0x28), tol=30)
+chan_sub_btn = count_color(im, (1620, 195, 1875, 265), (241, 241, 241), tol=15)
+chan_tab_ind = count_color(im, (144, 350, 270, 364), (241, 241, 241), tol=15)
+chan_focus_ring = count_color(im, (130, 415, 665, 730), (255, 255, 255), tol=15)
 check("Channel top banner header", chan_header > 50000, f"header_px={chan_header}")
 check("Channel shelves content", chan_shelves > 3000, f"content_px={chan_shelves}")
+check("Channel circular overlapping avatar", chan_avatar > 5000, f"avatar_px={chan_avatar}")
+check("Channel official Subscribe pill button", chan_sub_btn > 8000, f"btn_px={chan_sub_btn}")
+check("Channel active tab white underline indicator", chan_tab_ind > 250, f"ind_px={chan_tab_ind}")
+check("Channel focused video card white ring", chan_focus_ring > 4000, f"ring_px={chan_focus_ring}")
 
 # 12. Shorts player parity
 im = Image.open(os.path.join(DIR, "11_shorts.png"))
 shorts_actions = count_color(im, (1740, 440, 1850, 830), (33, 33, 33), tol=18)
 check("Shorts right action buttons column", shorts_actions > 8000, f"actions_px={shorts_actions}")
+
+# 13. Playlist screen parity (1:1 YouTube TV Cobalt 2-column layout)
+im = Image.open(os.path.join(DIR, "12_playlist.png"))
+check("Playlist resolution", im.size == (1920, 1080), f"{im.size}")
+pl_ambient = count_color(im, (120, 0, 700, 120), (32, 34, 40), tol=15)
+pl_play_btn = count_color(im, (150, 520, 640, 605), (241, 241, 241), tol=15)
+pl_tracks_text = count_color(im, (700, 50, 1860, 820), (241, 241, 241), tol=25)
+pl_live_badge = count_color(im, (830, 610, 950, 660), (204, 0, 0), tol=30)
+check("Playlist ambient gradient backdrop", pl_ambient > 15000, f"ambient_px={pl_ambient}")
+check("Playlist focused Play All pill button", pl_play_btn > 18000, f"btn_px={pl_play_btn}")
+check("Playlist right column track rows", pl_tracks_text > 5000, f"text_px={pl_tracks_text}")
+check("Playlist track LIVE red badge", pl_live_badge > 800, f"live_px={pl_live_badge}")
 
 failed = [c for c in checks if c[0] == "FAIL"]
 print(f"\nVisual Parity Audit: {len(checks) - len(failed)}/{len(checks)} PASSED")
