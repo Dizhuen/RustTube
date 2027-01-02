@@ -1838,7 +1838,7 @@ fn main() {
                     RemoteKey::Back | RemoteKey::Stop => {
                         save_current_watch_progress(&mut store, &active_video_item, &active_watch, &player);
                         let pos_secs = player.position_secs();
-                        if pos_secs > 2.0 {
+                        if store.auth_tokens.is_some() && pos_secs > 2.0 {
                             if let Some(ref w) = active_watch {
                                 if let Some(ref url) = w.watchtime_url {
                                     let it = innertube.clone();
@@ -2556,7 +2556,7 @@ fn main() {
                         let _ = player.toggle_play_pause();
                         if was_playing {
                             let pos_secs = player.position_secs();
-                            if pos_secs > 2.0 {
+                            if store.auth_tokens.is_some() && pos_secs > 2.0 {
                                 if let Some(ref w) = active_watch {
                                     if let Some(ref url) = w.watchtime_url {
                                         let it = innertube.clone();
@@ -2581,7 +2581,7 @@ fn main() {
                     RemoteKey::Pause => {
                         let _ = player.pause();
                         let pos_secs = player.position_secs();
-                        if pos_secs > 2.0 {
+                        if store.auth_tokens.is_some() && pos_secs > 2.0 {
                             if let Some(ref w) = active_watch {
                                 if let Some(ref url) = w.watchtime_url {
                                     let it = innertube.clone();
@@ -3898,6 +3898,7 @@ fn main() {
             && pstate == PlaybackState::Playing
             && playback_started_at.elapsed() >= Duration::from_secs(5)
             && last_seek_at.elapsed() >= Duration::from_secs(5)
+            && player.since_last_seek() >= Duration::from_secs(5)
             && last_abr_tick.elapsed() >= Duration::from_secs(1)
         {
             let dt_abr = last_abr_tick.elapsed().as_secs_f64();

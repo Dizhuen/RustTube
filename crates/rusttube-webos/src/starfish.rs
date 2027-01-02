@@ -1395,7 +1395,7 @@ fn run_mp4_loop(
                 consecutive_errs: 0,
             })
         } else {
-            if v_rx.is_none() {
+            if v_rx.is_none() && !audio_only {
                 v_eof = true;
                 a_eof = true;
             }
@@ -1484,6 +1484,7 @@ fn run_mp4_loop(
                 }
             });
             a_thread = Some(handle);
+            a_eof = false;
             Some(rx)
         } else {
             a_eof = true;
@@ -1770,7 +1771,7 @@ fn run_mp4_loop(
                 shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
                 while v_queue.front().map(|p| p.pts_secs <= clock_secs).unwrap_or(false) { v_queue.pop_front(); }
                 while a_queue.front().map(|p| p.pts_secs <= clock_secs).unwrap_or(false) { a_queue.pop_front(); }
-                if v_eof && v_queue.is_empty() { shared.set_state(PlaybackState::Ended); break; }
+                if v_eof && a_eof && v_queue.is_empty() && a_queue.is_empty() { shared.set_state(PlaybackState::Ended); break; }
             }
         }
         std::thread::sleep(Duration::from_millis(if paused { 25 } else { 8 }));
@@ -2070,7 +2071,6 @@ fn run_hls_loop(
                 }
             }
         }
-        shared.set_state(PlaybackState::Playing);
         match http.execute(
             &apply_stream_headers(HttpRequest::get(&media_url), ua)
                 .with_timeout_ms(8000)
@@ -2218,8 +2218,8 @@ fn run_hls_loop(
                                 last_play_try = Instant::now();
                             }
                             was_paused = false;
+                            shared.set_state(PlaybackState::Playing);
                         }
-                        shared.set_state(PlaybackState::Playing);
                         if seg.discontinuity {
                             rebaser.on_discontinuity();
                         }
@@ -2302,15 +2302,25 @@ fn run_hls_loop(
                                                             .collect()
                                                     };
                                                     pkts.extend(a_pkts);
-                                                    pkts.sort_by(|a, b| {
-                                                        a.pts_secs
-                                                            .partial_cmp(&b.pts_secs)
-                                                            .unwrap_or(std::cmp::Ordering::Equal)
-                                                    });
                                                 }
                                             }
                                         }
                                     }
+                                }
+
+                                if pl.map_url.is_some()
+                                    || is_fmp4_segment(&ts.body)
+                                    || audio_pl.is_some()
+                                {
+                                    pkts.sort_by(|a, b| {
+                                        a.pts_secs
+                                            .partial_cmp(&b.pts_secs)
+                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                    });
+                                }
+
+                                if !pkts.is_empty() && !shared.paused.load(Ordering::Relaxed) {
+                                    shared.set_state(PlaybackState::Playing);
                                 }
 
                                 for p in pkts {
@@ -2522,5 +2532,172 @@ mod p1b_starfish_tests {
         shared_zero.init_start_secs(0.0);
         assert_eq!(shared_zero.seek_target_ms.load(Ordering::Relaxed), -1);
         assert_eq!(shared_zero.position_ms.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_run_mp4_loop_audio_only_dash_does_not_end_before_audio() {
+        use rusttube_core::http::{HttpRequest, HttpResponse};
+        use rusttube_core::models::{AudioStream, VideoStream};
+        use std::sync::atomic::AtomicUsize;
+
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Minimal fragmented MP4 init (moov/trak/mdia/(mdhd+hdlr)+sidx)
+        fn make_frag_init(hdlr_type: &[u8; 4], seg_offset: u32, seg_size: u32, dur: u32) -> Vec<u8> {
+            let mut mdhd = vec![0u8; 24];
+            mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale = 1000
+            mdhd[16..20].copy_from_slice(&dur.to_be_bytes());
+            let mut hdlr = vec![0u8; 24];
+            hdlr[8..12].copy_from_slice(hdlr_type);
+            let mut mdia_p = Vec::new();
+            mdia_p.extend_from_slice(&mp4_box(b"mdhd", &mdhd));
+            mdia_p.extend_from_slice(&mp4_box(b"hdlr", &hdlr));
+            let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mdia_p));
+            let moov = mp4_box(b"moov", &trak);
+
+            let mut sidx_p = Vec::new();
+            sidx_p.extend_from_slice(&0u32.to_be_bytes()); // version=0, flags=0
+            sidx_p.extend_from_slice(&1u32.to_be_bytes()); // ref_id
+            sidx_p.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+            sidx_p.extend_from_slice(&0u32.to_be_bytes()); // earliest_pts
+            let moov_len = moov.len() as u32;
+            let sidx_total = 8 + 32u32;
+            let first_offset = seg_offset.saturating_sub(moov_len + sidx_total);
+            sidx_p.extend_from_slice(&first_offset.to_be_bytes());
+            sidx_p.extend_from_slice(&0u16.to_be_bytes()); // reserved
+            sidx_p.extend_from_slice(&1u16.to_be_bytes()); // ref_count = 1
+            sidx_p.extend_from_slice(&(seg_size & 0x7FFF_FFFF).to_be_bytes());
+            sidx_p.extend_from_slice(&dur.to_be_bytes());
+            sidx_p.extend_from_slice(&0u32.to_be_bytes());
+            let sidx = mp4_box(b"sidx", &sidx_p);
+
+            let mut init = Vec::new();
+            init.extend_from_slice(&moov);
+            init.extend_from_slice(&sidx);
+            init
+        }
+
+        // Minimal audio fragment (moof/(mfhd+traf/(tfhd+tfdt+trun)) + mdat)
+        fn make_audio_frag(base_time: u32, sample_dur: u32, sample_data: &[u8]) -> Vec<u8> {
+            let mfhd = mp4_box(b"mfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+            let tfhd = mp4_box(b"tfhd", &[0, 0, 0, 0, 0, 0, 0, 1]);
+            let mut tfdt_p = vec![0u8; 8];
+            tfdt_p[4..8].copy_from_slice(&base_time.to_be_bytes());
+            let tfdt = mp4_box(b"tfdt", &tfdt_p);
+            let mut trun_p = Vec::new();
+            trun_p.extend_from_slice(&0x0000_0301u32.to_be_bytes());
+            trun_p.extend_from_slice(&1u32.to_be_bytes());
+            trun_p.extend_from_slice(&0i32.to_be_bytes());
+            trun_p.extend_from_slice(&sample_dur.to_be_bytes());
+            trun_p.extend_from_slice(&(sample_data.len() as u32).to_be_bytes());
+            let trun_len = 8 + trun_p.len();
+            let traf_len = 8 + tfhd.len() + tfdt.len() + trun_len;
+            let moof_len = 8 + mfhd.len() + traf_len;
+            let data_offset = (moof_len + 8) as i32;
+            trun_p[8..12].copy_from_slice(&data_offset.to_be_bytes());
+            let trun = mp4_box(b"trun", &trun_p);
+            let mut traf_p = Vec::new();
+            traf_p.extend_from_slice(&tfhd);
+            traf_p.extend_from_slice(&tfdt);
+            traf_p.extend_from_slice(&trun);
+            let traf = mp4_box(b"traf", &traf_p);
+            let mut moof_p = Vec::new();
+            moof_p.extend_from_slice(&mfhd);
+            moof_p.extend_from_slice(&traf);
+            let moof = mp4_box(b"moof", &moof_p);
+            let mdat = mp4_box(b"mdat", sample_data);
+            let mut frag = Vec::new();
+            frag.extend_from_slice(&moof);
+            frag.extend_from_slice(&mdat);
+            frag
+        }
+
+        struct AudioOnlyMockHttp {
+            v_init: Vec<u8>,
+            a_init: Vec<u8>,
+            a_frag: Vec<u8>,
+            a_frag_fetches: Arc<AtomicUsize>,
+        }
+
+        impl HttpClient for AudioOnlyMockHttp {
+            fn execute(&self, req: &HttpRequest) -> rusttube_core::Result<HttpResponse> {
+                if req.url.contains("video.mp4") {
+                    return Ok(HttpResponse {
+                        status: 206,
+                        body: self.v_init.clone(),
+                    });
+                }
+                let is_init_range = req
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("Range") && v.starts_with("bytes=0-"));
+                if is_init_range {
+                    return Ok(HttpResponse {
+                        status: 206,
+                        body: self.a_init.clone(),
+                    });
+                }
+                // Delay audio fragment slightly so main loop runs before first audio arrives
+                std::thread::sleep(Duration::from_millis(40));
+                self.a_frag_fetches.fetch_add(1, Ordering::Relaxed);
+                Ok(HttpResponse {
+                    status: 206,
+                    body: self.a_frag.clone(),
+                })
+            }
+        }
+
+        let a_frag = make_audio_frag(0, 120, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        let v_init = make_frag_init(b"vide", 1024, 512, 120);
+        let a_init = make_frag_init(b"soun", 1024, a_frag.len() as u32, 120);
+        let a_frag_fetches = Arc::new(AtomicUsize::new(0));
+        let http: Arc<dyn HttpClient> = Arc::new(AudioOnlyMockHttp {
+            v_init,
+            a_init,
+            a_frag,
+            a_frag_fetches: Arc::clone(&a_frag_fetches),
+        });
+
+        let vstream = VideoStream {
+            itag: 136,
+            url: "https://example.test/video.mp4".to_string(),
+            mime_type: "video/mp4; codecs=\"avc1.64001f\"".to_string(),
+            quality_label: "720p".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate: 1_500_000,
+            has_audio: false,
+            codec: "vp09.00.31.08".to_string(),
+            is_hdr: false,
+        };
+        let astream = AudioStream {
+            itag: 140,
+            url: "https://example.test/audio.mp4".to_string(),
+            mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
+            bitrate: 128_000,
+            codec: "mp4a.40.2".to_string(),
+            language: Some("ru".to_string()),
+            is_default: true,
+        };
+
+        let shared = Arc::new(SharedState::new((0, 0, 1920, 1080)));
+        shared.audio_only.store(true, Ordering::Relaxed);
+        run_mp4_loop(&http, None, None, "com.rusttube.app", &vstream, Some(&astream), &shared, "TestUA");
+
+        assert!(
+            a_frag_fetches.load(Ordering::Relaxed) >= 1,
+            "audio_only DASH loop must fetch audio fragment instead of ending immediately at 00:00"
+        );
+        assert_eq!(shared.get_state(), PlaybackState::Ended);
+        let err = shared.last_error.lock().unwrap().clone();
+        assert!(err.is_none(), "unexpected error: {:?}", err);
     }
 }

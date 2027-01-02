@@ -218,11 +218,22 @@ pub struct PlayerController {
     pub queue: Option<Playlist>,
     pub speed: f32,
     pub muted: bool,
+    last_seek_at: std::time::Instant,
 }
 
 impl PlayerController {
     pub fn new(backend: Box<dyn MediaBackend>) -> Self {
-        Self { backend, current: None, queue: None, speed: 1.0, muted: false }
+        Self {
+            backend,
+            current: None,
+            queue: None,
+            speed: 1.0,
+            muted: false,
+            last_seek_at: std::time::Instant::now(),
+        }
+    }
+    pub fn since_last_seek(&self) -> std::time::Duration {
+        self.last_seek_at.elapsed()
     }
     pub fn backend_name(&self) -> &'static str { self.backend.name() }
     pub fn open_playback(&mut self, info: PlaybackInfo, max_height: u32) -> Result<()> {
@@ -247,6 +258,7 @@ impl PlayerController {
             let _ = self.backend.set_speed(self.speed);
         }
         self.current = Some(info);
+        self.last_seek_at = std::time::Instant::now();
         res
     }
     pub fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
@@ -260,8 +272,12 @@ impl PlayerController {
     }
     pub fn play(&mut self) -> Result<()> { self.backend.play() }
     pub fn pause(&mut self) -> Result<()> { self.backend.pause() }
-    pub fn seek_absolute(&mut self, pos: f64) -> Result<()> { self.backend.seek_secs(pos.max(0.0)) }
+    pub fn seek_absolute(&mut self, pos: f64) -> Result<()> {
+        self.last_seek_at = std::time::Instant::now();
+        self.backend.seek_secs(pos.max(0.0))
+    }
     pub fn seek_relative(&mut self, delta: f64) -> Result<()> {
+        self.last_seek_at = std::time::Instant::now();
         let target = (self.position_secs() + delta).max(0.0);
         self.backend.seek_secs(target)
     }
