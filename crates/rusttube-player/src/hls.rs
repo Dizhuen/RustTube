@@ -268,10 +268,81 @@ pub fn parse_media_playlist(base_url: &str, m3u8: &str) -> Vec<HlsSegment> {
     parse_media_playlist_full(base_url, m3u8).segments
 }
 
+
+pub const MPEGTS_PTS_WRAP_SECS: f64 = 8_589_934_592.0 / 90_000.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct PtsRebaser {
+    base_pts: Option<f64>,
+    wrap_offset: f64,
+    discontinuity_offset: f64,
+    last_raw_pts: Option<f64>,
+    last_out_pts: f64,
+    pending_discontinuity: bool,
+}
+
+impl PtsRebaser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn on_discontinuity(&mut self) {
+        if self.base_pts.is_some() {
+            self.pending_discontinuity = true;
+        }
+    }
+
+    pub fn rebase(&mut self, raw_pts: f64) -> f64 {
+        if !raw_pts.is_finite() || raw_pts < 0.0 {
+            return self.last_out_pts;
+        }
+        if self.base_pts.is_none() {
+            self.base_pts = Some(raw_pts);
+            self.last_raw_pts = Some(raw_pts);
+            self.last_out_pts = 0.0;
+            self.pending_discontinuity = false;
+            return 0.0;
+        }
+        if self.pending_discontinuity {
+            let next_base = self.last_out_pts + 0.033;
+            self.base_pts = Some(raw_pts);
+            self.wrap_offset = 0.0;
+            self.discontinuity_offset = next_base;
+            self.last_raw_pts = Some(raw_pts);
+            self.last_out_pts = next_base;
+            self.pending_discontinuity = false;
+            return next_base;
+        }
+        let half_wrap = MPEGTS_PTS_WRAP_SECS * 0.5;
+        let mut effective_wrap = self.wrap_offset;
+        if let Some(prev) = self.last_raw_pts {
+            if prev > raw_pts + half_wrap {
+                self.wrap_offset += MPEGTS_PTS_WRAP_SECS;
+                effective_wrap = self.wrap_offset;
+                self.last_raw_pts = Some(raw_pts);
+            } else if raw_pts > prev + half_wrap && self.wrap_offset >= MPEGTS_PTS_WRAP_SECS {
+                effective_wrap = self.wrap_offset - MPEGTS_PTS_WRAP_SECS;
+            } else if raw_pts > prev {
+                self.last_raw_pts = Some(raw_pts);
+            }
+        } else {
+            self.last_raw_pts = Some(raw_pts);
+        }
+        let base = self.base_pts.unwrap_or(0.0);
+        let mut out = (raw_pts + effective_wrap - base) + self.discontinuity_offset;
+        if !out.is_finite() || out < 0.0 {
+            out = 0.0;
+        }
+        if out > self.last_out_pts {
+            self.last_out_pts = out;
+        }
+        out
+    }
+}
+
 pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
     let (mut pmt_pid, mut video_pid, mut audio_pid): (Option<u16>, Option<u16>, Option<u16>) =
         (None, None, None);
-    let mut audio_is_adts = false;
     let (mut cur_video, mut cur_video_pts) = (Vec::new(), 0.0f64);
     let (mut cur_audio, mut cur_audio_pts) = (Vec::new(), 0.0f64);
     let mut out = Vec::new();
@@ -304,7 +375,20 @@ pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
             }
             let sec = &payload[1 + ptr..];
             if sec.len() >= 12 {
-                pmt_pid = Some((((sec[10] & 0x1F) as u16) << 8) | sec[11] as u16);
+                let sec_len = ((((sec[1] & 0x0F) as usize) << 8) | sec[2] as usize)
+                    .min(sec.len().saturating_sub(3));
+                let end = (3 + sec_len).saturating_sub(4).min(sec.len());
+                let mut off_pat = 8usize;
+                while off_pat + 4 <= end {
+                    let program_number = ((sec[off_pat] as u16) << 8) | sec[off_pat + 1] as u16;
+                    let candidate_pid =
+                        (((sec[off_pat + 2] & 0x1F) as u16) << 8) | sec[off_pat + 3] as u16;
+                    if program_number != 0 {
+                        pmt_pid = Some(candidate_pid);
+                        break;
+                    }
+                    off_pat += 4;
+                }
             }
         } else if Some(pid) == pmt_pid && pusi {
             let ptr = payload[0] as usize;
@@ -325,10 +409,7 @@ pub fn demux_mpegts(ts: &[u8]) -> Vec<TsPacketOut> {
                     if stype == 0x1B && video_pid.is_none() {
                         video_pid = Some(epid);
                     }
-                    if stype == 0x0F {
-                        audio_pid = Some(epid);
-                        audio_is_adts = true;
-                    } else if stype == 0x11 && !audio_is_adts && audio_pid.is_none() {
+                    if stype == 0x0F && audio_pid.is_none() {
                         audio_pid = Some(epid);
                     }
                     i += 5 + es_len;
@@ -466,5 +547,105 @@ mod p0_hls_tests {
         assert_eq!(pl.segments.len(), 4096);
         assert!(pl.target_duration.is_finite() && pl.target_duration > 0.0);
         assert!(pl.segments[0].duration_secs.is_finite() && pl.segments[0].duration_secs > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod p1b_hls_tests {
+    use super::*;
+
+    fn make_ts_packet(pid: u16, pusi: bool, payload: &[u8]) -> [u8; 188] {
+        let mut pkt = [0xFFu8; 188];
+        pkt[0] = 0x47;
+        pkt[1] = (if pusi { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = (pid & 0xFF) as u8;
+        pkt[3] = 0x10; // payload only
+        let copy_len = payload.len().min(184);
+        pkt[4..4 + copy_len].copy_from_slice(&payload[..copy_len]);
+        pkt
+    }
+
+    fn encode_pts_pes(stream_id: u8, pts_90k: u64, body: &[u8]) -> Vec<u8> {
+        let mut pes = vec![0x00, 0x00, 0x01, stream_id, 0x00, 0x00, 0x80, 0x80, 0x05];
+        let b0 = 0x21 | ((((pts_90k >> 30) & 0x07) as u8) << 1);
+        let b1 = ((pts_90k >> 22) & 0xFF) as u8;
+        let b2 = 0x01 | ((((pts_90k >> 15) & 0x7F) as u8) << 1);
+        let b3 = ((pts_90k >> 7) & 0xFF) as u8;
+        let b4 = 0x01 | (((pts_90k & 0x7F) as u8) << 1);
+        pes.extend_from_slice(&[b0, b1, b2, b3, b4]);
+        pes.extend_from_slice(body);
+        pes
+    }
+
+    #[test]
+    fn test_demux_mpegts_pat_skips_nit_and_ignores_latm_audio() {
+        let mut ts = Vec::new();
+        // PAT: pointer=0, table_id=0, section_length=17 (5 header + 8 entries + 4 CRC)
+        // Entry 0: program_number=0x0000 (NIT), pid=0x0010
+        // Entry 1: program_number=0x0001 (real program), pmt_pid=0x0100
+        let pat_payload = [
+            0x00, // pointer field
+            0x00, // table_id
+            0xB0, 17, // section_syntax + section_length=17
+            0x00, 0x01, 0xC1, 0x00, 0x00, // ts_id, ver, sec_num, last_sec
+            0x00, 0x00, 0xE0, 0x10, // NIT (program 0, pid 0x0010)
+            0x00, 0x01, 0xE1, 0x00, // Program 1 (pmt_pid 0x0100)
+            0x00, 0x00, 0x00, 0x00, // CRC placeholder
+        ];
+        ts.extend_from_slice(&make_ts_packet(0x0000, true, &pat_payload));
+
+        // PMT on PID 0x0100: H.264 (0x1B, pid 0x0101), LATM (0x11, pid 0x0102), ADTS (0x0F, pid 0x0103)
+        // section_length = 9 (fixed after len) + 15 (3 ES * 5 bytes) + 4 (CRC) = 28
+        let pmt_payload = [
+            0x00, // pointer field
+            0x02, // table_id = PMT
+            0xB0, 28,
+            0x00, 0x01, 0xC1, 0x00, 0x00,
+            0xE1, 0x01, // PCR PID
+            0xF0, 0x00, // program_info_length = 0
+            0x1B, 0xE1, 0x01, 0xF0, 0x00, // H.264 -> 0x0101
+            0x11, 0xE1, 0x02, 0xF0, 0x00, // LATM -> 0x0102 (must be ignored!)
+            0x0F, 0xE1, 0x03, 0xF0, 0x00, // ADTS -> 0x0103 (must be selected!)
+            0x00, 0x00, 0x00, 0x00, // CRC
+        ];
+        ts.extend_from_slice(&make_ts_packet(0x0100, true, &pmt_payload));
+
+        let v_pes = encode_pts_pes(0xE0, 90_000, &[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]);
+        let latm_pes = encode_pts_pes(0xC0, 90_000, &[0x56, 0xE0, 0x00, 0xBB]);
+        let adts_pes = encode_pts_pes(0xC0, 90_000, &[0xFF, 0xF1, 0x50, 0x80]);
+
+        ts.extend_from_slice(&make_ts_packet(0x0101, true, &v_pes));
+        ts.extend_from_slice(&make_ts_packet(0x0102, true, &latm_pes));
+        ts.extend_from_slice(&make_ts_packet(0x0103, true, &adts_pes));
+
+        let pkts = demux_mpegts(&ts);
+        assert_eq!(pkts.len(), 2, "expected 1 video + 1 ADTS audio packet, ignoring LATM");
+        assert!(pkts[0].is_video);
+        assert_eq!(&pkts[0].data[..6], &[0x00, 0x00, 0x00, 0x01, 0x65, 0xAA]);
+        assert!(!pkts[1].is_video);
+        assert_eq!(&pkts[1].data[..4], &[0xFF, 0xF1, 0x50, 0x80]);
+    }
+
+    #[test]
+    fn test_pts_rebaser_normalizes_large_pts_and_33bit_wrap() {
+        let mut rb = PtsRebaser::new();
+        let p0 = rb.rebase(45_000.0);
+        assert!((p0 - 0.0).abs() < 1e-6, "first PTS must rebase to 0.0, got {}", p0);
+
+        let p1 = rb.rebase(95_443.7);
+        assert!((p1 - 50_443.7).abs() < 1e-3, "expected ~50443.7, got {}", p1);
+
+        // 33-bit wrap: 95443.7 -> 0.5
+        let p2 = rb.rebase(0.5);
+        assert!(p2 > p1, "PTS after 33-bit wrap must stay monotonic: p1={}, p2={}", p1, p2);
+        let expected_p2 = 0.5 + MPEGTS_PTS_WRAP_SECS - 45_000.0;
+        assert!((p2 - expected_p2).abs() < 1e-3, "expected {}, got {}", expected_p2, p2);
+
+        // Discontinuity keeps monotonicity
+        rb.on_discontinuity();
+        let p3 = rb.rebase(10.0);
+        assert!(p3 > p2, "PTS after discontinuity must stay monotonic: p2={}, p3={}", p2, p3);
+        let p4 = rb.rebase(11.5);
+        assert!((p4 - (p3 + 1.5)).abs() < 1e-6);
     }
 }

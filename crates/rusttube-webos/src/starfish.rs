@@ -7,7 +7,8 @@ use rusttube_core::json::JsonValue;
 use rusttube_core::http::{HttpClient, HttpRequest};
 use rusttube_core::models::{AudioStream, PlaybackInfo, VideoStream};
 use rusttube_player::hls::{
-    demux_mpegts, select_best_variant, parse_master_playlist, parse_media_playlist_full,
+    demux_mpegts, parse_audio_renditions, parse_master_playlist, parse_media_playlist_full,
+    select_audio_rendition, select_best_variant, PtsRebaser, TsPacketOut,
 };
 use rusttube_player::mp4::{
     avcc_to_annexb, parse_fragment, parse_init, wrap_adts, AacConfig, AvcConfig, Mp4Init,
@@ -439,6 +440,7 @@ unsafe extern "C" fn starfish_cb_legacy(kind: c_int, value: i64, _text: *const c
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_starfish_load_json(
     app_id: &str,
     video_codec: &str,
@@ -448,6 +450,7 @@ pub fn build_starfish_load_json(
     target_secs: f64,
     audio_rate_hz: u32,
     audio_channels: u8,
+    audio_only: bool,
 ) -> String {
     let w = width.max(640);
     let h = height.max(360);
@@ -539,7 +542,7 @@ pub fn build_starfish_load_json(
                     (
                         "adaptiveStreaming",
                         JsonValue::object(vec![
-                            ("audioOnly", JsonValue::Bool(false)),
+                            ("audioOnly", JsonValue::Bool(audio_only)),
                             ("maxWidth", JsonValue::Number(w as f64)),
                             ("maxHeight", JsonValue::Number(h as f64)),
                             ("maxFrameRate", JsonValue::Number(fps_val as f64)),
@@ -567,6 +570,7 @@ struct StarfishSession {
 }
 
 impl StarfishSession {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         sf: Arc<StarfishFfi>,
         acb: Option<Arc<AcbFfi>>,
@@ -579,6 +583,7 @@ impl StarfishSession {
         audio_rate_hz: u32,
         audio_channels: u8,
         area: (i32, i32, i32, i32),
+        audio_only: bool,
     ) -> Result<Self> {
         let mut storage = Box::new(StarfishStorage { _data: [0u8; 4096] });
         let status = Arc::new(DecoderStatus::new());
@@ -642,7 +647,7 @@ impl StarfishSession {
         }
 
         let load_json = build_starfish_load_json(
-            app_id, video_codec, width, height, fps, target_secs, audio_rate_hz, audio_channels,
+            app_id, video_codec, width, height, fps, target_secs, audio_rate_hz, audio_channels, audio_only,
         );
         let c_load = CString::new(load_json).map_err(|_| Error::Media("Invalid load JSON".into()))?;
         let loaded_ok = unsafe {
@@ -825,6 +830,8 @@ struct SharedState {
     last_error: Mutex<Option<String>>,
     stall_count: AtomicU32,
     last_kbps: AtomicU32,
+    audio_only: AtomicBool,
+    v_queue_empty: AtomicBool,
 }
 
 impl SharedState {
@@ -838,6 +845,15 @@ impl SharedState {
             last_error: Mutex::new(None),
             stall_count: AtomicU32::new(0),
             last_kbps: AtomicU32::new(0),
+            audio_only: AtomicBool::new(false),
+            v_queue_empty: AtomicBool::new(true),
+        }
+    }
+    fn init_start_secs(&self, start_secs: f64) {
+        if start_secs.is_finite() && start_secs > 0.0 {
+            let ms = (start_secs * 1000.0) as i64;
+            self.seek_target_ms.store(ms, Ordering::Relaxed);
+            self.position_ms.store(ms as u64, Ordering::Relaxed);
         }
     }
     fn get_area(&self) -> (i32, i32, i32, i32) {
@@ -891,6 +907,7 @@ pub struct StarfishMediaBackend {
     worker: Option<JoinHandle<()>>,
     stream_ua: String,
     playback_profile: PlaybackProfile,
+    audio_only: bool,
 }
 
 impl StarfishMediaBackend {
@@ -905,6 +922,7 @@ impl StarfishMediaBackend {
             worker: None,
             stream_ua: "Mozilla/5.0 (DirectFB; Linux x86_64) Cobalt/4.13031-qa (unlike Gecko) Starboard/1".to_string(),
             playback_profile: PlaybackProfile::default(),
+            audio_only: false,
         }
     }
 
@@ -929,6 +947,16 @@ impl MediaBackend for StarfishMediaBackend {
     }
 
     fn open_playback_with_audio(&mut self, info: &PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
+        self.open_playback_at(info, max_height, audio_idx, 0.0)
+    }
+
+    fn open_playback_at(
+        &mut self,
+        info: &PlaybackInfo,
+        max_height: u32,
+        audio_idx: Option<usize>,
+        start_secs: f64,
+    ) -> Result<()> {
         let _ = self.stop();
         let mut prof = self.playback_profile;
         prof.max_height = max_height;
@@ -937,6 +965,8 @@ impl MediaBackend for StarfishMediaBackend {
             return Err(Error::Media("Нет поддерживаемого аппаратного H.264/AAC или HLS потока".into()));
         }
         self.shared = Arc::new(SharedState::new(self.desired_area));
+        self.shared.audio_only.store(self.audio_only, Ordering::Relaxed);
+        self.shared.init_start_secs(start_secs);
         self.shared.set_state(PlaybackState::Buffering);
         let shared = self.shared.clone();
         let http = self.http.clone();
@@ -971,6 +1001,11 @@ impl MediaBackend for StarfishMediaBackend {
         if let Ok(mut g) = self.shared.video_area.lock() { *g = (x, y, w, h); }
         self.shared.area_dirty.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn set_audio_only(&mut self, audio_only: bool) {
+        self.audio_only = audio_only;
+        self.shared.audio_only.store(audio_only, Ordering::Relaxed);
     }
 
     fn play(&mut self) -> Result<()> {
@@ -1186,12 +1221,13 @@ fn run_mp4_loop(
     let width = avc.as_ref().map(|a| a.width).filter(|&w| w > 0).unwrap_or_else(|| vstream.width.max(1280));
     let height = avc.as_ref().map(|a| a.height).filter(|&h| h > 0).unwrap_or_else(|| vstream.height.max(720));
     let fps = vstream.fps.clamp(24, 60);
+    let audio_only = shared.audio_only.load(Ordering::Relaxed) && a_track.is_some();
     let initial_seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
     let start_secs = if initial_seek_ms > 0 { initial_seek_ms as f64 / 1000.0 } else { 0.0 };
     shared.position_ms.store((start_secs * 1000.0) as u64, Ordering::Relaxed);
 
     let mut session = if let Some(sf_ffi) = sf {
-        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, start_secs, aac.sample_rate, aac.channels, shared.get_area()) {
+        match StarfishSession::open(sf_ffi, acb, app_id, v_codec, width, height, fps, start_secs, aac.sample_rate, aac.channels, shared.get_area(), audio_only) {
             Ok(s) => Some(s),
             Err(e) => { shared.set_error(format!("Starfish HW: {}", e)); return; }
         }
@@ -1199,7 +1235,7 @@ fn run_mp4_loop(
 
     let mut v_queue: VecDeque<EsPacket> = VecDeque::new();
     let mut a_queue: VecDeque<EsPacket> = VecDeque::new();
-    let mut v_eof = false;
+    let mut v_eof = audio_only;
     let mut a_eof = a_track.is_none();
 
     let v_seek_gen = Arc::new(AtomicU64::new(0));
@@ -1224,7 +1260,7 @@ fn run_mp4_loop(
     let mut v_thread: Option<JoinHandle<()>> = None;
     let mut a_thread: Option<JoinHandle<()>> = None;
 
-    let v_rx = if v_init.is_fragmented && !v_init.segments.is_empty() {
+    let v_rx = if !audio_only && v_init.is_fragmented && !v_init.segments.is_empty() {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, Vec<EsPacket>, bool)>(3);
         let http_v = http.clone();
         let url_v = vstream.url.clone();
@@ -1240,6 +1276,7 @@ fn run_mp4_loop(
             let mut cur_gen = 0u64;
             let mut consecutive_errs: u32 = 0;
             let mut forbidden_retries: u32 = 0;
+            let mut last_err_stall: Option<Instant> = None;
             while !stop_v.stop_flag.load(Ordering::Relaxed) {
                 let req_idx = sidx_v.swap(-1, Ordering::AcqRel);
                 if req_idx >= 0 {
@@ -1291,6 +1328,13 @@ fn run_mp4_loop(
                             break;
                         }
                         consecutive_errs += 1;
+                        if stop_v.v_queue_empty.load(Ordering::Relaxed)
+                            && !stop_v.paused.load(Ordering::Relaxed)
+                            && last_err_stall.map(|t| t.elapsed() >= Duration::from_secs(2)).unwrap_or(true)
+                        {
+                            stop_v.stall_count.fetch_add(1, Ordering::Relaxed);
+                            last_err_stall = Some(Instant::now());
+                        }
                         if consecutive_errs > 4 {
                             stop_v.set_error(format!("Сбой загрузки видеосегмента: {}", e));
                             stop_v.stop_flag.store(true, Ordering::Relaxed);
@@ -1454,6 +1498,7 @@ fn run_mp4_loop(
     let mut last_hw_sync: Option<Instant> = None;
     let mut last_tick = Instant::now();
     let mut last_play_try = Instant::now() - Duration::from_secs(1);
+    let mut last_stall_at: Option<Instant> = None;
     let mut applied_speed_x100 = 0u32;
     let mut was_paused = false;
     shared.set_state(PlaybackState::Buffering);
@@ -1469,7 +1514,7 @@ fn run_mp4_loop(
             v_queue.clear();
             a_queue.clear();
             cur_seek_gen += 1;
-            if v_init.is_fragmented {
+            if !audio_only && v_init.is_fragmented {
                 let idx = v_init.segments.iter().rposition(|s| s.start_secs <= target_s).unwrap_or(0);
                 v_seek_gen.store(cur_seek_gen, Ordering::Release);
                 v_seek_idx.store(idx as i64, Ordering::Release);
@@ -1563,6 +1608,13 @@ fn run_mp4_loop(
                                 break;
                             }
                             prog.consecutive_errs += 1;
+                            if v_queue.is_empty()
+                                && !shared.paused.load(Ordering::Relaxed)
+                                && last_stall_at.map(|t| t.elapsed() >= Duration::from_secs(2)).unwrap_or(true)
+                            {
+                                shared.stall_count.fetch_add(1, Ordering::Relaxed);
+                                last_stall_at = Some(Instant::now());
+                            }
                             if prog.consecutive_errs > 4 {
                                 shared.set_error(format!("Сбой загрузки MP4-окна: {}", e));
                                 shared.stop_flag.store(true, Ordering::Relaxed);
@@ -1577,6 +1629,10 @@ fn run_mp4_loop(
                 let rel_end = rel.saturating_add(s.size as usize);
                 if rel_end <= prog.chunk_buf.len() {
                     if s.is_video {
+                        if audio_only {
+                            prog.idx += 1;
+                            continue;
+                        }
                         let payload = match avc.as_ref() {
                             Some(cfg) => avcc_to_annexb(cfg, &prog.chunk_buf[rel..rel_end], s.is_keyframe),
                             None => prog.chunk_buf[rel..rel_end].to_vec(),
@@ -1599,7 +1655,12 @@ fn run_mp4_loop(
             }
         }
 
-        let buf_end = v_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs);
+        shared.v_queue_empty.store(v_queue.is_empty(), Ordering::Relaxed);
+        let buf_end = if audio_only {
+            a_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs)
+        } else {
+            v_queue.back().map(|p| p.pts_secs).unwrap_or(clock_secs)
+        };
         shared.buffered_ms.store((buf_end * 1000.0) as u64, Ordering::Relaxed);
         let paused = shared.paused.load(Ordering::Relaxed);
         let speed_x100 = shared.speed_x100.load(Ordering::Relaxed);
@@ -1620,7 +1681,17 @@ fn run_mp4_loop(
             }
 
             let hw_started = s.status.frame_ns.load(Ordering::Acquire) >= 0;
-            let feed_limit = clock_secs + if hw_started { 6.0 } else { 8.0 };
+            if !paused
+                && hw_started
+                && !audio_only
+                && !v_eof
+                && v_queue.is_empty()
+                && last_stall_at.map(|t| t.elapsed() >= Duration::from_secs(2)).unwrap_or(true)
+            {
+                shared.stall_count.fetch_add(1, Ordering::Relaxed);
+                last_stall_at = Some(Instant::now());
+            }
+            let feed_limit = clock_secs + if hw_started || audio_only { 6.0 } else { 8.0 };
             let muted = shared.muted.load(Ordering::Relaxed);
             let mut feed_err: Option<String> = None;
             while let Some(pkt) = a_queue.front() {
@@ -1674,6 +1745,14 @@ fn run_mp4_loop(
                     }
                 }
                 shared.set_state(if paused { PlaybackState::Paused } else { PlaybackState::Playing });
+            } else if audio_only && s.status.playing.load(Ordering::Acquire) != 0 {
+                let dt = last_tick.elapsed().as_secs_f64().min(0.25);
+                last_tick = Instant::now();
+                if !paused {
+                    clock_secs += dt * (speed_x100.max(25) as f64 / 100.0);
+                    shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
+                }
+                shared.set_state(if paused { PlaybackState::Paused } else { PlaybackState::Playing });
             }
 
             if v_eof && a_eof && v_queue.is_empty() && a_queue.is_empty() {
@@ -1709,6 +1788,136 @@ fn run_mp4_loop(
     }
 }
 
+fn is_fmp4_segment(body: &[u8]) -> bool {
+    if body.len() < 8 || body[0] == 0x47 {
+        return false;
+    }
+    matches!(&body[4..8], b"styp" | b"moof" | b"ftyp" | b"sidx" | b"emsg")
+}
+
+fn mark_seen_bounded(
+    seen: &mut std::collections::HashSet<String>,
+    seen_order: &mut VecDeque<String>,
+    url: String,
+    cap: usize,
+) -> bool {
+    if seen.insert(url.clone()) {
+        seen_order.push_back(url);
+        while seen_order.len() > cap {
+            if let Some(old) = seen_order.pop_front() {
+                seen.remove(&old);
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn demux_hls_fmp4_segment(
+    body: &[u8],
+    init: &Mp4Init,
+    include_video: bool,
+    include_audio: bool,
+) -> Vec<TsPacketOut> {
+    let mut out = Vec::new();
+    if include_video {
+        if let Some(ref v_track) = init.video {
+            let samples = parse_fragment(body, v_track);
+            let mut v_pkts = VecDeque::with_capacity(samples.len());
+            build_video_packets(&samples, body, 0, v_track.avc.as_ref(), &mut v_pkts);
+            for p in v_pkts {
+                out.push(TsPacketOut {
+                    is_video: true,
+                    pts_secs: p.pts_secs,
+                    data: p.data,
+                });
+            }
+        }
+    }
+    if include_audio {
+        if let Some(ref a_track) = init.audio {
+            let aac = a_track.aac.clone().unwrap_or(AacConfig {
+                object_type: 2,
+                sample_rate_index: 3,
+                sample_rate: 48000,
+                channels: 2,
+            });
+            let samples = parse_fragment(body, a_track);
+            let mut a_pkts = VecDeque::with_capacity(samples.len());
+            build_audio_packets(&samples, body, 0, &aac, &mut a_pkts);
+            for p in a_pkts {
+                out.push(TsPacketOut {
+                    is_video: false,
+                    pts_secs: p.pts_secs,
+                    data: p.data,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_hls_packet_retry(
+    s: &mut StarfishSession,
+    data: &[u8],
+    pts: f64,
+    is_video: bool,
+    shared: &Arc<SharedState>,
+    was_paused: &mut bool,
+    last_play_try: &mut Instant,
+    is_vod_endlist: bool,
+) -> std::result::Result<bool, String> {
+    loop {
+        if shared.stop_flag.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if is_vod_endlist && shared.seek_target_ms.load(Ordering::Relaxed) >= 0 {
+            return Ok(false);
+        }
+        s.poll_display();
+        if s.status.error.load(Ordering::Acquire) != 0 {
+            return Err("Ошибка аппаратного декодера Starfish".into());
+        }
+        let paused = shared.paused.load(Ordering::Relaxed);
+        if paused != *was_paused {
+            if paused {
+                let _ = s.pause();
+            } else {
+                let _ = s.play();
+                *last_play_try = Instant::now();
+            }
+            *was_paused = paused;
+        }
+        if paused {
+            shared.set_state(PlaybackState::Paused);
+            sleep_interruptible(&shared.stop_flag, 25);
+            continue;
+        }
+        if s.status.playing.load(Ordering::Acquire) == 0
+            && last_play_try.elapsed() >= Duration::from_millis(250)
+        {
+            let _ = s.play();
+            *last_play_try = Instant::now();
+        }
+        match s.feed_packet(data, pts, is_video) {
+            Ok(true) => {
+                let frame_ns = s.status.frame_ns.load(Ordering::Acquire);
+                if frame_ns >= 0 {
+                    shared.position_ms.store((frame_ns as f64 / 1e6) as u64, Ordering::Relaxed);
+                }
+                return Ok(true);
+            }
+            Ok(false) => {
+                sleep_interruptible(&shared.stop_flag, 10);
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_hls_loop(
     http: &Arc<dyn HttpClient>,
     sf: Option<Arc<StarfishFfi>>,
@@ -1720,10 +1929,15 @@ fn run_hls_loop(
     ua: &str,
 ) {
     let master_resp = match http.execute(
-        &apply_stream_headers(HttpRequest::get(hls_url), ua).with_timeout_ms(10000).with_cancel_flag(Arc::clone(&shared.stop_flag)),
+        &apply_stream_headers(HttpRequest::get(hls_url), ua)
+            .with_timeout_ms(10000)
+            .with_cancel_flag(Arc::clone(&shared.stop_flag)),
     ) {
         Ok(r) => r,
-        Err(e) => { shared.set_error(format!("HLS manifest error: {}", e)); return; }
+        Err(e) => {
+            shared.set_error(format!("HLS manifest error: {}", e));
+            return;
+        }
     };
     if master_resp.status == 403 || master_resp.status == 410 {
         http.reset_connections();
@@ -1732,32 +1946,105 @@ fn run_hls_loop(
     }
     let master_txt = match master_resp.text() {
         Ok(t) => t,
-        Err(e) => { shared.set_error(format!("HLS manifest decode error: {}", e)); return; }
+        Err(e) => {
+            shared.set_error(format!("HLS manifest decode error: {}", e));
+            return;
+        }
     };
     let variants = parse_master_playlist(hls_url, &master_txt);
-    let media_url = select_best_variant(&variants, max_height)
+    let audio_renditions = parse_audio_renditions(hls_url, &master_txt);
+    let best_variant = select_best_variant(&variants, max_height).cloned();
+    let media_url = best_variant
+        .as_ref()
         .map(|v| v.url.clone())
         .unwrap_or_else(|| hls_url.to_string());
+    let audio_media_url = best_variant
+        .as_ref()
+        .and_then(|v| select_audio_rendition(&audio_renditions, v.audio_group.as_deref()))
+        .map(|r| r.url.clone());
 
+    let v_width = best_variant
+        .as_ref()
+        .map(|v| v.width)
+        .filter(|&w| w > 0)
+        .unwrap_or(1280);
+    let v_height = best_variant
+        .as_ref()
+        .map(|v| v.height)
+        .filter(|&h| h > 0)
+        .unwrap_or(720);
+    let v_fps = best_variant
+        .as_ref()
+        .map(|v| v.frame_rate.round() as u32)
+        .filter(|&f| f > 0)
+        .unwrap_or(30)
+        .clamp(24, 60);
+
+    let audio_only = shared.audio_only.load(Ordering::Relaxed);
     let mut session = if let Some(sf_ffi) = sf {
-        StarfishSession::open(sf_ffi, acb, app_id, "H264", 1920, 1080, 30, 0.0, 48000, 2, shared.get_area()).ok()
-    } else { None };
+        match StarfishSession::open(
+            sf_ffi,
+            acb,
+            app_id,
+            "H264",
+            v_width,
+            v_height,
+            v_fps,
+            0.0,
+            48000,
+            2,
+            shared.get_area(),
+            audio_only,
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                shared.set_error(format!("Starfish HW (HLS): {}", e));
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_order: VecDeque<String> = VecDeque::new();
+    let mut seen_audio: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_audio_order: VecDeque<String> = VecDeque::new();
+    let mut cached_v_map_url: Option<String> = None;
+    let mut cached_v_init: Option<Mp4Init> = None;
+    let mut cached_a_map_url: Option<String> = None;
+    let mut cached_a_init: Option<Mp4Init> = None;
+    let mut rebaser = PtsRebaser::new();
+    let mut first_live_playlist = true;
     let mut clock_secs = 0.0f64;
     let mut consecutive_errs: u32 = 0;
     let mut was_paused = false;
+    let mut last_play_try = Instant::now() - Duration::from_secs(1);
     let mut applied_speed_x100: u32 = 100;
-    shared.set_state(PlaybackState::Playing);
+    shared.set_state(PlaybackState::Buffering);
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
         if shared.area_dirty.swap(false, Ordering::Relaxed) {
-            if let Some(ref mut s) = session { s.set_window(shared.get_area()); }
+            if let Some(ref mut s) = session {
+                s.set_window(shared.get_area());
+            }
+        }
+        if let Some(ref mut s) = session {
+            s.poll_display();
+            if s.status.error.load(Ordering::Acquire) != 0 {
+                shared.set_error("Ошибка аппаратного декодера Starfish".into());
+                return;
+            }
         }
         let paused = shared.paused.load(Ordering::Relaxed);
         if paused != was_paused {
             if let Some(ref mut s) = session {
-                if paused { let _ = s.pause(); } else { let _ = s.play(); }
+                if paused {
+                    let _ = s.pause();
+                } else {
+                    let _ = s.play();
+                    last_play_try = Instant::now();
+                }
             }
             was_paused = paused;
         }
@@ -1765,6 +2052,14 @@ fn run_hls_loop(
             shared.set_state(PlaybackState::Paused);
             sleep_interruptible(&shared.stop_flag, 100);
             continue;
+        }
+        if let Some(ref mut s) = session {
+            if s.status.playing.load(Ordering::Acquire) == 0
+                && last_play_try.elapsed() >= Duration::from_millis(250)
+            {
+                let _ = s.play();
+                last_play_try = Instant::now();
+            }
         }
         let speed_x100 = shared.speed_x100.load(Ordering::Relaxed);
         if speed_x100 != applied_speed_x100 {
@@ -1777,7 +2072,9 @@ fn run_hls_loop(
         }
         shared.set_state(PlaybackState::Playing);
         match http.execute(
-            &apply_stream_headers(HttpRequest::get(&media_url), ua).with_timeout_ms(8000).with_cancel_flag(Arc::clone(&shared.stop_flag)),
+            &apply_stream_headers(HttpRequest::get(&media_url), ua)
+                .with_timeout_ms(8000)
+                .with_cancel_flag(Arc::clone(&shared.stop_flag)),
         ) {
             Ok(resp) if resp.status == 403 || resp.status == 410 => {
                 http.reset_connections();
@@ -1788,13 +2085,79 @@ fn run_hls_loop(
                 consecutive_errs = 0;
                 if let Ok(txt) = resp.text() {
                     let pl = parse_media_playlist_full(&media_url, &txt);
+                    if let Some(ref murl) = pl.map_url {
+                        if cached_v_map_url.as_deref() != Some(murl.as_str()) {
+                            if let Ok(mresp) = http.execute(
+                                &apply_stream_headers(HttpRequest::get(murl), ua)
+                                    .with_timeout_ms(8000)
+                                    .with_cancel_flag(Arc::clone(&shared.stop_flag)),
+                            ) {
+                                if mresp.status >= 200 && mresp.status < 300 && !mresp.body.is_empty() {
+                                    cached_v_init = Some(parse_init(&mresp.body));
+                                    cached_v_map_url = Some(murl.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    let audio_pl = if let Some(ref a_url) = audio_media_url {
+                        match http.execute(
+                            &apply_stream_headers(HttpRequest::get(a_url), ua)
+                                .with_timeout_ms(8000)
+                                .with_cancel_flag(Arc::clone(&shared.stop_flag)),
+                        ) {
+                            Ok(aresp) if aresp.status >= 200 && aresp.status < 300 => {
+                                aresp.text().ok().map(|atxt| {
+                                    let apl = parse_media_playlist_full(a_url, &atxt);
+                                    if let Some(ref amurl) = apl.map_url {
+                                        if cached_a_map_url.as_deref() != Some(amurl.as_str()) {
+                                            if let Ok(imresp) = http.execute(
+                                                &apply_stream_headers(HttpRequest::get(amurl), ua)
+                                                    .with_timeout_ms(8000)
+                                                    .with_cancel_flag(Arc::clone(&shared.stop_flag)),
+                                            ) {
+                                                if imresp.status >= 200
+                                                    && imresp.status < 300
+                                                    && !imresp.body.is_empty()
+                                                {
+                                                    cached_a_init = Some(parse_init(&imresp.body));
+                                                    cached_a_map_url = Some(amurl.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    apl
+                                })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
                     let segs = pl.segments;
                     let is_vod_endlist = pl.is_endlist;
                     let mut seg_idx: usize = 0;
+                    if !is_vod_endlist && first_live_playlist {
+                        first_live_playlist = false;
+                        let skip_n = segs.len().saturating_sub(3);
+                        for sg in segs.iter().take(skip_n) {
+                            mark_seen_bounded(&mut seen, &mut seen_order, sg.url.clone(), 256);
+                        }
+                        if let Some(ref apl) = audio_pl {
+                            let a_skip = apl.segments.len().saturating_sub(3);
+                            for asg in apl.segments.iter().take(a_skip) {
+                                mark_seen_bounded(&mut seen_audio, &mut seen_audio_order, asg.url.clone(), 256);
+                            }
+                        }
+                        seg_idx = skip_n;
+                    }
                     let mut restarted_for_seek = false;
 
                     while seg_idx < segs.len() {
-                        if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                        if shared.stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let seek_ms = shared.seek_target_ms.swap(-1, Ordering::Relaxed);
                         if seek_ms >= 0 && is_vod_endlist {
                             let target_s = seek_ms as f64 / 1000.0;
@@ -1809,6 +2172,10 @@ fn run_hls_loop(
                                 target_idx = i;
                             }
                             seen.clear();
+                            seen_order.clear();
+                            seen_audio.clear();
+                            seen_audio_order.clear();
+                            rebaser = PtsRebaser::new();
                             if let Some(ref mut s) = session {
                                 let _ = s.seek_ms(seek_ms);
                             }
@@ -1818,59 +2185,184 @@ fn run_hls_loop(
                             restarted_for_seek = true;
                             continue;
                         }
-                        let seg = &segs[seg_idx];
+                        let cur_idx = seg_idx;
+                        let seg = &segs[cur_idx];
                         seg_idx += 1;
-                        if !restarted_for_seek && !seen.insert(seg.url.clone()) { continue; }
+                        if !restarted_for_seek
+                            && !mark_seen_bounded(&mut seen, &mut seen_order, seg.url.clone(), 256)
+                        {
+                            continue;
+                        }
                         if restarted_for_seek {
-                            seen.insert(seg.url.clone());
+                            mark_seen_bounded(&mut seen, &mut seen_order, seg.url.clone(), 256);
                             restarted_for_seek = false;
                         }
-                        if seen.len() > 256 {
-                            seen.clear();
-                            seen.insert(seg.url.clone());
-                        }
-                        while shared.paused.load(Ordering::Relaxed) && !shared.stop_flag.load(Ordering::Relaxed) {
+                        while shared.paused.load(Ordering::Relaxed)
+                            && !shared.stop_flag.load(Ordering::Relaxed)
+                        {
                             if !was_paused {
-                                if let Some(ref mut s) = session { let _ = s.pause(); }
+                                if let Some(ref mut s) = session {
+                                    let _ = s.pause();
+                                }
                                 was_paused = true;
                             }
                             shared.set_state(PlaybackState::Paused);
                             sleep_interruptible(&shared.stop_flag, 100);
                         }
-                        if shared.stop_flag.load(Ordering::Relaxed) { return; }
+                        if shared.stop_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
                         if was_paused {
-                            if let Some(ref mut s) = session { let _ = s.play(); }
+                            if let Some(ref mut s) = session {
+                                let _ = s.play();
+                                last_play_try = Instant::now();
+                            }
                             was_paused = false;
                         }
                         shared.set_state(PlaybackState::Playing);
+                        if seg.discontinuity {
+                            rebaser.on_discontinuity();
+                        }
+
                         match http.execute(
-                            &apply_stream_headers(HttpRequest::get(&seg.url), ua).with_timeout_ms(8000).with_cancel_flag(Arc::clone(&shared.stop_flag)),
+                            &apply_stream_headers(HttpRequest::get(&seg.url), ua)
+                                .with_timeout_ms(8000)
+                                .with_cancel_flag(Arc::clone(&shared.stop_flag)),
                         ) {
                             Ok(ts) if ts.status == 403 || ts.status == 410 => {
                                 http.reset_connections();
-                                shared.set_error(format!("HTTP {}: срок действия HLS сегмента истёк", ts.status));
+                                shared.set_error(format!(
+                                    "HTTP {}: срок действия HLS сегмента истёк",
+                                    ts.status
+                                ));
                                 return;
                             }
                             Ok(ts) if ts.status >= 200 && ts.status < 300 => {
-                                let pkts = demux_mpegts(&ts.body);
+                                let mut pkts = if pl.map_url.is_some() || is_fmp4_segment(&ts.body) {
+                                    if let Some(ref v_init) = cached_v_init {
+                                        demux_hls_fmp4_segment(
+                                            &ts.body,
+                                            v_init,
+                                            !audio_only,
+                                            audio_pl.is_none(),
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    }
+                                } else {
+                                    demux_mpegts(&ts.body)
+                                };
+
+                                if let Some(ref apl) = audio_pl {
+                                    let rel_from_end =
+                                        segs.len().saturating_sub(1).saturating_sub(cur_idx);
+                                    let fallback_a_idx = apl
+                                        .segments
+                                        .len()
+                                        .saturating_sub(1)
+                                        .saturating_sub(rel_from_end);
+                                    let matched_a = apl
+                                        .segments
+                                        .iter()
+                                        .find(|a| a.sequence == seg.sequence)
+                                        .or_else(|| apl.segments.get(fallback_a_idx));
+                                    if let Some(aseg) = matched_a {
+                                        if mark_seen_bounded(
+                                            &mut seen_audio,
+                                            &mut seen_audio_order,
+                                            aseg.url.clone(),
+                                            256,
+                                        ) {
+                                            if let Ok(aresp) = http.execute(
+                                                &apply_stream_headers(
+                                                    HttpRequest::get(&aseg.url),
+                                                    ua,
+                                                )
+                                                .with_timeout_ms(8000)
+                                                .with_cancel_flag(Arc::clone(&shared.stop_flag)),
+                                            ) {
+                                                if aresp.status >= 200 && aresp.status < 300 {
+                                                    let a_pkts = if apl.map_url.is_some()
+                                                        || is_fmp4_segment(&aresp.body)
+                                                    {
+                                                        if let Some(ref a_init) = cached_a_init {
+                                                            demux_hls_fmp4_segment(
+                                                                &aresp.body,
+                                                                a_init,
+                                                                false,
+                                                                true,
+                                                            )
+                                                        } else {
+                                                            Vec::new()
+                                                        }
+                                                    } else {
+                                                        demux_mpegts(&aresp.body)
+                                                            .into_iter()
+                                                            .filter(|p| !p.is_video)
+                                                            .collect()
+                                                    };
+                                                    pkts.extend(a_pkts);
+                                                    pkts.sort_by(|a, b| {
+                                                        a.pts_secs
+                                                            .partial_cmp(&b.pts_secs)
+                                                            .unwrap_or(std::cmp::Ordering::Equal)
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 for p in pkts {
-                                    if shared.stop_flag.load(Ordering::Relaxed) { return; }
-                                    if shared.seek_target_ms.load(Ordering::Relaxed) >= 0 && is_vod_endlist {
+                                    if shared.stop_flag.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if shared.seek_target_ms.load(Ordering::Relaxed) >= 0
+                                        && is_vod_endlist
+                                    {
                                         break;
                                     }
-                                    let pts = if p.pts_secs > 0.0 { p.pts_secs } else { clock_secs };
+                                    if !p.is_video && shared.muted.load(Ordering::Relaxed) {
+                                        continue;
+                                    }
+                                    if p.is_video && audio_only {
+                                        continue;
+                                    }
+                                    let raw_pts = if p.pts_secs.is_finite() && p.pts_secs >= 0.0 {
+                                        p.pts_secs
+                                    } else {
+                                        clock_secs
+                                    };
+                                    let pts = rebaser.rebase(raw_pts);
                                     if let Some(ref mut s) = session {
-                                        s.poll_display();
-                                        let _ = s.feed_packet(&p.data, pts, p.is_video);
-                                        let frame_ns = s.status.frame_ns.load(Ordering::Acquire);
-                                        if frame_ns >= 0 {
-                                            shared.position_ms.store((frame_ns as f64 / 1e6) as u64, Ordering::Relaxed);
+                                        match feed_hls_packet_retry(
+                                            s,
+                                            &p.data,
+                                            pts,
+                                            p.is_video,
+                                            shared,
+                                            &mut was_paused,
+                                            &mut last_play_try,
+                                            is_vod_endlist,
+                                        ) {
+                                            Ok(true) => {}
+                                            Ok(false) => break,
+                                            Err(e) => {
+                                                shared.set_error(e);
+                                                return;
+                                            }
                                         }
                                     }
                                 }
                                 clock_secs += seg.duration_secs.max(1.0);
-                                shared.position_ms.store((clock_secs * 1000.0) as u64, Ordering::Relaxed);
-                                shared.buffered_ms.store(((clock_secs + 4.0) * 1000.0) as u64, Ordering::Relaxed);
+                                shared.position_ms.store(
+                                    (clock_secs * 1000.0) as u64,
+                                    Ordering::Relaxed,
+                                );
+                                shared.buffered_ms.store(
+                                    ((clock_secs + 4.0) * 1000.0) as u64,
+                                    Ordering::Relaxed,
+                                );
                             }
                             _ => {}
                         }
@@ -1908,7 +2400,7 @@ mod tests {
     use super::*;
     #[test]
     fn test_starfish_load_json_matches_leantube() {
-        let j = build_starfish_load_json("com.rusttube.app", "H264", 1920, 1080, 60, 12.5, 48000, 2);
+        let j = build_starfish_load_json("com.rusttube.app", "H264", 1920, 1080, 60, 12.5, 48000, 2, false);
         assert!(j.contains(r#""mediaTransportType":"BUFFERSTREAM""#));
         assert!(j.contains(r#""seperatedPTS":true"#));
         assert!(j.contains(r#""ptsToDecode":12500000000"#));
@@ -1970,7 +2462,7 @@ mod p0_starfish_tests {
 
     #[test]
     fn tz032_starfish_load_json_escapes_special_chars() {
-        let j = build_starfish_load_json("com.app\"evil", "VP9", 1920, 1080, 60, 0.0, 48000, 2);
+        let j = build_starfish_load_json("com.app\"evil", "VP9", 1920, 1080, 60, 0.0, 48000, 2, false);
         let parsed = JsonValue::parse(&j).expect("build_starfish_load_json must produce valid JSON");
         let app_id = parsed
             .get("args")
@@ -2001,5 +2493,34 @@ mod p0_starfish_tests {
             acb_display_callback(101, 0, 1, ACB_APP_FOREGROUND, ACB_PLAY_LOADED, std::ptr::null());
         }
         assert_eq!(st1.acb_ready.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod p1b_starfish_tests {
+    use super::*;
+
+    #[test]
+    fn test_starfish_load_json_audio_only_flag() {
+        let j_on = build_starfish_load_json("com.rusttube.app", "H264", 1280, 720, 30, 0.0, 48000, 2, true);
+        let j_off = build_starfish_load_json("com.rusttube.app", "H264", 1280, 720, 30, 0.0, 48000, 2, false);
+        assert!(j_on.contains(r#""audioOnly":true"#), "expected audioOnly:true in {}", j_on);
+        assert!(j_off.contains(r#""audioOnly":false"#), "expected audioOnly:false in {}", j_off);
+    }
+
+    #[test]
+    fn test_starfish_open_playback_at_sets_initial_seek_before_spawn() {
+        let shared = SharedState::new((0, 0, 1920, 1080));
+        assert_eq!(shared.seek_target_ms.load(Ordering::Relaxed), -1);
+        assert_eq!(shared.position_ms.load(Ordering::Relaxed), 0);
+
+        shared.init_start_secs(42.5);
+        assert_eq!(shared.seek_target_ms.load(Ordering::Relaxed), 42_500);
+        assert_eq!(shared.position_ms.load(Ordering::Relaxed), 42_500);
+
+        let shared_zero = SharedState::new((0, 0, 1920, 1080));
+        shared_zero.init_start_secs(0.0);
+        assert_eq!(shared_zero.seek_target_ms.load(Ordering::Relaxed), -1);
+        assert_eq!(shared_zero.position_ms.load(Ordering::Relaxed), 0);
     }
 }

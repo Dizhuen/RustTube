@@ -1213,8 +1213,51 @@ fn find_continuation_for_depth(node: &JsonValue, hint: &str, depth: usize) -> Op
     }
 }
 
+pub fn find_live_chat_token_in_next(root: &JsonValue) -> Option<String> {
+    find_live_chat_token_in_next_depth(root, 0)
+}
+
+fn find_live_chat_token_in_next_depth(node: &JsonValue, depth: usize) -> Option<String> {
+    if depth >= MAX_WALK_DEPTH {
+        return None;
+    }
+    match node {
+        JsonValue::Object(map) => {
+            if let Some(lcr) = map.get("liveChatRenderer") {
+                if let Some(t) = find_live_chat_token_depth(lcr, depth + 1) {
+                    return Some(t);
+                }
+            }
+            if let Some(cb) = map.get("conversationBar") {
+                if let Some(t) = find_live_chat_token_in_next_depth(cb, depth + 1) {
+                    return Some(t);
+                }
+            }
+            for (k, v) in map {
+                if k == "liveChatRenderer" || k == "conversationBar" {
+                    continue;
+                }
+                if let Some(t) = find_live_chat_token_in_next_depth(v, depth + 1) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        JsonValue::Array(arr) => {
+            for item in arr {
+                if let Some(t) = find_live_chat_token_in_next_depth(item, depth + 1) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn find_live_chat_token(node: &JsonValue) -> Option<String> {
-    find_live_chat_token_depth(node, 0)
+    let lc = node.path(&["continuationContents", "liveChatContinuation"])?;
+    find_live_chat_token_depth(lc, 0)
 }
 
 fn find_live_chat_token_depth(node: &JsonValue, depth: usize) -> Option<String> {

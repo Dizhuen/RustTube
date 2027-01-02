@@ -18,6 +18,36 @@ pub mod selector {
         pub hls_live_url: Option<String>,
     }
 
+    pub fn is_compatible_aac_audio(a: &AudioStream) -> bool {
+        a.codec.starts_with("mp4a")
+            || a.mime_type.contains("mp4a")
+            || matches!(a.itag, 139..=141)
+    }
+
+    pub fn compatible_audio_indices(info: &PlaybackInfo) -> Vec<usize> {
+        let aac: Vec<usize> = info
+            .audio_streams
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| is_compatible_aac_audio(a))
+            .map(|(i, _)| i)
+            .collect();
+        if !aac.is_empty() {
+            aac
+        } else {
+            (0..info.audio_streams.len()).collect()
+        }
+    }
+
+    pub fn default_audio_index(info: &PlaybackInfo) -> Option<usize> {
+        compatible_audio_indices(info)
+            .into_iter()
+            .max_by_key(|&i| {
+                let a = &info.audio_streams[i];
+                (if a.is_default { 10_000_000 } else { 0 }) + a.bitrate
+            })
+    }
+
     pub fn select_streams(info: &PlaybackInfo, max_height: u32, prefer_avc_hw: bool) -> SelectedStreams {
         select_streams_with_audio(info, max_height, prefer_avc_hw, None)
     }
@@ -100,13 +130,7 @@ pub mod selector {
         } else if video.as_ref().map(|v| v.has_audio).unwrap_or(false) {
             None
         } else {
-            let aac_only: Vec<&AudioStream> = info.audio_streams.iter()
-                .filter(|a| a.codec.starts_with("mp4a") || a.mime_type.contains("mp4a") || a.itag == 140 || a.itag == 139)
-                .collect();
-            let apool = if !aac_only.is_empty() { aac_only } else { info.audio_streams.iter().collect() };
-            apool.into_iter()
-                .max_by_key(|a| (if a.is_default { 10_000_000 } else { 0 }) + a.bitrate)
-                .cloned()
+            default_audio_index(info).and_then(|i| info.audio_streams.get(i).cloned())
         };
 
         // Fallback to HLS manifest if no MP4/H.264 streams exist
@@ -128,7 +152,21 @@ pub trait MediaBackend: Send {
     fn open_playback_with_audio(&mut self, info: &PlaybackInfo, max_height: u32, _audio_idx: Option<usize>) -> Result<()> {
         self.open_playback(info, max_height)
     }
+    fn open_playback_at(
+        &mut self,
+        info: &PlaybackInfo,
+        max_height: u32,
+        audio_idx: Option<usize>,
+        start_secs: f64,
+    ) -> Result<()> {
+        self.open_playback_with_audio(info, max_height, audio_idx)?;
+        if start_secs > 0.0 {
+            let _ = self.seek_secs(start_secs);
+        }
+        Ok(())
+    }
     fn set_video_area(&mut self, _x: i32, _y: i32, _w: i32, _h: i32) -> Result<()> { Ok(()) }
+    fn set_audio_only(&mut self, _audio_only: bool) {}
     fn set_stream_user_agent(&mut self, _ua: &str) {}
     fn set_playback_profile(&mut self, _profile: PlaybackProfile) {}
     fn play(&mut self) -> Result<()>;
@@ -194,8 +232,17 @@ impl PlayerController {
         self.backend.set_playback_profile(profile);
     }
     pub fn open_playback_with_audio(&mut self, info: PlaybackInfo, max_height: u32, audio_idx: Option<usize>) -> Result<()> {
+        self.open_playback_at(info, max_height, audio_idx, 0.0)
+    }
+    pub fn open_playback_at(
+        &mut self,
+        info: PlaybackInfo,
+        max_height: u32,
+        audio_idx: Option<usize>,
+        start_secs: f64,
+    ) -> Result<()> {
         self.backend.set_stream_user_agent(&info.stream_user_agent);
-        let res = self.backend.open_playback_with_audio(&info, max_height, audio_idx);
+        let res = self.backend.open_playback_at(&info, max_height, audio_idx, start_secs);
         if (self.speed - 1.0).abs() > 0.01 {
             let _ = self.backend.set_speed(self.speed);
         }
@@ -204,6 +251,9 @@ impl PlayerController {
     }
     pub fn set_video_area(&mut self, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
         self.backend.set_video_area(x, y, w, h)
+    }
+    pub fn set_audio_only(&mut self, audio_only: bool) {
+        self.backend.set_audio_only(audio_only);
     }
     pub fn toggle_play_pause(&mut self) -> Result<()> {
         if self.state() == PlaybackState::Paused { self.backend.play() } else { self.backend.pause() }
@@ -362,5 +412,72 @@ mod abr_tests {
             }
         }
         assert_eq!(decision, AbrDecision::StepUp(1080));
+    }
+}
+
+#[cfg(test)]
+mod p1b_selector_tests {
+    use super::*;
+
+    #[test]
+    fn test_compatible_audio_filters_out_opus_and_picks_default_aac() {
+        let info = PlaybackInfo {
+            video_id: "vid12345678".into(),
+            title: "Test".into(),
+            channel_name: "Ch".into(),
+            channel_id: None,
+            channel_avatar_url: None,
+            description: String::new(),
+            length_secs: 120.0,
+            view_count: None,
+            like_count_text: None,
+            publish_date: None,
+            is_live: false,
+            live_info: None,
+            video_streams: Vec::new(),
+            audio_streams: vec![
+                AudioStream {
+                    itag: 251,
+                    url: "https://example.com/opus.webm".into(),
+                    mime_type: r#"audio/webm; codecs="opus""#.into(),
+                    codec: "opus".into(),
+                    bitrate: 160_000,
+                    language: Some("en".into()),
+                    is_default: true,
+                },
+                AudioStream {
+                    itag: 140,
+                    url: "https://example.com/aac_ru.m4a".into(),
+                    mime_type: r#"audio/mp4; codecs="mp4a.40.2""#.into(),
+                    codec: "mp4a.40.2".into(),
+                    bitrate: 128_000,
+                    language: Some("ru".into()),
+                    is_default: false,
+                },
+                AudioStream {
+                    itag: 140,
+                    url: "https://example.com/aac_en.m4a".into(),
+                    mime_type: r#"audio/mp4; codecs="mp4a.40.2""#.into(),
+                    codec: "mp4a.40.2".into(),
+                    bitrate: 128_000,
+                    language: Some("en".into()),
+                    is_default: true,
+                },
+            ],
+            captions: Vec::new(),
+            chapters: Vec::new(),
+            related_videos: Vec::new(),
+            mix_playlist_id: None,
+            comments_continuation: None,
+            stream_user_agent: String::new(),
+            stream_profile: String::new(),
+            playback_url: None,
+            watchtime_url: None,
+            tracking_cpn: String::new(),
+            storyboard: None,
+        };
+
+        assert_eq!(selector::compatible_audio_indices(&info), vec![1, 2]);
+        assert_eq!(selector::default_audio_index(&info), Some(2));
     }
 }

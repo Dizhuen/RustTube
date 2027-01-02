@@ -122,9 +122,28 @@ fn mul_a_col(c: Rgba, factor: f32) -> Rgba {
     ]
 }
 
-fn wrap_two_lines_panel(text: &str, font_size: f32, bold: bool, max_w: f32) -> (&str, &str) {
+pub(crate) fn compatible_audio_indices_ui(info: &PlaybackInfo) -> Vec<usize> {
+    let aac: Vec<usize> = info
+        .audio_streams
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            a.codec.starts_with("mp4a")
+                || a.mime_type.contains("mp4a")
+                || matches!(a.itag, 139..=141)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if !aac.is_empty() {
+        aac
+    } else {
+        (0..info.audio_streams.len()).collect()
+    }
+}
+
+pub(crate) fn wrap_two_lines_panel(text: &str, font_size: f32, bold: bool, max_w: f32) -> (String, String) {
     if measure_text(text, font_size, bold) <= max_w {
-        return (text, "");
+        return (text.to_string(), String::new());
     }
     let mut split_at = 0usize;
     let mut last_space = 0usize;
@@ -139,9 +158,26 @@ fn wrap_two_lines_panel(text: &str, font_size: f32, bold: bool, max_w: f32) -> (
         }
     }
     if split_at == 0 || split_at >= text.len() {
-        return (text, "");
+        return (text.to_string(), String::new());
     }
-    (text[..split_at].trim_end(), text[split_at..].trim_start())
+    let line1 = text[..split_at].trim_end().to_string();
+    let rest = text[split_at..].trim_start();
+    if measure_text(rest, font_size, bold) <= max_w {
+        return (line1, rest.to_string());
+    }
+    let ell_w = measure_text("…", font_size, bold);
+    let budget = (max_w - ell_w).max(0.0);
+    let mut cut = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        let end = idx + ch.len_utf8();
+        if measure_text(&rest[..end], font_size, bold) > budget {
+            break;
+        }
+        cut = end;
+    }
+    let trimmed = rest[..cut].trim_end();
+    let line2 = format!("{}…", trimmed);
+    (line1, line2)
 }
 
 pub fn draw_player_panel(
@@ -218,12 +254,23 @@ pub fn draw_player_panel(
             }
         }
         PlayerPanel::AudioTrack => {
-            for (i, a) in info.audio_streams.iter().take(10).enumerate() {
-                let lang = a.language.as_deref().unwrap_or("Оригинал");
-                let label = format!("{} • {} kbps ({})", lang, a.bitrate / 1000, a.codec);
-                draw_panel_row(dl, px + 28.0, start_y + i as f32 * row_h, pw - 56.0, &label, pd.active_audio_idx == i, pd.selected_idx == i);
+            let compat = compatible_audio_indices_ui(info);
+            for (row_i, real_idx) in compat.iter().copied().take(10).enumerate() {
+                if let Some(a) = info.audio_streams.get(real_idx) {
+                    let lang = a.language.as_deref().unwrap_or("Оригинал");
+                    let label = format!("{} • {} kbps ({})", lang, a.bitrate / 1000, a.codec);
+                    draw_panel_row(
+                        dl,
+                        px + 28.0,
+                        start_y + row_i as f32 * row_h,
+                        pw - 56.0,
+                        &label,
+                        pd.active_audio_idx == real_idx,
+                        pd.selected_idx == row_i,
+                    );
+                }
             }
-            if info.audio_streams.is_empty() {
+            if compat.is_empty() {
                 dl.text(px + 36.0, start_y + 20.0, 20.0, TEXT_SECONDARY, false, "Используется встроенная аудиодорожка потока.");
             }
         }
@@ -515,9 +562,14 @@ pub fn draw_player_panel(
                 2 => "Стандартное",
                 _ => "Авто",
             };
-            let audio_track_val = info
-                .audio_streams
-                .get(pd.active_audio_idx)
+            let compat_audio = compatible_audio_indices_ui(info);
+            let resolved_audio_idx = if compat_audio.contains(&pd.active_audio_idx) {
+                Some(pd.active_audio_idx)
+            } else {
+                compat_audio.first().copied()
+            };
+            let audio_track_val = resolved_audio_idx
+                .and_then(|i| info.audio_streams.get(i))
                 .and_then(|a| a.language.as_deref())
                 .unwrap_or("Оригинал");
             let speed_val = if (pd.speed - 1.0).abs() < 0.01 {
@@ -784,9 +836,9 @@ pub fn draw_up_next_shelf(
                 mul_a_col([0xD4, 0xD4, 0xD4, 0xFF], lift)
             };
             let (l1, l2) = wrap_two_lines_panel(&item.title, 23.0, true, text_w);
-            dl.text_clipped(cx, meta_y, 23.0, title_col, true, l1, text_w);
+            dl.text_clipped(cx, meta_y, 23.0, title_col, true, &l1, text_w);
             let sub_y = if !l2.is_empty() {
-                dl.text_clipped(cx, meta_y + 28.0, 23.0, title_col, true, l2, text_w);
+                dl.text_clipped(cx, meta_y + 28.0, 23.0, title_col, true, &l2, text_w);
                 meta_y + 62.0
             } else {
                 meta_y + 34.0
@@ -1033,9 +1085,9 @@ pub fn draw_yt_video_card(
     let meta_y = y + h + 12.0;
     let text_w = w - 6.0;
     let (l1, l2) = wrap_two_lines_panel(&item.title, 22.0, true, text_w);
-    dl.text_clipped(x, meta_y, 22.0, TEXT_PRIMARY, true, l1, text_w);
+    dl.text_clipped(x, meta_y, 22.0, TEXT_PRIMARY, true, &l1, text_w);
     let mut sub_y = if !l2.is_empty() {
-        dl.text_clipped(x, meta_y + 27.0, 22.0, TEXT_PRIMARY, true, l2, text_w);
+        dl.text_clipped(x, meta_y + 27.0, 22.0, TEXT_PRIMARY, true, &l2, text_w);
         meta_y + 58.0
     } else {
         meta_y + 32.0
@@ -1252,9 +1304,9 @@ pub fn draw_channel_screen(
 
             let text_w = rw - 28.0;
             let (l1, l2) = wrap_two_lines_panel(&item.title, 20.0, true, text_w);
-            dl.text_clipped(rx + 14.0, ry + rh - 92.0, 20.0, TEXT_PRIMARY, true, l1, text_w);
+            dl.text_clipped(rx + 14.0, ry + rh - 92.0, 20.0, TEXT_PRIMARY, true, &l1, text_w);
             if !l2.is_empty() {
-                dl.text_clipped(rx + 14.0, ry + rh - 66.0, 20.0, TEXT_PRIMARY, true, l2, text_w);
+                dl.text_clipped(rx + 14.0, ry + rh - 66.0, 20.0, TEXT_PRIMARY, true, &l2, text_w);
             }
             if let Some(ref v) = item.views_text {
                 dl.text_clipped(rx + 14.0, ry + rh - 36.0, 16.5, TEXT_SECONDARY, false, v, text_w);
@@ -1363,9 +1415,9 @@ pub fn draw_playlist_screen(
 
     // 2-line wrapped title (32px bold)
     let (tl1, tl2) = wrap_two_lines_panel(&pl.title, 32.0, true, cover_w);
-    dl.text_clipped(cover_x, 400.0, 32.0, TEXT_PRIMARY, true, tl1, cover_w);
+    dl.text_clipped(cover_x, 400.0, 32.0, TEXT_PRIMARY, true, &tl1, cover_w);
     let meta_y = if !tl2.is_empty() {
-        dl.text_clipped(cover_x, 440.0, 32.0, TEXT_PRIMARY, true, tl2, cover_w);
+        dl.text_clipped(cover_x, 440.0, 32.0, TEXT_PRIMARY, true, &tl2, cover_w);
         488.0
     } else {
         446.0
@@ -1477,9 +1529,9 @@ pub fn draw_playlist_screen(
         let text_x = tx + tw + 22.0;
         let text_w = rw - (text_x - rx) - 24.0;
         let (l1, l2) = wrap_two_lines_panel(&item.title, 22.0, true, text_w);
-        dl.text_clipped(text_x, ry + 14.0, 22.0, fg1, true, l1, text_w);
+        dl.text_clipped(text_x, ry + 14.0, 22.0, fg1, true, &l1, text_w);
         let meta_row_y = if !l2.is_empty() {
-            dl.text_clipped(text_x, ry + 42.0, 22.0, fg1, true, l2, text_w);
+            dl.text_clipped(text_x, ry + 42.0, 22.0, fg1, true, &l2, text_w);
             ry + 76.0
         } else {
             ry + 52.0
@@ -1803,9 +1855,9 @@ pub fn draw_context_menu(dl: &mut DrawList, menu: &ContextMenuState, focus_pop: 
     let tx = thumb_x + thumb_w + 20.0;
     let max_tw = card_w - (tx - cx) - 28.0;
     let (l1, l2) = wrap_two_lines_panel(&menu.item.title, 22.0, true, max_tw);
-    dl.text_clipped(tx, thumb_y + 2.0, 22.0, TEXT_PRIMARY, true, l1, max_tw);
+    dl.text_clipped(tx, thumb_y + 2.0, 22.0, TEXT_PRIMARY, true, &l1, max_tw);
     if !l2.is_empty() {
-        dl.text_clipped(tx, thumb_y + 30.0, 22.0, TEXT_PRIMARY, true, l2, max_tw);
+        dl.text_clipped(tx, thumb_y + 30.0, 22.0, TEXT_PRIMARY, true, &l2, max_tw);
     }
     let sub_line = if is_picker {
         "Выберите плейлист для сохранения"

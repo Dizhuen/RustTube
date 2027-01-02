@@ -1876,6 +1876,41 @@ pub mod screens {
             [c[0], c[1], c[2], ((c[3] as f32) * factor).round().clamp(0.0, 255.0) as u8]
         };
 
+        if extra.audio_only {
+            dl.rect(0.0, 0.0, LOGICAL_WIDTH, LOGICAL_HEIGHT, [0x0F, 0x0F, 0x0F, 0xFF]);
+            let card_w = 820.0;
+            let card_h = 248.0;
+            let card_x = (LOGICAL_WIDTH - card_w) * 0.5;
+            let card_y = 330.0 - osd_t * 70.0;
+            dl.rounded_rect(
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                20.0,
+                [0x1A, 0x1A, 0x1A, 0xFF],
+                Some((1.5, [0x33, 0x33, 0x33, 0xFF])),
+            );
+            let thumb_w = 320.0;
+            let thumb_h = 180.0;
+            let thumb_x = card_x + 34.0;
+            let thumb_y = card_y + (card_h - thumb_h) * 0.5;
+            dl.rounded_rect(thumb_x, thumb_y, thumb_w, thumb_h, 12.0, [0x26, 0x26, 0x26, 0xFF], None);
+            dl.image(&w.info.video_id, thumb_x, thumb_y, thumb_w, thumb_h, 12.0);
+            let tx = thumb_x + thumb_w + 30.0;
+            let tw = (card_x + card_w - 30.0) - tx;
+            let badge_w = 182.0;
+            dl.rounded_rect(tx, thumb_y, badge_w, 34.0, 17.0, [0x2A, 0x2A, 0x2A, 0xFF], None);
+            dl.icon(IconKind::Music, tx + 22.0, thumb_y + 17.0, 18.0, YT_RED);
+            dl.text(tx + 40.0, thumb_y + 8.0, 17.0, TEXT_PRIMARY, true, "Только аудио");
+            let (tl1, tl2) = crate::panels::wrap_two_lines_panel(&w.info.title, 26.0, true, tw);
+            dl.text_clipped(tx, thumb_y + 52.0, 26.0, TEXT_PRIMARY, true, &tl1, tw);
+            if !tl2.is_empty() {
+                dl.text_clipped(tx, thumb_y + 86.0, 26.0, TEXT_PRIMARY, true, &tl2, tw);
+            }
+            dl.text_clipped(tx, thumb_y + 136.0, 21.0, TEXT_SECONDARY, false, &w.info.channel_name, tw);
+        }
+
         if osd_t > 0.01 {
             dl.gradient_rect(0.0, 0.0, LOGICAL_WIDTH, 280.0, 0.0, mul_a([0, 0, 0, 220], osd_t), [0, 0, 0, 0]);
             dl.gradient_rect(0.0, 560.0, LOGICAL_WIDTH, 520.0, 0.0, [0, 0, 0, 0], mul_a([0, 0, 0, 242], osd_t));
@@ -2740,5 +2775,26 @@ mod tests {
         nav.push_screen(ActiveScreen::Watch);
         assert!(nav.pop_screen());
         assert_eq!(nav.focus, FocusZone::ShelfCard { shelf: 0, card: 4 });
+    }
+}
+
+#[cfg(test)]
+mod p1b_ui_tests {
+    use super::*;
+    use crate::font_atlas::measure_text;
+
+    #[test]
+    fn test_wrap_two_lines_panel_appends_ellipsis_on_overflow() {
+        let long_title = "Очень длинное название плейлиста для вечернего прослушивания любимой музыки на телевизоре LG webOS 3.5";
+        let max_w = 420.0;
+        let (l1, l2) = panels::wrap_two_lines_panel(long_title, 32.0, true, max_w);
+        assert!(!l1.is_empty(), "first line must not be empty");
+        assert!(l2.ends_with('…'), "second line must end with ellipsis on overflow, got: {:?}", l2);
+        assert!(
+            measure_text(&l2, 32.0, true) <= max_w + 0.5,
+            "second line width {} exceeds max_w {}",
+            measure_text(&l2, 32.0, true),
+            max_w
+        );
     }
 }

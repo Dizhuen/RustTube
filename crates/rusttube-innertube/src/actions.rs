@@ -1,6 +1,6 @@
 //! Extended InnerTube API actions: playlists, search filters & suggestions, continuations, channels, comments, live chat, ratings, and account info.
 
-use crate::{ad_filter, parse_browse_playlist, parse_channel_page, parse_next_playlist, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, collect_primary_info, parse_feed_page};
+use crate::{ad_filter, parse_browse_playlist, parse_channel_page, parse_next_playlist, parse_player_response, ClientProfile, InnerTubeClient, NextDetails, collect_chapters, collect_comments, collect_live_chat, collect_videos, find_continuation_for, find_continuation_token, find_live_chat_token, find_live_chat_token_in_next, collect_primary_info, parse_feed_page};
 use rusttube_core::error::{Error, Result};
 use rusttube_core::http::{url_encode, HttpRequest};
 use rusttube_core::json::JsonValue;
@@ -454,6 +454,56 @@ impl InnerTubeClient {
                 info.stream_user_agent = profile.user_agent().to_string();
                 info.stream_profile = profile.profile_key().to_string();
 
+                if info.is_live && has_hls {
+                    if let Some(hls_url) = info.live_info.as_ref().and_then(|l| l.hls_manifest_url.as_deref()) {
+                        match self.probe_url_range(hls_url, profile) {
+                            ProbeOutcome::Ok => {
+                                rusttube_core::rt_info!(
+                                    "innertube",
+                                    "live HLS probe OK for video_id={} via {}",
+                                    video_id,
+                                    profile.profile_key()
+                                );
+                                return Ok((cpn, info));
+                            }
+                            ProbeOutcome::Forbidden(code) => {
+                                rusttube_core::rt_warn!(
+                                    "innertube",
+                                    "live HLS probe HTTP {} for video_id={} via {} — rotating client",
+                                    code,
+                                    video_id,
+                                    profile.profile_key()
+                                );
+                                return Err((
+                                    Some(code),
+                                    Error::HttpStatus {
+                                        status: code,
+                                        body: format!("HTTP {} при проверке HLS потока ({})", code, profile.profile_key()),
+                                    },
+                                    None,
+                                ));
+                            }
+                            ProbeOutcome::OtherError(code) => {
+                                return Err((
+                                    None,
+                                    Error::HttpStatus {
+                                        status: code,
+                                        body: format!("HTTP {} при проверке HLS потока", code),
+                                    },
+                                    Some((cpn, info)),
+                                ));
+                            }
+                            ProbeOutcome::NetworkError => {
+                                return Err((
+                                    None,
+                                    Error::Network(format!("Сетевая ошибка при проверке HLS потока ({})", profile.profile_key())),
+                                    Some((cpn, info)),
+                                ));
+                            }
+                        }
+                    }
+                }
+
                 if !info.video_streams.is_empty() {
                     match self.probe_selected_streams(&info, profile) {
                         ProbeOutcome::Ok => {
@@ -764,7 +814,7 @@ impl InnerTubeClient {
         let mut chapters = Vec::new();
         collect_chapters(&root, &mut chapters);
         let comments_token = find_continuation_for(&root, "comment");
-        let live_chat_token = find_live_chat_token(&root);
+        let live_chat_token = find_live_chat_token_in_next(&root);
         let (view_count, like_count_text, publish_date, description, channel_avatar_url) = collect_primary_info(&root);
         Ok(NextDetails { related, chapters, comments_token, live_chat_token, view_count, like_count_text, publish_date, description, channel_avatar_url })
     }
@@ -851,7 +901,7 @@ impl InnerTubeClient {
             if let Ok(tv_root) = self.post("browse", ClientProfile::TvHtml5, fields.clone()) {
                 let tv_page = parse_channel_page(&tv_root, channel_id, tab_params);
                 tv_sub = tv_page.is_subscribed;
-                if !tv_page.shelves.is_empty() && !tv_page.tabs.is_empty() && tv_page.banner_url.is_some() {
+                if !tv_page.shelves.is_empty() && !tv_page.tabs.is_empty() {
                     return Ok(tv_page);
                 }
                 if let Ok(web_root) = self.post("browse", ClientProfile::Web, fields) {

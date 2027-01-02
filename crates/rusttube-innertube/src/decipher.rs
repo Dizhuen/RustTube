@@ -506,6 +506,13 @@ impl PlayerDecipherer {
                     }
                 }
             }
+            if let Some(hls_url) = sd.get("hlsManifestUrl").and_then(JsonValue::as_str) {
+                if let Some(n_val) = extract_query_param(hls_url, "n") {
+                    if !n_val.is_empty() && !n_unique.contains(&n_val) {
+                        n_unique.push(n_val);
+                    }
+                }
+            }
         }
 
         if n_unique.is_empty() && sig_unique.is_empty() {
@@ -565,6 +572,19 @@ impl PlayerDecipherer {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if let Some(hls_url) = sd_map
+                .get("hlsManifestUrl")
+                .and_then(JsonValue::as_str)
+                .map(|s| s.to_string())
+            {
+                if let Some(n_val) = extract_query_param(&hls_url, "n") {
+                    if let Some(new_n) = n_map.get(&n_val) {
+                        let rewritten = replace_query_param(&hls_url, "n", new_n);
+                        sd_map.insert("hlsManifestUrl".to_string(), JsonValue::String(rewritten));
+                        updated += 1;
                     }
                 }
             }

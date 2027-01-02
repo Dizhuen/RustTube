@@ -1529,3 +1529,57 @@ mod p1a_innertube_tests {
         assert_eq!(info.mix_playlist_id, None, "Ordinary videos must not hardcode RD<videoId> mix_playlist_id");
     }
 }
+
+#[cfg(test)]
+mod p1b_innertube_tests {
+    use super::*;
+
+    #[test]
+    fn test_find_live_chat_token_in_next_ignores_unrelated_continuations() {
+        let json = r#"{
+            "engagementPanels": [
+                {
+                    "engagementPanelSectionListRenderer": {
+                        "content": {
+                            "timedContinuationData": {
+                                "continuation": "WRONG_ENGAGEMENT_PANEL_TOKEN"
+                            }
+                        }
+                    }
+                }
+            ],
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "conversationBar": {
+                        "liveChatRenderer": {
+                            "continuations": [
+                                {
+                                    "invalidationContinuationData": {
+                                        "continuation": "REAL_LIVE_CHAT_TOKEN_123"
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }"#;
+        let root = JsonValue::parse(json).expect("valid JSON");
+        assert_eq!(
+            find_live_chat_token_in_next(&root).as_deref(),
+            Some("REAL_LIVE_CHAT_TOKEN_123")
+        );
+
+        let no_chat_json = r#"{
+            "engagementPanels": [
+                {
+                    "timedContinuationData": {
+                        "continuation": "WRONG_ONLY_PANEL_TOKEN"
+                    }
+                }
+            ]
+        }"#;
+        let root2 = JsonValue::parse(no_chat_json).expect("valid JSON");
+        assert_eq!(find_live_chat_token_in_next(&root2), None);
+    }
+}

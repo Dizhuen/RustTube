@@ -141,7 +141,7 @@ pub(crate) fn panel_row_count(panel: PlayerPanel, info: Option<&PlaybackInfo>, c
         PlayerPanel::Quality => QUALITIES.len(),
         PlayerPanel::Speed => SPEEDS.len(),
         PlayerPanel::Captions => 1 + info.map(|i| i.captions.len().min(6)).unwrap_or(0) + 6,
-        PlayerPanel::AudioTrack => info.map(|i| i.audio_streams.len().min(10).max(1)).unwrap_or(1),
+        PlayerPanel::AudioTrack => info.map(|i| rusttube_player::selector::compatible_audio_indices(i).len().clamp(1, 10)).unwrap_or(1),
         PlayerPanel::Chapters => info.map(|i| i.chapters.len().max(1)).unwrap_or(1),
         PlayerPanel::Comments => comments_len.max(1),
         PlayerPanel::LiveChat => live_chat_len.saturating_sub(10).max(1),
@@ -181,8 +181,8 @@ pub(crate) fn apply_panel_selection(
                 let _ = cfg.save(cfg_path);
                 if let Some(pb) = info {
                     let pos = player.position_secs();
-                    let _ = player.open_playback_with_audio(pb.clone(), h, Some(*active_audio_idx));
-                    if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                    let start = if pos > 1.0 { pos } else { 0.0 };
+                    let _ = player.open_playback_at(pb.clone(), h, Some(*active_audio_idx), start);
                 }
                 let lbl = if h == 0 { "Авто".into() } else { format!("{}p", h) };
                 *toast = Some((format!("Качество: {}", lbl), Instant::now()));
@@ -228,17 +228,20 @@ pub(crate) fn apply_panel_selection(
             }
         }
         PlayerPanel::AudioTrack => {
-            *active_audio_idx = idx;
             if let Some(pb) = info {
+                let compat = rusttube_player::selector::compatible_audio_indices(pb);
+                let real_idx = compat.get(idx).copied().unwrap_or(0);
+                *active_audio_idx = real_idx;
                 let pos = player.position_secs();
-                let _ = player.open_playback_with_audio(pb.clone(), cfg.max_video_height, Some(idx));
-                if pos > 1.0 { let _ = player.seek_absolute(pos); }
+                let start = if pos > 1.0 { pos } else { 0.0 };
+                let _ = player.open_playback_at(pb.clone(), cfg.max_video_height, Some(real_idx), start);
+                let lang = pb
+                    .audio_streams
+                    .get(real_idx)
+                    .and_then(|a| a.language.as_deref())
+                    .unwrap_or("оригинал");
+                *toast = Some((format!("Аудиодорожка #{}: {}", idx + 1, lang), Instant::now()));
             }
-            let lang = info
-                .and_then(|i| i.audio_streams.get(idx))
-                .and_then(|a| a.language.as_deref())
-                .unwrap_or("оригинал");
-            *toast = Some((format!("Аудиодорожка #{}: {}", idx + 1, lang), Instant::now()));
         }
         PlayerPanel::Chapters => {
             if let Some(ch) = info.and_then(|i| i.chapters.get(idx)) {
@@ -276,32 +279,30 @@ pub(crate) fn apply_panel_selection(
         PlayerPanel::AudioQuality => {
             *audio_quality_idx = idx.min(2);
             if let Some(pb) = info {
-                if !pb.audio_streams.is_empty() {
+                let compat = rusttube_player::selector::compatible_audio_indices(pb);
+                if !compat.is_empty() {
                     let chosen = if *audio_quality_idx == 2 {
-                        pb.audio_streams
+                        compat
                             .iter()
-                            .enumerate()
-                            .min_by_key(|(_, a)| a.bitrate)
-                            .map(|(i, _)| i)
+                            .copied()
+                            .min_by_key(|&i| pb.audio_streams[i].bitrate)
                     } else {
-                        pb.audio_streams
+                        compat
                             .iter()
-                            .enumerate()
-                            .max_by_key(|(_, a)| a.bitrate)
-                            .map(|(i, _)| i)
+                            .copied()
+                            .max_by_key(|&i| pb.audio_streams[i].bitrate)
                     };
                     if let Some(target_idx) = chosen {
                         if target_idx != *active_audio_idx {
                             *active_audio_idx = target_idx;
                             let pos = player.position_secs();
-                            let _ = player.open_playback_with_audio(
+                            let start = if pos > 1.0 { pos } else { 0.0 };
+                            let _ = player.open_playback_at(
                                 pb.clone(),
                                 cfg.max_video_height,
                                 Some(*active_audio_idx),
+                                start,
                             );
-                            if pos > 1.0 {
-                                let _ = player.seek_absolute(pos);
-                            }
                         }
                     }
                 }
